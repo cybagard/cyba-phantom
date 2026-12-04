@@ -276,7 +276,7 @@ func TestTU27ChunksWith360GraceRowsEndInTheirBudget(t *testing.T) {
 		}
 		if i < len(chunks)-1 && rows < chunkRows {
 			onBudget++
-			if last.end.Sub(c.start) < chunkBudget {
+			if c.end.Sub(c.start) < chunkBudget {
 				t.Errorf("chunk %d has %d rows and ends before the budget", i, rows)
 			}
 		}
