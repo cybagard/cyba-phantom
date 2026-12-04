@@ -1463,9 +1463,9 @@ func TestTS14_EmptyFileAppearsOnFirstUse(t *testing.T) {
 }
 
 // T-S-14: the write checks the state directory again. If the directory gets a
-// group or other permission bit after the load, Update gives ErrState. The state
-// file keeps the old bytes, no temporary file is made, and the directory sync
-// does not run.
+// group or other permission bit after the load, Update gives ErrState. The
+// state file keeps the old bytes, no temporary file is made, and the directory
+// sync does not run.
 func TestTS14_DirectoryModeChangedBeforeWrite(t *testing.T) {
 	for _, mode := range []os.FileMode{0o750, 0o701, 0o707} {
 		t.Run(mode.String(), func(t *testing.T) {
@@ -1497,8 +1497,8 @@ func TestTS14_DirectoryModeChangedBeforeWrite(t *testing.T) {
 	}
 }
 
-// T-S-14: if another user owns the state directory after the load, Update gives
-// ErrState and the state file keeps the old bytes.
+// T-S-14: another user owns the state directory after the load. Update gives
+// ErrState, and the state file keeps the old bytes.
 func TestTS14_DirectoryOwnerChangedBeforeWrite(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("os.Chown to another user needs root")
