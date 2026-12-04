@@ -903,7 +903,7 @@ func readOnlyDir(t *testing.T) string {
 	t.Helper()
 	for _, d := range []string{"/sys/kernel", "/sys", "/proc/sys"} {
 		var st syscall.Statfs_t
-		// The flag value 1 is ST_RDONLY on Linux. The syscall package has no name.
+		// The flag value 1 is ST_RDONLY on Linux. Package syscall has no name.
 		if syscall.Statfs(d, &st) == nil && uint64(st.Flags)&1 != 0 {
 			return d
 		}

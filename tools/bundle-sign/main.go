@@ -212,7 +212,7 @@ func writeNew(path string, b []byte, perm fs.FileMode, dir safefile.Rule) error 
 
 // removeLeftover removes the file "<key path>.tmp" of an interrupted keygen.
 // It follows no link at that name. The directory path can hold a link, as in
-// checkKeyDir. A missing file is no error and gets no removal: a read-only
+// checkKeyDir. A missing file is no error and gets no removal. A read-only
 // file system refuses the removal of a name that is not there. A failed
 // removal gives errKey.
 func removeLeftover(keyPath string) error {
