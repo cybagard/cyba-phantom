@@ -7,7 +7,6 @@ package listener
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"io"
 	"io/fs"
@@ -75,6 +74,15 @@ var (
 	keyNameRule  = safefile.Rule{Type: safefile.Regular, Owner: safefile.OwnerSelf, Forbid: forbidden,
 		OneLink: true, MaxSize: maxValue}
 	keyOpenRule = func() safefile.Rule { r := keyNameRule; r.OneLink = false; return r }()
+
+	// stateDirRule is for the state directory of the caller. The caller opens
+	// it, and no rule checked it before, so it gets no owner or mode check.
+	stateDirRule = safefile.Rule{Type: safefile.Dir, Owner: safefile.OwnerAny}
+
+	// keyWriteRule writes a key file. The directory syncs are separate calls
+	// (see syncDirs), so Replace does not sync the directory.
+	keyWriteRule = safefile.WriteRule{Mode: fileMode, Temp: safefile.TempRandom, Prefix: tmpPrefix,
+		NoDirSync: true, Dir: cacheDirRule}
 )
 
 // texts holds the rule texts of a directory or of a key file. For a key file,
@@ -199,29 +207,16 @@ type Store struct {
 
 var _ certmagic.Storage = (*Store)(nil)
 
-// storeHooks are the calls that make a write durable, and two test hooks.
-// Each Store has its own hooks. A test that changes the hooks of one Store does
-// not change another Store. osHooks gives the real functions.
+// storeHooks are two test hooks. Each Store has its own hooks. A test that
+// changes the hooks of one Store does not change another Store. The write and
+// the directory syncs go through package safefile.
 type storeHooks struct {
-	syncFile    func(*os.File) error
-	syncDirFile func(*os.File) error
-	renameFile  func(*os.Root, string, string) error
-
 	// betweenSizeCheckAndRead: Load calls it after the size checks of the open
 	// file and before it reads the file. It is nil in production.
 	betweenSizeCheckAndRead func()
 	// beforeListChild: List calls it with the key of a child directory, before
 	// it goes into the directory. It is nil in production.
 	beforeListChild func(key string)
-}
-
-// osHooks returns the real functions of the os package.
-func osHooks() storeHooks {
-	return storeHooks{
-		syncFile:    (*os.File).Sync,
-		syncDirFile: (*os.File).Sync,
-		renameFile:  (*os.Root).Rename,
-	}
 }
 
 // Open opens the cache directory dir below the state directory. The path dir is
@@ -247,19 +242,13 @@ func osHooks() storeHooks {
 // is checked in the root that Open just opened, so the walk does not resolve an
 // earlier part again.
 //
-// Open keeps the root of each part open until the walk ends. Then it calls fsync
-// on each of these roots, from the cache directory up to the state directory.
-// For each root, it opens the "." entry of that root and calls fsync on it. It
-// does not open a directory by a path from the state root. Open does this for
-// every part, also when the part existed before, so the directories on the path
-// are durable when Open returns.
+// Open keeps the root of each part open until the walk ends. Then it calls
+// safefile.SyncDir on each of these roots, from the cache directory up to the
+// state directory. For each root, it syncs the "." entry of that root. It does
+// not open a directory by a path from the state root. Open does this for every
+// part, also when the part existed before. So the directories on the path are
+// durable when Open returns. The state directory gets no owner or mode check.
 func Open(state *os.Root, dir string) (*Store, error) {
-	return openWith(state, dir, osHooks())
-}
-
-// openWith is Open with the hooks given. The Store keeps hooks, and openWith
-// itself calls them.
-func openWith(state *os.Root, dir string, hooks storeHooks) (*Store, error) {
 	const op = "open"
 	if !fs.ValidPath(dir) || dir == "." {
 		return nil, fail(op, ruleCachePath)
@@ -281,14 +270,18 @@ func openWith(state *os.Root, dir string, hooks storeHooks) (*Store, error) {
 		roots = append(roots, next)
 	}
 	root := roots[len(roots)-1]
-	s := &Store{root: root, hooks: hooks, locks: map[string]chan struct{}{}}
+	s := &Store{root: root, locks: map[string]chan struct{}{}}
 	if err := s.dirs(nil, false); err != nil {
 		closeOpened()
 		return nil, wrap(op, err)
 	}
 	s.removeTemporary(nil)
 	for i := len(roots) - 1; i >= 0; i-- {
-		if err := hooks.syncPath(roots[i], nil); err != nil {
+		rule := cacheDirRule
+		if i == 0 {
+			rule = stateDirRule
+		}
+		if err := safefile.SyncDir(roots[i], ".", rule); err != nil {
 			closeOpened()
 			return nil, wrap(op, err)
 		}
@@ -349,7 +342,7 @@ func (s *Store) removeTemporary(parts []string) {
 		}
 	}
 	if removed {
-		_ = s.hooks.syncDirFile(d)
+		_ = safefile.SyncDir(s.root, rel(parts), cacheDirRule)
 	}
 }
 
@@ -415,19 +408,12 @@ func (s *Store) parent(parts []string) (r *os.Root, changed bool, err error) {
 	return r, errors.Is(err, safefile.ErrChanged), refusal("check", err, dirTexts, s.root, dirPaths(dir)...)
 }
 
-// syncPath calls h.syncDirFile on the directory r and on each directory of
-// parts below it, the deepest first. It opens each directory by its path below
-// r. The path of r itself is ".". openWith calls syncPath with no parts on each
-// root of its walk. This includes roots[0], the state root of the caller.
-func (h storeHooks) syncPath(r *os.Root, parts []string) error {
+// syncDirs calls safefile.SyncDir on the directory of parts. Then it does the
+// same for each directory above it, up to the cache directory. It opens each
+// directory by its path below the cache directory, with cacheDirRule.
+func (s *Store) syncDirs(parts []string) error {
 	for i := len(parts); i >= 0; i-- {
-		f, err := r.OpenFile(rel(parts[:i]), readFlags, 0)
-		if err != nil {
-			return err
-		}
-		err = h.syncDirFile(f)
-		f.Close()
-		if err != nil {
+		if err := safefile.SyncDir(s.root, rel(parts[:i]), cacheDirRule); err != nil {
 			return err
 		}
 	}
@@ -521,26 +507,10 @@ func (s *Store) Store(ctx context.Context, key string, value []byte) error {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return wrap(op, err)
 	}
-	tmp := path.Join(rel(dir), tmpPrefix+rand.Text())
-	f, err := s.root.OpenFile(tmp, createFlags, fileMode)
-	if err != nil {
+	if err := safefile.Replace(s.root, name, value, keyWriteRule); err != nil {
 		return wrapAfterDirs(op, err)
 	}
-	_, err = f.Write(value)
-	if err == nil {
-		err = s.hooks.syncFile(f)
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = s.hooks.renameFile(s.root, tmp, name)
-	}
-	if err != nil {
-		s.root.Remove(tmp)
-		return wrapAfterDirs(op, err)
-	}
-	return wrapAfterDirs(op, s.hooks.syncPath(s.root, dir))
+	return wrapAfterDirs(op, s.syncDirs(dir))
 }
 
 // wrapAfterDirs is wrap for a call that runs after the check of the directories
@@ -647,7 +617,7 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 	if err := s.root.RemoveAll(rel(parts)); err != nil {
 		return wrap(op, err)
 	}
-	return wrap(op, s.hooks.syncPath(s.root, parts[:len(parts)-1]))
+	return wrap(op, s.syncDirs(parts[:len(parts)-1]))
 }
 
 // checkedInfo is info. For a key file it also applies the rules of Load: hard
