@@ -64,8 +64,16 @@
 // name never holds a part of the data. After a failed or interrupted write,
 // the output name is absent or holds all the data. An existing name gives an
 // error, and the file stays as it was. The next write of a name removes an
-// old "<name>.tmp". After a crash at the removal, the key file has two links.
-// sign and cosign remove "<key-file>.tmp" before they read the key file.
+// old "<name>.tmp". An entry at that name is removed. A directory that is not
+// empty there gives an error. So an output name needs 4 bytes free for ".tmp"
+// below the name length limit of the file system. Most file systems allow 255
+// bytes, so a name of more than 251 bytes is refused. For each output, the
+// tool makes the path absolute and cleans it as text before the write. So
+// "x.sig/" and "a/../x.sig" name the file x.sig.
+// After a crash at the removal of the temporary name, the output file has two
+// links. The bundle loader refuses a signature or archive with two links.
+// Remove "<name>.tmp" to fix it. sign and cosign remove "<key-file>.tmp"
+// before they read the key file, so they accept such a key file.
 // Only keygen checks the directory of its output file. pack, sign, cosign and
 // seal do not. Use a directory that only you can write. If not, another user
 // can replace a name.
@@ -181,7 +189,8 @@ var readInput = readFile
 var keyDirRule = safefile.Rule{Type: safefile.Dir, Owner: safefile.OwnerSelfOrRoot, Forbid: 0o022}
 
 // outDirRule is the directory rule of the output files other than the key
-// file. It refuses no directory that an output write accepts.
+// file. It accepts each directory that the tool accepted before: any owner
+// and any mode bits.
 var outDirRule = safefile.Rule{Type: safefile.Dir, Owner: safefile.OwnerAny}
 
 // writeNew makes the file at path with mode perm and writes b. It uses
@@ -202,8 +211,10 @@ func writeNew(path string, b []byte, perm fs.FileMode, dir safefile.Rule) error 
 }
 
 // removeLeftover removes the file "<key path>.tmp" of an interrupted keygen.
-// It works in the open key directory and follows no link. A missing file is
-// no error. A failed removal gives errKey.
+// It follows no link at that name. The directory path can hold a link, as in
+// checkKeyDir. A missing file is no error and gets no removal: a read-only
+// file system refuses the removal of a name that is not there. A failed
+// removal gives errKey.
 func removeLeftover(keyPath string) error {
 	abs, _ := filepath.Abs(keyPath)
 	root, err := os.OpenRoot(filepath.Dir(abs))
@@ -211,7 +222,10 @@ func removeLeftover(keyPath string) error {
 		return errKey
 	}
 	defer root.Close()
-	if err := root.Remove(filepath.Base(abs) + ".tmp"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	tmp := filepath.Base(abs) + ".tmp"
+	if _, err := root.Lstat(tmp); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil || root.Remove(tmp) != nil {
 		return errKey
 	}
 	return nil

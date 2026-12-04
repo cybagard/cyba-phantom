@@ -758,11 +758,31 @@ func TestTS38WriteNewMode(t *testing.T) {
 	packBundle(t, dir, p("a.cbnd"))
 	runOK(t, "keygen", "k1", p("k.key"))
 	runOK(t, "sign", "k1", p("k.key"), p("a.cbnd"), p("a.sig"))
-	for n, want := range map[string]os.FileMode{"a.cbnd": 0o644, "k.key": 0o600, "a.sig": 0o644} {
-		if fi, err := os.Stat(p(n)); err != nil || fi.Mode() != want {
-			t.Errorf("%s: %v, error %v; want mode %v", n, fi, err, want)
+	cosignCmd, sealCmd := transitionCmds(t, p("two.sig"), p("token.key"))
+	runOK(t, cosignCmd...)
+	runOK(t, sealCmd...)
+	for n, want := range map[string]os.FileMode{"a.cbnd": 0o644, "k.key": 0o600, "a.sig": 0o644,
+		"two.sig": 0o644, "token.key": 0o644} {
+		fi, err := os.Stat(p(n))
+		if err != nil {
+			t.Errorf("%s: error %v", n, err)
+		} else if fi.Mode() != want {
+			t.Errorf("%s: mode %v; want %v", n, fi.Mode(), want)
 		}
 	}
+}
+
+// transitionCmds makes the input files of a cosign and a seal. It gives the
+// two commands, with the output paths cosignOut and sealOut.
+func transitionCmds(t *testing.T, cosignOut, sealOut string) (cosignCmd, sealCmd []string) {
+	t.Helper()
+	r := newRig(t)
+	runOK(t, "keygen", "k1", r.p("old.key"))
+	newLine := runOK(t, "keygen", "k2", r.p("new.key"))
+	r.build("t", `,"rotation":{"from":"k1","key":"`+strings.Fields(newLine)[1]+`"}`, "k2", testVersion)
+	runOK(t, "sign", "k1", r.p("old.key"), r.p("t.cbnd"), r.p("one.sig"))
+	return []string{"cosign", "k2", r.p("new.key"), r.p("t.cbnd"), r.p("one.sig"), cosignOut},
+		[]string{"seal", filepath.Join(r.state, "keys", "install.pub"), testVersion, "k2", sealOut}
 }
 
 // T-S-38: an output file other than the key file has no directory check.
@@ -781,6 +801,14 @@ func TestTS38OutputDirIsNotChecked(t *testing.T) {
 	runOK(t, tg.args...)
 	tg.state(t, true)
 	runOK(t, "pack", filepath.Dir(tg.args[3])+"/src", filepath.Join(open, "a.cbnd"))
+	cosignCmd, sealCmd := transitionCmds(t, filepath.Join(open, "two.sig"), filepath.Join(open, "token.key"))
+	runOK(t, cosignCmd...)
+	runOK(t, sealCmd...)
+	for _, n := range []string{"two.sig", "token.key"} {
+		if fi, err := os.Stat(filepath.Join(open, n)); err != nil || fi.Size() == 0 {
+			t.Errorf("%s: %v, error %v; want a file with data", n, fi, err)
+		}
+	}
 	if err := writeNew(filepath.Join(open, "k"), []byte("x"), 0o600, keyDirRule); err != errWrite {
 		t.Errorf("key rule on a directory that others can write: error %v", err)
 	}
@@ -868,6 +896,50 @@ func TestTS38LeftoverRemoval(t *testing.T) {
 	two := filepath.Join(dir, "two.sig")
 	runFail(t, 1, errKey, "sign", "k1", key, tg.args[3], two)
 	noFile(t, two)
+}
+
+// readOnlyDir gives a directory on a read-only file system, or skips the test.
+func readOnlyDir(t *testing.T) string {
+	t.Helper()
+	for _, d := range []string{"/sys/kernel", "/sys", "/proc/sys"} {
+		var st syscall.Statfs_t
+		// The flag value 1 is ST_RDONLY on Linux. The syscall package has no name.
+		if syscall.Statfs(d, &st) == nil && uint64(st.Flags)&1 != 0 {
+			return d
+		}
+	}
+	t.Skip("no read-only directory on this system")
+	return ""
+}
+
+// T-S-38: a key file in a directory on a read-only file system, with no
+// leftover temporary name, is no error. The system refuses to remove a name
+// that is not there, so the tool does not try.
+func TestTS38LeftoverRemovalOnReadOnlyFileSystem(t *testing.T) {
+	key := filepath.Join(readOnlyDir(t), "nokey")
+	if err := removeLeftover(key); err != nil {
+		t.Errorf("no leftover: error %v; want nil", err)
+	}
+}
+
+// T-S-38: loadKey checks the key directory before it removes a leftover. A
+// directory that the key rule refuses keeps its temporary file.
+func TestTS38LeftoverIsKeptInRefusedDirectory(t *testing.T) {
+	dir := filepath.Join(tempDir(t), "open")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(dir, "k.key")
+	write(t, key+".tmp", "leftover", 0o600)
+	if _, err := loadKey("k1", key); err != errKey {
+		t.Errorf("error %v; want errKey", err)
+	}
+	if b, err := os.ReadFile(key + ".tmp"); err != nil || string(b) != "leftover" {
+		t.Errorf("temporary file %q, error %v; want it kept", b, err)
+	}
 }
 
 const testVersion = "2026.10.01-1"
