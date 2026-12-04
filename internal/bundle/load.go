@@ -393,12 +393,20 @@ func (l *Loader) Healthy() bool {
 // record. Other loads use the trust set in memory and read no record. The next
 // start finds a record that changes after a check. A failed check gives
 // ErrStateFault, also when no bundle file exists.
+// The write of a record writes both temporary files. It renames the signature
+// file, then the archive, and syncs the directory. A crash can leave the
+// signature file alone. Before the chain check, a start load removes a lone
+// rotation-<n>.sig that comes after the whole records. Its n is 8 or less,
+// and no entry has a later record number. Then the load syncs the directory.
+// A failed removal or sync gives ErrStateFault. The next start tries again.
+// Each other lone file or gap gives ErrStateFault.
 // A transition bundle has a signature line of the old key and one of the new
 // key. Load checks its rotation member where it checks the key ID of a normal
 // bundle. An accepted new transition bundle writes its record before the
 // version state. If the check of the records or the write of the version state
-// fails, Load removes the record. It gives ErrStateFault. A failed check keeps
-// its fault. A failed write of the version state restores the trust set.
+// fails, Load removes the record. It syncs the directory and gives
+// ErrStateFault. A failed check keeps its fault.
+// A failed write of the version state restores the trust set.
 // The first failed check gives the one error. A rejected bundle changes no file
 // and not the running bundle. start is true for the load at start. An accepted
 // bundle that expired then loads, and Expired is true.
@@ -463,7 +471,8 @@ func (l *Loader) load(start bool, rd *digest) (*Bundle, error) {
 }
 
 // prepare runs the checks that come before any read of a bundle file. They are
-// the directory part, the state-file name and the chain check. It gives the
+// the directory part, the state-file name and the chain check. A start load
+// first calls removeLoneSig, before the chain check. It gives the
 // open directory, the name of the bundle without ".cbnd", and the chain. The
 // caller calls closeDir. On an error, prepare has closed the directory.
 func (l *Loader) prepare(start bool) (dir *os.Root, name string, c chain, closeDir func(), err error) {
@@ -477,7 +486,13 @@ func (l *Loader) prepare(start bool) (dir *os.Root, name string, c chain, closeD
 		return nil, "", chain{}, nil, ErrArchiveInvalid
 	}
 	if start || (l.chain == nil && l.chainErr == nil) {
-		_ = l.check(dir)
+		// A failed removal or sync of the lone signature file of a crash gives
+		// ErrStateFault for this load. The next start load tries it again.
+		if start && removeLoneSig(dir) != nil {
+			l.chain, l.chainErr = nil, ErrStateFault
+		} else {
+			_ = l.check(dir)
+		}
 	}
 	if l.chainErr != nil {
 		closeDir()

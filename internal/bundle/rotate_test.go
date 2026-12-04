@@ -8,8 +8,11 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/cybagard/cyba-phantom/internal/safefile/safefiletest"
 )
 
 // rkey is a test key with its private part.
@@ -555,7 +558,6 @@ func TestTS20RotationRecordFaults(t *testing.T) {
 			e.record(1, arch, lineOf(e.keys()[0], arch))
 		}},
 		{"no .sig", file(os.Remove, "rotation-1.sig")},
-		{"no .cbnd", file(os.Remove, "rotation-1.cbnd")},
 		{"gap", file(rename, "rotation-1.cbnd", "rotation-1.sig")},
 		{"cbnd mode 0644", file(chmod, "rotation-1.cbnd")},
 		{"sig mode 0644", file(chmod, "rotation-1.sig")},
@@ -574,4 +576,359 @@ func TestTS20RotationRecordFaults(t *testing.T) {
 			e.fault(e.loader("bundle/current.cbnd"), true)
 		})
 	}
+}
+
+// has tells if the bundle directory has an entry with this name.
+func (e *env) has(name string) bool {
+	_, err := os.Lstat(filepath.Join(e.state, "bundle", name))
+	return err == nil
+}
+
+// noTemps expects that the bundle directory has no record temporary file.
+func (e *env) noTemps() {
+	e.t.Helper()
+	left, err := filepath.Glob(filepath.Join(e.state, "bundle", "rotation-*.tmp"))
+	if must(e.t, err); len(left) != 0 {
+		e.t.Errorf("temporary files are left: %v", left)
+	}
+}
+
+// chainSums reads the chain of the bundle directory and gives the number of
+// records. It fails the test when the chain is not good.
+func (e *env) chainSums() int {
+	e.t.Helper()
+	d, err := os.OpenRoot(filepath.Join(e.state, "bundle"))
+	must(e.t, err)
+	defer d.Close()
+	c, err := readChain(d, e.trust, ReadArchive)
+	must(e.t, err)
+	return len(c.sums)
+}
+
+// copyRecordSig writes the signature file of record 1 as the file of record n.
+func (e *env) copyRecordSig(n int) {
+	e.t.Helper()
+	e.write("bundle/"+recordName(n, "sig"), e.read(recordName(1, "sig")))
+}
+
+// snapDir copies each file of the directory, to restore it after a crash.
+func snapDir(t *testing.T, dir string) map[string][]byte {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	must(t, err)
+	m := map[string][]byte{}
+	for _, d := range ents {
+		b, err := os.ReadFile(filepath.Join(dir, d.Name()))
+		must(t, err)
+		m[d.Name()] = b
+	}
+	return m
+}
+
+// restoreDir makes the directory hold the files of m and no other entry.
+func restoreDir(t *testing.T, dir string, m map[string][]byte) {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	must(t, err)
+	for _, d := range ents {
+		must(t, os.RemoveAll(filepath.Join(dir, d.Name())))
+	}
+	for n, b := range m {
+		must(t, os.WriteFile(filepath.Join(dir, n), b, 0o600))
+	}
+}
+
+// recordStop is a step of the record write that has a name for the Step hook.
+type recordStop struct{ step, name string }
+
+// recordStops are the steps of the write of record 1, in order. The hook gives
+// the name of the temporary file, and for "dirsync" the name ".".
+func recordStops() []recordStop {
+	var stops []recordStop
+	for _, name := range []string{"rotation-1.cbnd.tmp", "rotation-1.sig.tmp"} {
+		for _, step := range []string{"remove", "create", "write", "sync", "close"} {
+			stops = append(stops, recordStop{step, name})
+		}
+	}
+	return append(stops, recordStop{"rename", "rotation-1.sig.tmp"}, recordStop{"rename", "rotation-1.cbnd.tmp"}, recordStop{"dirsync", "."})
+}
+
+// T-S-38, T-S-20: a crash at each step of the record write leaves a bundle
+// directory that a start loads. The chain is good after the load. No
+// temporary file of a record is left. The test restores the files as they were
+// at the crash. The cleanup of a failed write does not run in a crash.
+func TestTS38RecordWriteCrashSafe(t *testing.T) {
+	for _, s := range recordStops() {
+		t.Run(s.step+" "+s.name, func(t *testing.T) {
+			e := running(t)
+			e.putBoth(e.keys()[0], newKey(3, "k3"), ver(3))
+			dir := filepath.Join(e.state, "bundle")
+			var snap map[string][]byte
+			state := e.read(StateName)
+			setStep(t, func(step, name string) error {
+				// The write of the version state syncs the directory too. It
+				// comes after the record and changes the state file first.
+				if step == s.step && name == s.name && snap == nil && bytes.Equal(e.read(StateName), state) {
+					snap = snapDir(t, dir)
+					return safefiletest.Crash
+				}
+				return nil
+			})
+			if b, err := e.l.Load(false); b != nil || err == nil || snap == nil {
+				t.Fatalf("got %v, %v, crashed %v", b, err, snap != nil)
+			}
+			stepFn = nil
+			restoreDir(t, dir, snap)
+			b, err := e.loader("bundle/current.cbnd").Load(true)
+			must(t, err)
+			if b.Manifest().Version != ver(3) || e.chainSums() != 1 {
+				t.Errorf("version %s, or the chain has no record", b.Manifest().Version)
+			}
+			e.noTemps()
+		})
+	}
+}
+
+// T-S-38, T-S-20: a failed step of the record write gives a state fault. It
+// leaves no file of the record and no temporary file. The loader keeps its key.
+func TestTS38RecordWriteStepFails(t *testing.T) {
+	for _, s := range recordStops() {
+		t.Run(s.step+" "+s.name, func(t *testing.T) {
+			e := running(t)
+			k1 := e.keys()[0]
+			e.putBoth(k1, newKey(3, "k3"), ver(3))
+			failStep(t, s.step, s.name, errInjected)
+			if _, err := e.l.Load(false); err != ErrStateFault {
+				t.Fatalf("got %v", err)
+			}
+			e.absent(1)
+			e.noTemps()
+			stepFn = nil
+			e.putBy(k1, ver(4))
+			if _, err := e.l.Load(false); err != nil {
+				t.Errorf("old key in memory: %v", err)
+			}
+		})
+	}
+}
+
+// T-S-38, T-S-20: a removed record is gone when the directory sync runs. The
+// test sees the record at the sync of the write and no file at the sync of the
+// removal. This holds when the chain check fails and when the write of the
+// version state fails.
+func TestTS38RemovedRecordIsSynced(t *testing.T) {
+	for _, name := range []string{"chain check fails", "version state write fails"} {
+		t.Run(name, func(t *testing.T) {
+			e := running(t)
+			e.putBoth(e.keys()[0], newKey(3, "k3"), ver(3))
+			if name == "chain check fails" {
+				calls := 0
+				e.l.decompress = func(b []byte) (*Archive, error) {
+					if calls++; calls > 1 {
+						return nil, ErrArchiveInvalid
+					}
+					return ReadArchive(b)
+				}
+			} else {
+				must(t, os.MkdirAll(filepath.Join(e.state, "bundle", stateTempName, "x"), 0o700))
+			}
+			var seen []bool
+			setStep(t, func(step, name string) error {
+				if step == "dirsync" && name == "." {
+					seen = append(seen, e.has("rotation-1.cbnd") || e.has("rotation-1.sig"))
+				}
+				return nil
+			})
+			if _, err := e.l.Load(false); err != ErrStateFault {
+				t.Fatalf("got %v", err)
+			}
+			if !slices.Equal(seen, []bool{true, false}) {
+				t.Errorf("record present at each directory sync: %v; want [true false]", seen)
+			}
+			e.absent(1)
+		})
+	}
+}
+
+// T-S-38, T-S-20: a start removes a lone signature file at the next record
+// number. Then it syncs the directory, before any other write step. The next
+// load of the transition bundle that a record holds works.
+func TestTS38StartRemovesLoneSignature(t *testing.T) {
+	e := running(t)
+	e.rotates(e.keys()[0], newKey(3, "k3"), ver(3))
+	e.copyRecordSig(2)
+	var trace []string
+	setStep(t, func(step, name string) error {
+		trace = append(trace, fmt.Sprintf("%s %s sig=%v", step, name, e.has("rotation-2.sig")))
+		return nil
+	})
+	l := e.loader("bundle/current.cbnd")
+	if _, err := l.Load(true); err != nil || !l.Healthy() {
+		t.Fatalf("start: %v", err)
+	}
+	if len(trace) == 0 || trace[0] != "dirsync . sig=false" {
+		t.Errorf("steps %q; want the directory sync first, with the file removed", trace)
+	}
+	e.absent(2)
+	if e.chainSums() != 1 {
+		t.Error("the chain lost a record")
+	}
+}
+
+// T-S-38, T-S-20: a start removes a lone signature file with no record
+// before it. That is the leftover of a crash at the first record. The start
+// load then checks the bundle against the compiled trust set only. The
+// transition bundle loads and writes its record again. A bundle that the new
+// key signs gives bad_sig. The file stays removed.
+func TestTS38StartRemovesLoneSignatureOfFirstRecord(t *testing.T) {
+	k3 := newKey(3, "k3")
+	for _, name := range []string{"transition bundle", "bundle of the new key"} {
+		t.Run(name, func(t *testing.T) {
+			e := running(t)
+			e.rotates(e.keys()[0], k3, ver(3))
+			if name != "transition bundle" {
+				e.putBy(k3, ver(4))
+			}
+			must(t, os.Remove(filepath.Join(e.state, "bundle", "rotation-1.cbnd")))
+			_, err := e.loader("bundle/current.cbnd").Load(true)
+			if name == "transition bundle" {
+				if err != nil || e.chainSums() != 1 {
+					t.Errorf("got %v, or the record is not whole", err)
+				}
+			} else if err != ErrBadSig || e.has("rotation-1.sig") {
+				t.Errorf("got %v; want bad_sig and no signature file", err)
+			}
+		})
+	}
+}
+
+// T-S-38, T-S-20: the signature file of a crash is removed only when nothing
+// else is wrong. A failed removal and a failed directory sync give a state
+// fault. The next start load tries again and works.
+func TestTS38StartRemovalFails(t *testing.T) {
+	t.Run("removal", func(t *testing.T) {
+		e := running(t)
+		e.rotates(e.keys()[0], newKey(3, "k3"), ver(3))
+		// A directory that is not empty at the name cannot be removed.
+		must(t, os.MkdirAll(filepath.Join(e.state, "bundle", "rotation-2.sig", "x"), 0o700))
+		l := e.loader("bundle/current.cbnd")
+		e.fault(l, true)
+		must(t, os.RemoveAll(filepath.Join(e.state, "bundle", "rotation-2.sig")))
+		e.copyRecordSig(2)
+		if _, err := l.Load(true); err != nil || !l.Healthy() {
+			t.Errorf("next start: %v", err)
+		}
+		e.absent(2)
+	})
+	t.Run("directory sync", func(t *testing.T) {
+		e := running(t)
+		e.rotates(e.keys()[0], newKey(3, "k3"), ver(3))
+		e.copyRecordSig(2)
+		failStep(t, "dirsync", ".", errInjected)
+		l := e.loader("bundle/current.cbnd")
+		if _, err := l.Load(true); err != ErrStateFault || l.Healthy() {
+			t.Fatalf("got %v, or healthy", err)
+		}
+		stepFn = nil
+		if _, err := l.Load(true); err != nil || !l.Healthy() {
+			t.Errorf("next start: %v", err)
+		}
+	})
+}
+
+// T-S-38, T-S-20: a file that is not the leftover of a crash stays a state
+// fault at a start. A start changes no file. The cases are a lone archive and
+// a gap. They also are a lone signature file below the top. And they are a lone
+// signature file with an entry above it, and one at record 9.
+func TestTS38LoneFilesStayFaults(t *testing.T) {
+	two := func(e *env) {
+		e.rotates(e.keys()[0], newKey(3, "k3"), ver(3))
+		e.rotates(newKey(3, "k3"), newKey(4, "k4"), ver(4))
+	}
+	eight := func(e *env) {
+		cur := e.keys()[0]
+		for i := 1; i <= 8; i++ {
+			next := newKey(byte(10+i), fmt.Sprintf("r%d", i))
+			e.rotates(cur, next, ver(2+i))
+			cur = next
+		}
+	}
+	cases := []struct {
+		name string
+		do   func(e *env)
+	}{
+		{"lone archive, first", func(e *env) { e.write("bundle/rotation-1.cbnd", e.read("current.cbnd")) }},
+		{"lone archive, at the top", func(e *env) {
+			e.rotates(e.keys()[0], newKey(3, "k3"), ver(3))
+			e.write("bundle/rotation-2.cbnd", e.read("rotation-1.cbnd"))
+		}},
+		{"gap", func(e *env) {
+			e.rotates(e.keys()[0], newKey(3, "k3"), ver(3))
+			dir := filepath.Join(e.state, "bundle")
+			must(e.t, os.Rename(filepath.Join(dir, "rotation-1.cbnd"), filepath.Join(dir, "rotation-2.cbnd")))
+			must(e.t, os.Rename(filepath.Join(dir, "rotation-1.sig"), filepath.Join(dir, "rotation-2.sig")))
+		}},
+		{"lone signature file below the top", func(e *env) {
+			two(e)
+			must(e.t, os.Remove(filepath.Join(e.state, "bundle", "rotation-1.cbnd")))
+		}},
+		{"lone signature file with an entry above", func(e *env) {
+			e.rotates(e.keys()[0], newKey(3, "k3"), ver(3))
+			e.copyRecordSig(2)
+			e.copyRecordSig(3)
+		}},
+		{"lone signature file of record 9", func(e *env) {
+			eight(e)
+			e.copyRecordSig(9)
+		}},
+		{"lone signature file of record 9, one record", func(e *env) {
+			e.rotates(e.keys()[0], newKey(3, "k3"), ver(3))
+			e.copyRecordSig(9)
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := running(t)
+			c.do(e)
+			e.fault(e.loader("bundle/current.cbnd"), true)
+		})
+	}
+}
+
+// T-S-20: readChain changes nothing on disk. A bundle directory with only
+// rotation-1.cbnd, or only rotation-1.sig, gives a state fault and keeps the
+// file.
+func TestTS38ReadChainRemovesNothing(t *testing.T) {
+	for _, name := range []string{"rotation-1.cbnd", "rotation-1.sig"} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.write("bundle/"+name, []byte("x"))
+			d, err := os.OpenRoot(filepath.Join(e.state, "bundle"))
+			must(t, err)
+			defer d.Close()
+			if _, err := readChain(d, e.trust, ReadArchive); err != ErrStateFault {
+				t.Errorf("got %v", err)
+			}
+			if !e.has(name) {
+				t.Error("readChain removed the file")
+			}
+		})
+	}
+}
+
+// T-S-38, T-S-20: the check after the write of a record removes no file. A
+// lone signature file at the next number, put there after the start, gives a
+// state fault and stays. The new record is removed.
+func TestTS38PostWriteCheckRemovesNothing(t *testing.T) {
+	e := running(t)
+	k1 := e.keys()[0]
+	e.write("bundle/rotation-2.sig", []byte("x"))
+	e.putBoth(k1, newKey(3, "k3"), ver(3))
+	if _, err := e.l.Load(false); err != ErrStateFault {
+		t.Fatalf("got %v", err)
+	}
+	if !e.has("rotation-2.sig") {
+		t.Error("the check removed the file")
+	}
+	e.absent(1)
 }
