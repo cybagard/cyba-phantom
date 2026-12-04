@@ -1169,8 +1169,8 @@ func TestTS13_NoKeyOverRows(t *testing.T) {
 	}
 }
 
-// refusalText is the rule text of the refusal to make a new key over a state
-// that may hold an earlier key (SEC-16).
+// refusalText is the rule text of the refusal to make a new key. The state may
+// hold an earlier key (SEC-16).
 const refusalText = "is missing but the state directory may hold a signed checkpoint, evidence or leaves; no new key is made"
 
 // TestTS13_NoKeyAfterEvidenceWithoutCheckpoint runs a first start with no

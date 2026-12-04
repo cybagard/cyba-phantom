@@ -83,11 +83,11 @@ const VKeyName = vkeyName
 // equal origin (tlog.origin).
 //
 // The function makes a new key only on the first start. That needs no key
-// file, no sign of an earlier key (signed), and tree size 0. Such a sign is a
-// signer state, a spool entry, a checkpoint row, an event row with a leaf
-// index, or a store entry that did not open. If the key is missing and signed
-// is true, the function returns an error. The same holds when the tree has
-// leaves. The function makes no key then (SEC-16).
+// file, no sign of an earlier key (signed), and tree size 0. A sign is a
+// signer state or a spool entry. It is also a checkpoint row, an event row
+// with a leaf index, or a store entry that did not open. If the key is missing
+// and signed is true, the function returns an error. The same holds when the
+// tree has leaves. The function makes no key then (SEC-16).
 //
 // A new key gets a signer state. An entry at checkpoint.state is an error: the
 // function makes no key and keeps the entry. The function writes the key file
