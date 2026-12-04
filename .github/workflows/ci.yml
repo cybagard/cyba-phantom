@@ -325,9 +325,13 @@ jobs:
 
   build:
     # T-P-07: two builds must hash identically; the binary is statically
-    # linked and at most 25 MB, built under the 07 section 2 budget
-    # (1 vCPU / 512 MB cgroup). PERF_STRICT makes every skipped check a
-    # failure: no cgroup, limits not applied, or a missing tool.
+    # linked and at most 25 MB. The module compile and the link run in the
+    # 07 section 2 budget (1 vCPU / 512 MB cgroup). PERF_STRICT makes every
+    # skipped check a failure: no cgroup, limits not applied, or a missing tool.
+    # The cache is cold. Outside the cgroup, make perf gets the toolchain and
+    # the modules. It compiles the dependency and standard-library packages.
+    # Inside the cgroup, it compiles the module packages, links the binary
+    # and runs the checks.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
