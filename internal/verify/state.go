@@ -273,7 +273,8 @@ func (s *State) read() ([]byte, bool, error) {
 // differ, or the file is now absent or present, Update returns
 // ErrStateChanged. If the second read fails, it returns ErrState. After the
 // rename, Update syncs the directory. On each failure before the rename, Update
-// removes the temporary file and returns 0 with the error.
+// returns 0 with the error. It tries to remove the temporary file. If the file
+// stays, the next LoadState removes it.
 //
 // If the sync fails, the rename is done: the new checkpoint is the state file.
 // Update then sets the state to the new checkpoint. It returns the change that

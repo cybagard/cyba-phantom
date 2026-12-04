@@ -1356,9 +1356,12 @@ func (f writeFixture) wantEntries(t *testing.T, label string, n int) {
 	}
 }
 
-// entries is the number of files that the state needs: one for an old state,
+// replaceSteps are the steps that one safefile.Replace runs, in order.
+var replaceSteps = []string{"create", "write", "sync", "close", "check", "rename"}
+
+// stateFiles is the number of files that the state needs: one for an old state,
 // none for a first use.
-func (f writeFixture) entries() int {
+func (f writeFixture) stateFiles() int {
 	if f.old == nil {
 		return 0
 	}
@@ -1371,7 +1374,7 @@ func (f writeFixture) entries() int {
 // comes only after the rename.
 func TestTS38StateWriteFailedStep(t *testing.T) {
 	for _, first := range []bool{false, true} {
-		for _, step := range []string{"create", "write", "sync", "close", "check", "rename"} {
+		for _, step := range replaceSteps {
 			label := fmt.Sprintf("%s, first %v", step, first)
 			t.Run(label, func(t *testing.T) {
 				f := newWriteFixture(t, first)
@@ -1398,7 +1401,7 @@ func TestTS38StateWriteFailedStep(t *testing.T) {
 					t.Errorf("the directory sync ran %d times", dirSyncs)
 				}
 				f.wantFile(t, label, f.old)
-				f.wantEntries(t, label, f.entries())
+				f.wantEntries(t, label, f.stateFiles())
 				if !bytes.Equal(st.Bytes(), f.old) {
 					t.Errorf("Bytes: %q, want the old note", st.Bytes())
 				}
@@ -1435,6 +1438,88 @@ func TestTS14_StateChangedBeforeRename(t *testing.T) {
 	f.wantEntries(t, "changed", 1)
 }
 
+// T-S-14: on first use, an empty state file appears during the write. The
+// second read refuses it with ErrStateChanged. The empty file stays, and no
+// temporary file is left.
+func TestTS14_EmptyFileAppearsOnFirstUse(t *testing.T) {
+	f := newWriteFixture(t, true)
+	st, err := LoadState(f.dir, f.v, StateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, _ string) error {
+		if step == "close" { // this comes before the check
+			return os.WriteFile(f.file, nil, 0o600)
+		}
+		return nil
+	}})
+	got, err := st.Update(checkpointOf(t, f.v, f.next))
+	if got != 0 || err != ErrStateChanged {
+		t.Errorf("Update: %v, %v, want 0 and ErrStateChanged", got, err)
+	}
+	f.wantFile(t, "empty", []byte{})
+	f.wantEntries(t, "empty", 1)
+}
+
+// T-S-14: the write checks the state directory again. If the directory gets a
+// group or other permission bit after the load, Update gives ErrState. The state
+// file keeps the old bytes, no temporary file is made, and the directory sync
+// does not run.
+func TestTS14_DirectoryModeChangedBeforeWrite(t *testing.T) {
+	for _, mode := range []os.FileMode{0o750, 0o701, 0o707} {
+		t.Run(mode.String(), func(t *testing.T) {
+			f := newWriteFixture(t, false)
+			dirSyncs := 0
+			st, err := LoadState(f.dir, f.v, StateOptions{DirSync: func(*os.File) error { dirSyncs++; return nil }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			// Chmod, not Mkdir, so the umask does not change the mode.
+			if err := os.Chmod(f.dir, mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(f.dir, 0o700) })
+			got, err := st.Update(checkpointOf(t, f.v, f.next))
+			if got != 0 || err != ErrState {
+				t.Errorf("Update: %v, %v, want 0 and ErrState", got, err)
+			}
+			if dirSyncs != 0 {
+				t.Errorf("the directory sync ran %d times", dirSyncs)
+			}
+			f.wantFile(t, mode.String(), f.old)
+			f.wantEntries(t, mode.String(), f.stateFiles())
+			if !bytes.Equal(st.Bytes(), f.old) {
+				t.Errorf("Bytes: %q, want the old note", st.Bytes())
+			}
+		})
+	}
+}
+
+// T-S-14: if another user owns the state directory after the load, Update gives
+// ErrState and the state file keeps the old bytes.
+func TestTS14_DirectoryOwnerChangedBeforeWrite(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("os.Chown to another user needs root")
+	}
+	f := newWriteFixture(t, false)
+	st, err := LoadState(f.dir, f.v, StateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := os.Chown(f.dir, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Update(checkpointOf(t, f.v, f.next))
+	if got != 0 || err != ErrState {
+		t.Errorf("Update: %v, %v, want 0 and ErrState", got, err)
+	}
+	f.wantFile(t, "owner", f.old)
+	f.wantEntries(t, "owner", f.stateFiles())
+}
+
 // T-S-14: a good write runs the directory sync one time, through the DirSync
 // option. The write itself runs no "dirsync" step.
 func TestTS14_DirectorySyncOnce(t *testing.T) {
@@ -1453,8 +1538,8 @@ func TestTS14_DirectorySyncOnce(t *testing.T) {
 	if got, err := st.Update(checkpointOf(t, f.v, f.next)); got != StateUpdated || err != nil {
 		t.Fatalf("Update: %v, %v", got, err)
 	}
-	if want := []string{"create", "write", "sync", "close", "check", "rename"}; !slices.Equal(steps, want) {
-		t.Errorf("steps %v, want %v", steps, want)
+	if !slices.Equal(steps, replaceSteps) {
+		t.Errorf("steps %v, want %v", steps, replaceSteps)
 	}
 	if dirSyncs != 1 {
 		t.Errorf("the DirSync option ran %d times, want 1", dirSyncs)
@@ -1502,7 +1587,7 @@ func TestTS14_SyncErrorOnlyAfterRename(t *testing.T) {
 // removes the temporary file, and the directory then holds only the state file.
 func TestTS38StateWriteCrashMatrix(t *testing.T) {
 	for _, first := range []bool{false, true} {
-		for _, step := range []string{"create", "write", "sync", "close", "check", "rename"} {
+		for _, step := range replaceSteps {
 			label := fmt.Sprintf("%s, first %v", step, first)
 			t.Run(label, func(t *testing.T) {
 				f := newWriteFixture(t, first)
@@ -1523,7 +1608,7 @@ func TestTS38StateWriteCrashMatrix(t *testing.T) {
 				}
 				f.wantFile(t, label, f.old, f.next)
 				if step != "create" { // the crash comes before the file
-					f.wantEntries(t, label, f.entries()+1)
+					f.wantEntries(t, label, f.stateFiles()+1)
 				}
 				st.Close()
 
@@ -1533,7 +1618,7 @@ func TestTS38StateWriteCrashMatrix(t *testing.T) {
 				}
 				defer again.Close()
 				f.wantFile(t, label, f.old, f.next)
-				f.wantEntries(t, label, f.entries())
+				f.wantEntries(t, label, f.stateFiles())
 				if !bytes.Equal(again.Bytes(), f.old) {
 					t.Errorf("load after the crash: %q, want the old note", again.Bytes())
 				}
