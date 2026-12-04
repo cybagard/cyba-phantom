@@ -21,11 +21,12 @@ import (
 // It reports the names of .s, .S and .syso files, and does not read them.
 // A .syso file is an object file. The walk reports each selector with a
 // listed name. It also reports an import of unsafe, reflect, C, libc, or a
-// testdata, "_" or "." path. It reports a go:linkname comment, a symlink,
-// and a replace line of go.mod. Each site needs an allow entry. The walk
-// skips test files, testdata, and directories that start with "_" or ".".
-// It skips the top-level internal/safefile files. It does not read code of
-// other modules.
+// testdata, "_" or "." path. It reports a go:linkname comment and a symlink.
+// guardModSites reports each replace line of go.mod. Each site needs an
+// allow entry. The walk skips test files, testdata, and directories that
+// start with "_" or ".". It skips the .go, .s, .S and .syso files of the
+// top-level internal/safefile directory, but not a symlink there. It reads
+// a nested module below the root. It does not read the code of dependencies.
 
 // guardNames are the selector names that the walk reports.
 var guardNames = []string{
@@ -46,7 +47,7 @@ const guardTop = "internal/safefile"
 // guardOutside is the function key of a site outside a function.
 const guardOutside = "<package level>"
 
-// guardFileFn is the function key of a site that is a file or an import.
+// guardFileFn is the function key of a file, symlink, import or replace site.
 const guardFileFn = "<file>"
 
 // guardKey names a site. q is the qualifier: the text before the dot of the
