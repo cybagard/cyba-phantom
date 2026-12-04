@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/mod/sumdb/tlog"
+
 	"github.com/cybagard/cyba-phantom/internal/safefile/safefiletest"
 )
 
@@ -38,15 +40,16 @@ func anyName(string) bool { return true }
 
 func named(want string) func(string) bool { return func(name string) bool { return name == want } }
 
-// nth selects the n-th step with the name want, counted from 1.
-func nth(want string, n int) func(string, string) bool {
-	calls := 0
-	return func(step, _ string) bool {
-		if step != want {
-			return false
+// stateDirSync selects the sync of the state directory itself. With after
+// false it selects the sync before the fsync of the signer state file. With
+// after true it selects the one after it.
+func stateDirSync(after bool) func(string, string) bool {
+	synced := false
+	return func(step, name string) bool {
+		if step == "sync" && name == stateName+".tmp" {
+			synced = true
 		}
-		calls++
-		return calls == n
+		return step == "dirsync" && name == "." && synced == after
 	}
 }
 
@@ -105,7 +108,7 @@ func TestTS38_OpenReportsAFailedDirectorySync(t *testing.T) {
 				must(t, openTestLog(t, state).Close())
 			}
 			report, reports := counter()
-			inject(t).fail = nth("dirsync", 1)
+			inject(t).fail = on("dirsync", named("tlog"))
 			if _, err := OpenLog(state, "tlog", WithSyncFault(report)); err == nil {
 				t.Fatal("the open did not fail")
 			}
@@ -126,10 +129,10 @@ func TestTS38_SignerReportsAFailedSync(t *testing.T) {
 	}{
 		{"key file", on("sync", named(keyFile+".tmp")), 1},
 		{"public key file", on("sync", named(vkeyFile+".tmp")), 1},
-		{"keys directory", nth("dirsync", 1), 1},
-		{"state directory of the keys", nth("dirsync", 2), 1},
+		{"keys directory", on("dirsync", named(keysDir)), 1},
+		{"state directory of the keys", stateDirSync(false), 1},
 		{"signer state file", on("sync", named(stateName+".tmp")), 1},
-		{"signer state directory", nth("dirsync", 3), 1},
+		{"signer state directory", stateDirSync(true), 1},
 		{"write", on("write", anyName), 0},
 		{"link", on("link", anyName), 0},
 		{"create", on("create", anyName), 0},
@@ -158,7 +161,7 @@ func TestTS38_SignerReportsAFailedSyncOfTheRewrittenPublicKey(t *testing.T) {
 		want int
 	}{
 		{"file", on("sync", named(vkeyFile+".tmp")), 1},
-		{"directory", nth("dirsync", 1), 1},
+		{"directory", on("dirsync", anyName), 1}, // the only directory sync
 		{"write", on("write", anyName), 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -213,6 +216,97 @@ func TestTS38_CheckpointerReportsAFailedSync(t *testing.T) {
 				t.Errorf("%d reports, want %d", *reports, c.want)
 			}
 		})
+	}
+}
+
+// T-S-38: a refusal of the directory rule is not a failed fsync. A link, a
+// wrong mode, or a missing directory gives no report.
+func TestTS38_RefusedDirectoryDoesNotReport(t *testing.T) {
+	t.Run("log directory is a link", func(t *testing.T) {
+		state, dir := newLogState(t)
+		must(t, os.Mkdir(filepath.Join(dir, "real"), 0o700))
+		must(t, os.Symlink("real", filepath.Join(dir, "tlog")))
+		report, reports := counter()
+		if _, err := OpenLog(state, "tlog", WithSyncFault(report)); err == nil {
+			t.Fatal("the open did not fail")
+		}
+		if *reports != 0 {
+			t.Errorf("%d reports, want 0", *reports)
+		}
+	})
+	t.Run("state directory mode", func(t *testing.T) {
+		state, dir := newLogState(t)
+		must(t, os.Chmod(dir, 0o750))
+		report, reports := counter()
+		if _, err := OpenLog(state, "tlog", WithSyncFault(report)); err == nil {
+			t.Fatal("the open did not fail")
+		}
+		if *reports != 0 {
+			t.Errorf("%d reports, want 0", *reports)
+		}
+	})
+	t.Run("keys directory mode", func(t *testing.T) {
+		root, dir := newState(t)
+		report, reports := counter()
+		// After the last key file, the keys directory gets a mode that the rule
+		// refuses. The sync of the keys directory then refuses it.
+		inject(t).fail = func(step, name string) bool {
+			if step == "sync" && name == vkeyFile+".tmp" {
+				must(t, os.Chmod(filepath.Join(dir, keysDir), 0o755))
+			}
+			return false
+		}
+		_, err := LoadOrCreateSigner(root, nil, testOrigin, false, 0, WithSyncFault(report))
+		if err == nil || !strings.Contains(err.Error(), "cannot sync the directory") {
+			t.Fatalf("the first start gave %v, want a refused sync of the directory", err)
+		}
+		if *reports != 0 {
+			t.Errorf("%d reports, want 0", *reports)
+		}
+	})
+}
+
+// T-S-38: Open syncs the directories of the tiles again. A failed fsync
+// there reports one time.
+func TestTS38_OpenReportsAFailedTileDirectorySync(t *testing.T) {
+	state, _ := newLogState(t)
+	l := openTestLog(t, state)
+	appendTo(t, l, 0, 3)
+	must(t, l.Close())
+	report, reports := counter()
+	inject(t).fail = on("dirsync", func(n string) bool { return strings.HasPrefix(n, "tile/") })
+	if _, err := OpenLog(state, "tlog", WithSyncFault(report)); err == nil {
+		t.Fatal("the open did not fail")
+	}
+	if *reports != 1 {
+		t.Errorf("%d reports, want 1", *reports)
+	}
+}
+
+// T-S-38: after a delete of a stale partial tile file, a failed fsync of its
+// directory reports one time.
+func TestTS38_FailedSyncAfterDeletingStaleTileFileReports(t *testing.T) {
+	state, dir := newLogState(t)
+	report, reports := counter()
+	l, err := OpenLog(state, "tlog", WithSyncFault(report))
+	must(t, err)
+	t.Cleanup(func() { l.Close() })
+	appendTo(t, l, 0, 3)
+	partial := filepath.Join(dir, "tlog", tilePath(tlog.Tile{H: TileHeight}, 3))
+	// The tile gets full, so the first partial file is stale. The batch
+	// deletes it and then syncs the tile directory again.
+	inject(t).fail = func(step, name string) bool {
+		if step != "dirsync" || !strings.HasPrefix(name, "tile/") {
+			return false
+		}
+		_, err := os.Lstat(partial)
+		return errors.Is(err, os.ErrNotExist)
+	}
+	if _, err := l.AppendBatch(batchOf(3, 300)); err == nil {
+		t.Fatal("the append did not fail")
+	}
+	if *reports != 1 {
+		t.Errorf("%d reports, want 1", *reports)
 	}
 }
 

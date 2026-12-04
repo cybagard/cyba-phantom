@@ -1373,8 +1373,8 @@ func syncDirs(r *os.Root, dir string, report func()) error {
 
 // syncOneDir calls fsync on dir only, with safefile.SyncDir. Each error
 // matches safefile.ErrMayBeRenamed. A refusal of a directory part has the name
-// of that part and the reason that syncRule knows. A failed fsync goes to
-// report (SEC-44).
+// of that part and the reason that syncRule knows. A failed fsync, not a
+// refusal of the directory rule, goes to report (SEC-44).
 func syncOneDir(r *os.Root, dir string, report func()) error {
 	err := safefile.SyncDir(r, dir, dirRule)
 	if err == nil {

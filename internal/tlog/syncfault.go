@@ -32,9 +32,14 @@ func reportOf(opts []Option) func() {
 }
 
 // reportSync calls report when err comes from a failed fsync of a file or of a
-// directory. Other steps of a write do not report.
+// directory. A refusal of the directory rule also matches safefile.ErrDirSync.
+// It has a *safefile.Error, so it does not report. Other steps do not report.
 func reportSync(report func(), err error) {
-	if report != nil && (errors.Is(err, safefile.ErrSync) || errors.Is(err, safefile.ErrDirSync)) {
+	if report == nil {
+		return
+	}
+	if errors.Is(err, safefile.ErrSync) ||
+		errors.Is(err, safefile.ErrDirSync) && !errors.As(err, new(*safefile.Error)) {
 		report()
 	}
 }
