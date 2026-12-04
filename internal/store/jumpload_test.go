@@ -194,11 +194,11 @@ type loadChunk struct {
 }
 
 // loadCheckAges checks the data of the chunk test with the oracle. The grace
-// rows move the time of a row by 15.8 d. A row of 90 d or more stays older than
-// 90 d. Each other row stays older than the cutoff of its step (30 d for the
-// event rows, 7 d for the session rows) and younger than 90 d. So the refused
-// rows, which are at 60 d, are older than 30 d and younger than 90 d. Only the
-// raw delete can remove them.
+// rows move the time of a row by 15.8 d. A row of more than 90 d stays older
+// than 90 d. Each other row stays younger than 90 d. It also stays older than
+// the cutoff of its step: 30 d for the event rows, 7 d for the session rows.
+// So the refused rows, which are at 60 d, are older than 30 d and younger than
+// 90 d. Only the raw delete can remove them.
 func loadCheckAges(t *testing.T, db *sql.DB, grace []graceRow) {
 	t.Helper()
 	old := rollCutoff(90)
@@ -233,7 +233,7 @@ func loadCheckAges(t *testing.T, db *sql.DB, grace []graceRow) {
 // budget plus its last step call plus loadSlack. Without -race, one step call
 // takes less than loadCallMax of real time. With -race, the test logs the
 // longest call. The probes find the step of a call by the rows that it
-// changes: each probe column has rows that only one step can change. Each
+// changes. Each probe column has rows that only one step can change. Each
 // corrected step has work in 2 or more chunks.
 func TestTU27ChunksWith360GraceRowsEndInTheirBudget(t *testing.T) {
 	r := newRig(t, 8)
@@ -362,9 +362,9 @@ func hundredDays(t *testing.T, db *sql.DB, st int64) string {
 }
 
 // hundredRun seeds the 100-day data set before st and runs the schedule s. With
-// withCap, a second run has a cap of 95 % of the pages in use after the first
-// run, as TestTU11CapRunOverAHundredDays does. It returns the counts of
-// hundredDays, and with the cap also the request days that are left.
+// withCap, a second run has a cap. The cap is 95 % of the pages in use after
+// the first run, as in TestTU11CapRunOverAHundredDays. The result has the
+// counts of hundredDays. With the cap, it also has the request days left.
 func hundredRun(t *testing.T, r *rig, s *Schedule, st time.Time, withCap bool) string {
 	t.Helper()
 	capDatasetAt(t, r, st)
