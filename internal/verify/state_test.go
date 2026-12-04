@@ -662,11 +662,18 @@ func TestTS14_LeftoverTemporaryFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	digits := "0123456789abcdef"
+	alpha := "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" // all 32 of the new form
 	var gone []string
-	for i := 0; i < 2*leftoverBatch+1; i++ {
+	for i := 0; i < 2*leftoverBatch+1; i++ { // the form of an older build
 		gone = append(gone, leftover(t, dir, fmt.Sprintf("%s.tmp-%016x", name, i)))
 	}
 	gone = append(gone, name+".tmp-"+digits)
+	for i := 0; i < 2*leftoverBatch+1; i++ { // the new form
+		gone = append(gone, leftover(t, dir, fmt.Sprintf("%s.tmp-%s%c%c", name, alpha[:26], alpha[i/32], alpha[i%32])))
+	}
+	for _, n := range []string{alpha[:26], alpha[1:27], alpha, alpha + alpha} {
+		gone = append(gone, leftover(t, dir, name+".tmp-"+n))
+	}
 	keep := []string{
 		name + ".tmp-" + strings.ToUpper(digits),
 		name + ".tmp-" + digits[:15],
@@ -679,6 +686,30 @@ func TestTS14_LeftoverTemporaryFiles(t *testing.T) {
 		"x" + name + ".tmp-" + digits,
 		"ffffffff.note.tmp-" + digits, // the temporary file of another key
 		"other",
+		name + ".tmp-" + alpha[:25],                    // one character short
+		name + ".tmp-" + alpha[:25] + "a",              // lower case
+		name + ".tmp-" + alpha[:25] + "0",              // not in the alphabet
+		name + ".tmp-" + alpha[:25] + "1",              // not in the alphabet
+		name + ".tmp-" + alpha[:25] + "8",              // not in the alphabet
+		name + ".tmp-" + alpha[:25] + "9",              // not in the alphabet
+		name + ".tmp-" + alpha[:26] + ".x",             // a suffix
+		name + "x.tmp-" + alpha[:26],                   // a longer state name
+		"x" + name + ".tmp-" + alpha[:26],              // a longer state name
+		"ffffffff.note.tmp-" + alpha[:26],              // another key
+		name + ".tmp" + alpha[:26],                     // no dash
+		name + ".tmp-" + alpha[:10] + "a" + alpha[:16], // lower case inside
+		name + ".tmp-" + strings.Repeat("a", 26),       // 26 lower case
+		name + ".tmp-" + strings.ToUpper(digits) + "A", // 17 characters
+	}
+	for _, k := range keep {
+		if st := (&State{name: name}); st.isLeftover(k) {
+			t.Errorf("%s: is a leftover name", k)
+		}
+	}
+	for _, g := range gone {
+		if st := (&State{name: name}); !st.isLeftover(g) {
+			t.Errorf("%s: is no leftover name", g)
+		}
 	}
 	for _, k := range keep {
 		leftover(t, dir, k)
@@ -722,8 +753,9 @@ func TestTS14_LeftoverTemporaryFiles(t *testing.T) {
 // T-S-14: the temporary name of a write is a leftover name. The next
 // LoadState removes a file with that name.
 func TestTS14_WriteNameIsLeftoverName(t *testing.T) {
-	_, text := newKey(t, origin)
+	s, text := newKey(t, origin)
 	v, _ := ParseKey([]byte(text))
+	l, _ := realLog(t, 10)
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -732,17 +764,36 @@ func TestTS14_WriteNameIsLeftoverName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The write path makes each name: a crash at the rename leaves the
+	// temporary file.
+	var tmp string
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
+		if step == "rename" {
+			tmp = name
+			return safefiletest.Crash
+		}
+		return nil
+	}})
+	cp := checkpointAt(t, l, s, 10)
 	var made []string
 	for i := 0; i < 8; i++ {
-		tmp, err := st.tmpName()
-		if err != nil {
-			t.Fatal(err)
+		tmp = ""
+		if _, err := st.Update(checkpointOf(t, v, cp)); err == nil {
+			t.Fatal("the crash gave no error")
+		}
+		if !strings.HasPrefix(tmp, StateFileName(v)+".tmp-") || len(tmp) < len(StateFileName(v))+5+26 {
+			t.Fatalf("%q: not the form of a temporary file", tmp)
 		}
 		if !st.isLeftover(tmp) {
 			t.Errorf("%q: not a leftover name", tmp)
 		}
-		made = append(made, leftover(t, dir, tmp))
+		if _, err := os.Lstat(filepath.Join(dir, tmp)); err != nil {
+			t.Fatalf("the crash left no temporary file: %v", err)
+		}
+		made = append(made, tmp)
 	}
+	// A file of the form of an older build goes too.
+	made = append(made, leftover(t, dir, StateFileName(v)+".tmp-0123456789abcdef"))
 	st.Close()
 
 	st, err = LoadState(dir, v, StateOptions{})
@@ -1253,5 +1304,354 @@ func TestTS14_LockedErrorText(t *testing.T) {
 		if !errors.Is(err, ErrState) {
 			t.Errorf("%s: does not match ErrState", name)
 		}
+	}
+}
+
+// writeFixture is a state directory for the write tests. The old note is in the
+// state file, or the directory is empty for a first use.
+type writeFixture struct {
+	v         note.Verifier
+	dir, file string
+	old, next []byte // the note in the file before, and the note to write
+}
+
+func newWriteFixture(t *testing.T, first bool) writeFixture {
+	t.Helper()
+	s, text := newKey(t, origin)
+	v, _ := ParseKey([]byte(text))
+	l, _ := realLog(t, 10)
+	dir := t.TempDir()
+	// t.TempDir makes the directory with the umask.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := writeFixture{v: v, dir: dir, file: filepath.Join(dir, StateFileName(v)), next: checkpointAt(t, l, s, 10)}
+	if !first {
+		f.old = checkpointAt(t, l, s, 5)
+		if err := os.WriteFile(f.file, f.old, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f
+}
+
+// wantFile checks that the state file holds one of the notes, or no file when
+// the note is nil.
+func (f writeFixture) wantFile(t *testing.T, label string, notes ...[]byte) {
+	t.Helper()
+	got, err := os.ReadFile(f.file)
+	for _, n := range notes {
+		if n == nil && errors.Is(err, fs.ErrNotExist) || n != nil && err == nil && bytes.Equal(got, n) {
+			return
+		}
+	}
+	t.Errorf("%s: the state file holds %q (%v)", label, got, err)
+}
+
+// wantEntries checks the number of entries in the directory.
+func (f writeFixture) wantEntries(t *testing.T, label string, n int) {
+	t.Helper()
+	if got := strings.Count(snapshot(t, f.dir), "\n"); got != n {
+		t.Errorf("%s: %d entries in the directory, want %d:\n%s", label, got, n, snapshot(t, f.dir))
+	}
+}
+
+// replaceSteps are the steps that one safefile.Replace runs, in order.
+var replaceSteps = []string{"create", "write", "sync", "close", "check", "rename"}
+
+// stateFiles is the number of files that the state needs: one for an old state,
+// none for a first use.
+func (f writeFixture) stateFiles() int {
+	if f.old == nil {
+		return 0
+	}
+	return 1
+}
+
+// T-S-38: a failed step of the write gives ErrState, and nothing else. The
+// state file keeps its old bytes, or stays absent on first use. The object does
+// not change. No temporary file is left. The directory sync does not run: it
+// comes only after the rename.
+func TestTS38StateWriteFailedStep(t *testing.T) {
+	for _, first := range []bool{false, true} {
+		for _, step := range replaceSteps {
+			label := fmt.Sprintf("%s, first %v", step, first)
+			t.Run(label, func(t *testing.T) {
+				f := newWriteFixture(t, first)
+				dirSyncs := 0
+				st, err := LoadState(f.dir, f.v, StateOptions{DirSync: func(*os.File) error { dirSyncs++; return nil }})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer st.Close()
+				safefiletest.Set(t, safefiletest.Hooks{Step: func(s, _ string) error {
+					if s == step {
+						return errors.New("step failed")
+					}
+					return nil
+				}})
+				got, err := st.Update(checkpointOf(t, f.v, f.next))
+				if got != 0 || err != ErrState {
+					t.Errorf("Update: %v, %v, want 0 and ErrState", got, err)
+				}
+				if errors.Is(err, ErrStateSync) || errors.Is(err, ErrStateChanged) {
+					t.Errorf("Update: %v matches another sentinel", err)
+				}
+				if dirSyncs != 0 {
+					t.Errorf("the directory sync ran %d times", dirSyncs)
+				}
+				f.wantFile(t, label, f.old)
+				f.wantEntries(t, label, f.stateFiles())
+				if !bytes.Equal(st.Bytes(), f.old) {
+					t.Errorf("Bytes: %q, want the old note", st.Bytes())
+				}
+				if cp, loaded := st.Checkpoint(); loaded != !first || (loaded && cp.size != 5) {
+					t.Errorf("Checkpoint: size %d, loaded %v", cp.size, loaded)
+				}
+			})
+		}
+	}
+}
+
+// T-S-14: the second read refuses a state that changes after the temporary
+// file is made. The changed file stays, and no temporary file is left. The
+// error is ErrStateChanged, with no wrap.
+func TestTS14_StateChangedBeforeRename(t *testing.T) {
+	f := newWriteFixture(t, false)
+	st, err := LoadState(f.dir, f.v, StateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	other := []byte("changed by another run\n")
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, _ string) error {
+		if step == "close" { // this comes before the check
+			return os.WriteFile(f.file, other, 0o600)
+		}
+		return nil
+	}})
+	got, err := st.Update(checkpointOf(t, f.v, f.next))
+	if got != 0 || err != ErrStateChanged {
+		t.Errorf("Update: %v, %v, want 0 and ErrStateChanged", got, err)
+	}
+	f.wantFile(t, "changed", other)
+	f.wantEntries(t, "changed", 1)
+}
+
+// T-S-14: on first use, an empty state file appears during the write. The
+// second read refuses it with ErrStateChanged. The empty file stays, and no
+// temporary file is left.
+func TestTS14_EmptyFileAppearsOnFirstUse(t *testing.T) {
+	f := newWriteFixture(t, true)
+	st, err := LoadState(f.dir, f.v, StateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, _ string) error {
+		if step == "close" { // this comes before the check
+			return os.WriteFile(f.file, nil, 0o600)
+		}
+		return nil
+	}})
+	got, err := st.Update(checkpointOf(t, f.v, f.next))
+	if got != 0 || err != ErrStateChanged {
+		t.Errorf("Update: %v, %v, want 0 and ErrStateChanged", got, err)
+	}
+	f.wantFile(t, "empty", []byte{})
+	f.wantEntries(t, "empty", 1)
+}
+
+// T-S-14: the write checks the state directory again. If the directory gets a
+// group or other permission bit after the load, Update gives ErrState. The
+// state file keeps the old bytes, no temporary file is made, and the directory
+// sync does not run.
+func TestTS14_DirectoryModeChangedBeforeWrite(t *testing.T) {
+	for _, mode := range []os.FileMode{0o750, 0o701, 0o707} {
+		t.Run(mode.String(), func(t *testing.T) {
+			f := newWriteFixture(t, false)
+			dirSyncs := 0
+			st, err := LoadState(f.dir, f.v, StateOptions{DirSync: func(*os.File) error { dirSyncs++; return nil }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			// Chmod, not Mkdir, so the umask does not change the mode.
+			if err := os.Chmod(f.dir, mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(f.dir, 0o700) })
+			got, err := st.Update(checkpointOf(t, f.v, f.next))
+			if got != 0 || err != ErrState {
+				t.Errorf("Update: %v, %v, want 0 and ErrState", got, err)
+			}
+			if dirSyncs != 0 {
+				t.Errorf("the directory sync ran %d times", dirSyncs)
+			}
+			f.wantFile(t, mode.String(), f.old)
+			f.wantEntries(t, mode.String(), f.stateFiles())
+			if !bytes.Equal(st.Bytes(), f.old) {
+				t.Errorf("Bytes: %q, want the old note", st.Bytes())
+			}
+		})
+	}
+}
+
+// T-S-14: another user owns the state directory after the load. Update gives
+// ErrState, and the state file keeps the old bytes.
+func TestTS14_DirectoryOwnerChangedBeforeWrite(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("os.Chown to another user needs root")
+	}
+	f := newWriteFixture(t, false)
+	st, err := LoadState(f.dir, f.v, StateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := os.Chown(f.dir, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Update(checkpointOf(t, f.v, f.next))
+	if got != 0 || err != ErrState {
+		t.Errorf("Update: %v, %v, want 0 and ErrState", got, err)
+	}
+	f.wantFile(t, "owner", f.old)
+	f.wantEntries(t, "owner", f.stateFiles())
+}
+
+// T-S-14: a good write runs the directory sync one time, through the DirSync
+// option. The write itself runs no "dirsync" step.
+func TestTS14_DirectorySyncOnce(t *testing.T) {
+	f := newWriteFixture(t, false)
+	dirSyncs := 0
+	st, err := LoadState(f.dir, f.v, StateOptions{DirSync: func(*os.File) error { dirSyncs++; return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var steps []string
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, _ string) error {
+		steps = append(steps, step)
+		return nil
+	}})
+	if got, err := st.Update(checkpointOf(t, f.v, f.next)); got != StateUpdated || err != nil {
+		t.Fatalf("Update: %v, %v", got, err)
+	}
+	if !slices.Equal(steps, replaceSteps) {
+		t.Errorf("steps %v, want %v", steps, replaceSteps)
+	}
+	if dirSyncs != 1 {
+		t.Errorf("the DirSync option ran %d times, want 1", dirSyncs)
+	}
+}
+
+// T-S-14: the rename fails, so the new note is not the state: Update gives
+// ErrState and not ErrStateSync. A failed directory sync after the rename gives
+// ErrStateSync with the new note in the file and the object.
+func TestTS14_SyncErrorOnlyAfterRename(t *testing.T) {
+	f := newWriteFixture(t, false)
+	st, err := LoadState(f.dir, f.v, StateOptions{DirSync: func(*os.File) error { return errors.New("sync failed") }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	fail := true
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, _ string) error {
+		if fail && step == "rename" {
+			return errors.New("rename failed")
+		}
+		return nil
+	}})
+	got, err := st.Update(checkpointOf(t, f.v, f.next))
+	if got != 0 || err != ErrState {
+		t.Errorf("failed rename: %v, %v, want 0 and ErrState", got, err)
+	}
+	f.wantFile(t, "failed rename", f.old)
+	if !bytes.Equal(st.Bytes(), f.old) {
+		t.Error("failed rename: Bytes does not hold the old note")
+	}
+	fail = false
+	got, err = st.Update(checkpointOf(t, f.v, f.next))
+	if got != StateUpdated || err != ErrStateSync {
+		t.Errorf("failed sync: %v, %v, want StateUpdated and ErrStateSync", got, err)
+	}
+	f.wantFile(t, "failed sync", f.next)
+	if !bytes.Equal(st.Bytes(), f.next) {
+		t.Error("failed sync: Bytes does not hold the new note")
+	}
+}
+
+// T-S-38: a crash at each step that a write runs leaves the state file whole.
+// It holds the old bytes or the new bytes, never a part. The next LoadState
+// removes the temporary file, and the directory then holds only the state file.
+func TestTS38StateWriteCrashMatrix(t *testing.T) {
+	for _, first := range []bool{false, true} {
+		for _, step := range replaceSteps {
+			label := fmt.Sprintf("%s, first %v", step, first)
+			t.Run(label, func(t *testing.T) {
+				f := newWriteFixture(t, first)
+				st, err := LoadState(f.dir, f.v, StateOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				crashed := false
+				safefiletest.Set(t, safefiletest.Hooks{Step: func(s, _ string) error {
+					if s == step {
+						crashed = true
+						return safefiletest.Crash
+					}
+					return nil
+				}})
+				if _, err := st.Update(checkpointOf(t, f.v, f.next)); err == nil || !crashed {
+					t.Fatalf("Update: %v, crashed %v", err, crashed)
+				}
+				f.wantFile(t, label, f.old, f.next)
+				if step != "create" { // the crash comes before the file
+					f.wantEntries(t, label, f.stateFiles()+1)
+				}
+				st.Close()
+
+				again, err := LoadState(f.dir, f.v, StateOptions{})
+				if err != nil {
+					t.Fatalf("load after the crash: %v", err)
+				}
+				defer again.Close()
+				f.wantFile(t, label, f.old, f.next)
+				f.wantEntries(t, label, f.stateFiles())
+				if !bytes.Equal(again.Bytes(), f.old) {
+					t.Errorf("load after the crash: %q, want the old note", again.Bytes())
+				}
+			})
+		}
+	}
+}
+
+// T-S-38: the temporary file and the state file have mode 0600 under umask
+// 0377. The test sets the umask, so no t.Parallel.
+func TestTS38StateWriteModeUnderUmask(t *testing.T) {
+	f := newWriteFixture(t, true)
+	st, err := LoadState(f.dir, f.v, StateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	old := syscall.Umask(0o377)
+	defer syscall.Umask(old)
+	seen := false
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
+		if step == "rename" {
+			seen = true
+			if fi, err := os.Stat(filepath.Join(f.dir, name)); err != nil || fi.Mode() != 0o600 {
+				t.Errorf("temporary file: %v, %v", fi, err)
+			}
+		}
+		return nil
+	}})
+	if _, err := st.Update(checkpointOf(t, f.v, f.next)); err != nil || !seen {
+		t.Fatalf("Update: %v, rename seen %v", err, seen)
+	}
+	if fi, err := os.Stat(f.file); err != nil || fi.Mode() != 0o600 {
+		t.Errorf("state file: %v, %v", fi, err)
 	}
 }
