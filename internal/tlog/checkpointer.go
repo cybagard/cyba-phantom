@@ -355,9 +355,9 @@ func SignerState(root *os.Root) (size uint64, exists bool, err error) {
 
 // writeState replaces the signer state with the crash-safe rule: a temporary
 // file in the same directory, fsync, rename, fsync of the directory. The mode
-// is 0600. It does not follow a symlink and it does not change a mode.
+// is 0600. It does not follow a symlink at the final name.
 func writeState(root *os.Root, msg []byte) error {
-	if rule, err := replaceFile(root, stateName, string(msg), "."); err != nil {
+	if rule, err := replaceCrashSafe(root, stateName, string(msg), stateWrite); err != nil {
 		return stateError(rule, err)
 	}
 	return nil
