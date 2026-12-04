@@ -17,10 +17,10 @@ import (
 
 // T-S-38 (SEC-44): the walk reads the non-test .go, .s, .S and .syso files
 // of this module. It reports each selector with a listed name. It also
-// reports each form that hides a name. These are an import of unsafe,
-// reflect, C, libc or a testdata path, a go:linkname comment, an assembly
-// file, and a symlink. Each site needs an allow entry. The walk does not
-// read code of other modules.
+// reports each form that hides a name. One form is an import of unsafe,
+// reflect, C, libc or a testdata path. Other forms are a go:linkname
+// comment, an assembly file, and a symlink. Each site needs an allow entry.
+// The walk does not read code of other modules.
 
 // guardNames are the selector names that the walk reports.
 var guardNames = []string{
@@ -206,9 +206,9 @@ func guardWalk(dir string) (sites []guardSite, dots []string, err error) {
 	return sites, dots, err
 }
 
-// guardProblems gives one message for each failure. These are a dot import,
-// a site with no entry, a wrong count, a stale entry, and an entry with a
-// blank reason.
+// guardProblems gives one message for each failure. A failure is a dot
+// import, a site with no entry, or a wrong count. A stale entry and a blank
+// reason fail too.
 func guardProblems(sites []guardSite, dots []string, allow map[guardKey]guardEntry) []string {
 	var out []string
 	for _, d := range dots {
