@@ -210,11 +210,12 @@ fixtures:
 	$(GO) test ./internal/bundle -run TestTU08FixturesAreCurrent -update
 
 # T-P-07: two builds must hash identically; the binary is static and
-# <= 25 MB, built under the 07 §2 cgroup budget (1 vCPU / 512 MB).
+# <= 25 MB. The module compile and the link run in the 07 §2 cgroup
+# budget (1 vCPU / 512 MB).
 # Before the cgroup starts, perf-warm fills the build cache outside it. It
 # gets the toolchain and the modules. It compiles the packages outside the
 # main module that ./cmd/phantom imports, the standard library included. A
-# cold compile of the sqlite package needs more than 512 MB. perf-warm does
+# cold compile of the sqlite package can need more than 512 MB. perf-warm does
 # not build ./cmd/phantom or a package of the main module.
 # Inside the cgroup, perf-inner compiles the packages of the main module and
 # links the binary. It also runs the reproducibility, static-link and size
