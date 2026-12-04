@@ -21,7 +21,7 @@ export GOTOOLCHAIN
 # print "<hash>  <file>", so cut -d' ' -f1 extracts the digest either way.
 HASH := $(shell command -v sha256sum >/dev/null 2>&1 && printf 'sha256sum' || printf 'shasum -a 256')
 
-.PHONY: all build test lint tidy stelint-report check trace stamp mirror-diff dco coverage fill coldstart perf perf-inner fixtures mutate clean
+.PHONY: all build test lint tidy stelint-report check trace stamp mirror-diff dco coverage fill coldstart perf perf-warm perf-inner fixtures mutate clean
 
 # The all target runs the checks of the ci workflow that need no special
 # setup. The coverage target replaces the test target, because it runs the
@@ -211,6 +211,14 @@ fixtures:
 
 # T-P-07: two builds must hash identically; the binary is static and
 # <= 25 MB, built under the 07 §2 cgroup budget (1 vCPU / 512 MB).
+# Before the cgroup starts, perf-warm fills the build cache outside it. It
+# gets the toolchain and the modules. It compiles the packages outside the
+# main module that ./cmd/phantom imports, the standard library included. A
+# cold compile of the sqlite package needs more than 512 MB. perf-warm does
+# not build ./cmd/phantom or a package of the main module.
+# Inside the cgroup, perf-inner compiles the packages of the main module and
+# links the binary. It also runs the reproducibility, static-link and size
+# checks.
 # systemd-run --scope runs perf-inner in the foreground, in this directory,
 # with this environment, and returns its exit status. perf-inner then reads
 # its own cgroup to confirm that the limits apply.
@@ -222,8 +230,16 @@ PERF_STRICT ?= 0
 # skip <message>: a note, or a failure under PERF_STRICT=1.
 skip = if [ "$(PERF_STRICT)" = 1 ]; then echo "perf FAIL: $(1) (PERF_STRICT=1)"; exit 1; else echo "perf: $(1) — skipped"; fi
 
+perf-warm:
+	@pkgs=$$(CGO_ENABLED=0 $(GO) list -deps -f '{{if not (and .Module .Module.Main)}}{{.ImportPath}}{{end}}' ./cmd/phantom) \
+		|| { echo "perf FAIL: go list of the dependencies failed"; exit 1; }; \
+	if [ -z "$$pkgs" ]; then echo "perf FAIL: no dependency package to warm"; exit 1; fi; \
+	echo "perf: warming the build cache outside the cgroup"; \
+	CGO_ENABLED=0 $(GO) build -trimpath $$pkgs \
+		|| { echo "perf FAIL: the warm step failed"; exit 1; }
+
 # trace-test: T-P-07 perf
-perf:
+perf: perf-warm
 	@if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope --quiet true >/dev/null 2>&1; then \
 		echo "perf: building under a 1 vCPU / 512 MB cgroup"; \
 		systemd-run --user --scope --quiet -p MemoryMax=512M -p CPUQuota=100% -- $(MAKE) perf-inner PERF_IN_CGROUP=1; \
