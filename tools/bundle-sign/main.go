@@ -58,11 +58,17 @@
 // line of its new key. Another bundle needs a valid line of its manifest key
 // ID. verify prints the key IDs that verified.
 //
-// After a failed write or file sync, the tool tries to cut the output file to
-// size 0. After a failed close, or a failed open, sync or close of the
-// directory, the file stays with its data. The tool does not remove a file by
-// name. pack and sign do not check the directory of their output file. Use a
-// directory that only you can write. If not, another user can replace a name.
+// Each output file is made with safefile.CreateNew. The tool writes the data
+// to the temporary file "<name>.tmp", syncs it and links it to the output
+// name. Then it removes the temporary name and syncs the directory. The output
+// name never holds a part of the data. After a failed or interrupted write,
+// the output name is absent or holds all the data. An existing name gives an
+// error, and the file stays as it was. The next write of a name removes an
+// old "<name>.tmp". After a crash at the removal, the key file has two links.
+// sign and cosign remove "<key-file>.tmp" before they read the key file.
+// Only keygen checks the directory of its output file. pack, sign, cosign and
+// seal do not. Use a directory that only you can write. If not, another user
+// can replace a name.
 //
 // Every error text is fixed. Exit codes: 0 success, 1 failure, 2 usage.
 package main
@@ -172,47 +178,44 @@ func readFile(path string, limit int64, key bool, fail error) ([]byte, error) {
 // readInput reads every input file. Tests replace it to count the reads.
 var readInput = readFile
 
-// Tests replace these write and sync calls to make a failure.
-var (
-	writeTo = (*os.File).Write
-	syncOne = (*os.File).Sync
-	syncDir = (*os.File).Sync
-)
+var keyDirRule = safefile.Rule{Type: safefile.Dir, Owner: safefile.OwnerSelfOrRoot, Forbid: 0o022}
 
-// writeNew makes the file at path with mode perm and writes b. It never
-// overwrites a file. It syncs the file and then its directory. It never
-// removes a file by name. If the write or the file sync fails, it tries to
-// truncate the open file to size 0. If the truncate fails, the partial data
-// stays. writeNew does not check the directory of the path. The caller must
-// use a directory that only the user can write.
-func writeNew(path string, b []byte, perm fs.FileMode) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+// outDirRule is the directory rule of the output files other than the key
+// file. It refuses no directory that an output write accepts.
+var outDirRule = safefile.Rule{Type: safefile.Dir, Owner: safefile.OwnerAny}
+
+// writeNew makes the file at path with mode perm and writes b. It uses
+// safefile.CreateNew in the directory of the absolute path, with the directory
+// rule dir. It never overwrites an entry. Each failure gives errWrite.
+func writeNew(path string, b []byte, perm fs.FileMode, dir safefile.Rule) error {
+	abs, _ := filepath.Abs(path)
+	root, err := os.OpenRoot(filepath.Dir(abs))
 	if err != nil {
 		return errWrite
 	}
-	if _, err = writeTo(f, b); err == nil {
-		err = syncOne(f)
-	}
-	if err != nil {
-		_ = f.Truncate(0)
-		_ = f.Close()
-		return errWrite
-	}
-	if f.Close() != nil {
-		return errWrite
-	}
-	d, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return errWrite
-	}
-	err = syncDir(d)
-	if closeErr := d.Close(); err != nil || closeErr != nil {
+	defer root.Close()
+	w := safefile.WriteRule{Mode: perm, Temp: safefile.TempFixed, Dir: dir}
+	if safefile.CreateNew(root, filepath.Base(abs), b, w) != nil {
 		return errWrite
 	}
 	return nil
 }
 
-var keyDirRule = safefile.Rule{Type: safefile.Dir, Owner: safefile.OwnerSelfOrRoot, Forbid: 0o022}
+// removeLeftover removes the file "<key path>.tmp" of an interrupted keygen.
+// It works in the open key directory and follows no link. A missing file is
+// no error. A failed removal gives errKey.
+func removeLeftover(keyPath string) error {
+	abs, _ := filepath.Abs(keyPath)
+	root, err := os.OpenRoot(filepath.Dir(abs))
+	if err != nil {
+		return errKey
+	}
+	defer root.Close()
+	if err := root.Remove(filepath.Base(abs) + ".tmp"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return errKey
+	}
+	return nil
+}
 
 // checkKeyDir checks the directory of the key file and all its parents. A
 // failure gives errKey. The key file can be absent, so the check of the
@@ -271,7 +274,7 @@ func keygen(a []string, out io.Writer) error {
 	if err := printLine(out, line); err != nil {
 		return err
 	}
-	return writeNew(path, []byte(a[0]+" "+b64.EncodeToString(priv.Seed())+"\n"), 0o600)
+	return writeNew(path, []byte(a[0]+" "+b64.EncodeToString(priv.Seed())+"\n"), 0o600, keyDirRule)
 }
 
 // printLine writes the text and a newline to out. A failure gives errWrite.
@@ -287,6 +290,9 @@ func printLine(out io.Writer, text ...any) error {
 // keyID.
 func loadKey(keyID, keyPath string) (ed25519.PrivateKey, error) {
 	if err := checkKeyDir(keyPath); err != nil {
+		return nil, err
+	}
+	if err := removeLeftover(keyPath); err != nil {
 		return nil, err
 	}
 	b, err := readInput(keyPath, maxSmall, true, errKey)
@@ -330,7 +336,7 @@ func signLine(keyID, keyPath, archivePath string) (string, error) {
 func sign(a []string, _ io.Writer) error {
 	line, err := signLine(a[0], a[1], a[2])
 	if err == nil {
-		err = writeNew(a[3], []byte(line), 0o644)
+		err = writeNew(a[3], []byte(line), 0o644, outDirRule)
 	}
 	return err
 }
@@ -358,7 +364,7 @@ func cosign(a []string, _ io.Writer) error {
 	if !transitionOf(archive, a[0], ids[0], priv.Public().(ed25519.PublicKey)) {
 		return errTransition
 	}
-	return writeNew(a[4], append(prev, sigLine(a[0], priv, archive)...), 0o644)
+	return writeNew(a[4], append(prev, sigLine(a[0], priv, archive)...), 0o644, outDirRule)
 }
 
 // transitionOf is true when archive is a bundle archive with a transition
@@ -391,7 +397,7 @@ func seal(a []string, _ io.Writer) error {
 	if err != nil {
 		return errSeal
 	}
-	return writeNew(a[3], sealed, 0o644)
+	return writeNew(a[3], sealed, 0o644, outDirRule)
 }
 
 func verify(a []string, out io.Writer) error {
@@ -425,8 +431,8 @@ func verify(a []string, out io.Writer) error {
 }
 
 // pack builds the whole archive in memory. An error before writeNew leaves no
-// output file. If writeNew fails after it made the file, the file stays at the
-// path. The package comment says with what size.
+// output file. If writeNew fails, the path has no file or all the data. The
+// package comment says when.
 func pack(a []string, _ io.Writer) error {
 	root, _ := filepath.Abs(a[0])
 	if fi, err := os.Lstat(filepath.Join(root, "manifest.json")); err != nil || !fi.Mode().IsRegular() {
@@ -465,5 +471,5 @@ func pack(a []string, _ io.Writer) error {
 	if _, err := bundle.ReadArchive(buf.Bytes()); err != nil {
 		return errPack
 	}
-	return writeNew(a[1], buf.Bytes(), 0o644)
+	return writeNew(a[1], buf.Bytes(), 0o644, outDirRule)
 }
