@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -13,14 +14,15 @@ const (
 	minuteMs = int64(time.Minute / time.Millisecond)
 	// loadRows is the count of event rows and of session rows of a test.
 	loadRows = 5000
-	// chunkSlack is the time that the runner can use between two statements.
-	// The gap was 12 µs at most in 20 runs. So 5 ms covers a slow host.
-	chunkSlack = 5 * time.Millisecond
 )
 
 // addNested adds 360 grace rows, as one grace jump each minute of a 6 h grace
 // gives them. Row i has the rowids 1 to n-359+i in both tables, so the ranges
 // nest. Its `at` is at0 plus i minutes. Its J is 1 h plus (i+1) times jStep.
+// The writer puts the `at` of two grace rows at least J apart. So these rows
+// are not a shape that the writer makes. The tests still hold. One call costs
+// one compare for each grace row for each entry, for any shape. The oracle
+// reads the same rows as the step.
 func addNested(tb testing.TB, db *sql.DB, n, at0, jStep int64) []graceRow {
 	tb.Helper()
 	rows := make([]graceRow, 360)
@@ -47,8 +49,9 @@ func graceSum(rows []graceRow, id, ts int64) (sum int64) {
 // fields and 5 000 session rows with an address. The cursor reads still search
 // their index. No ANALYZE runs, as in production. A plan has no SCAN of event
 // or session. It has no temporary B-tree. The read of clock_jump scans the
-// table by design, because the step sorts the rows in Go. It must get no
-// temporary B-tree.
+// table by design, because the step sorts the rows in Go. The test explains
+// the statement of rowKind.sums, and that statement must get no temporary
+// B-tree.
 func TestTU27ReadPlansWithGraceRowsSearchTheirIndexes(t *testing.T) {
 	db := migrated(t)
 	addNested(t, db, loadRows, rollCutoff(1), minuteMs)
@@ -62,8 +65,8 @@ func TestTU27ReadPlansWithGraceRowsSearchTheirIndexes(t *testing.T) {
 		{clearRead.gt, "SEARCH event USING INDEX event_raw_ts (ts>? AND ts<?)", []any{1, 2, loadRows, 1000}},
 		{ipRead.eq, "SEARCH session USING INDEX session_ip_first (first_seen=? AND rowid>? AND rowid<?)", []any{1, 1, loadRows, 1000}},
 		{ipRead.gt, "SEARCH session USING INDEX session_ip_first (first_seen>? AND first_seen<?)", []any{1, 2, loadRows, 1000}},
-		{"SELECT event_from, event_to, j, at FROM clock_jump WHERE event_from <= event_to", "SCAN clock_jump", nil},
-		{"SELECT session_from, session_to, j, at FROM clock_jump WHERE session_from <= session_to", "SCAN clock_jump", nil},
+		{eventRows.sumsSQL(), "SCAN clock_jump", nil},
+		{sessionRows.sumsSQL(), "SCAN clock_jump", nil},
 	} {
 		if p := strings.Join(queryPlan(t, db, c.q, c.args...), "\n"); p != c.plan {
 			t.Errorf("plan of %q:\n%s\nwant:\n%s", c.q, p, c.plan)
@@ -75,11 +78,11 @@ func TestTU27ReadPlansWithGraceRowsSearchTheirIndexes(t *testing.T) {
 // and the 7-day step act on a row exactly at a point. The point is S minus the
 // days minus the sum of j of the row. The rows are the first rowid, one in the
 // middle, and the last two. Each row has a time 1 ms before that point, or at
-// it. The row 4999 has the
-// time of the `at` of the row 358, which gives no J to it. A test "at or
-// before" in place of "before" fails here. In the case "at it", each row is
-// before the cutoff. The plain statement would clear all of them. The step
-// clears none. This shows that the step runs the cursor statements.
+// it. The row 4999 has the time of the `at` of the grace row 358. That grace
+// row gives no j to the row 4999. A compare "at or before" in place of
+// "before" fails here. In the case "at it", each row is before the cutoff. The
+// plain statement would clear all of them. The step clears none. This shows
+// that the step runs the cursor statements.
 func TestTU27GraceRowsActAtTheirSum(t *testing.T) {
 	ids := []int64{1, 4820, 4999, 5000}
 	for _, c := range []struct {
@@ -131,27 +134,72 @@ func TestTU27GraceRowsActAtTheirSum(t *testing.T) {
 	}
 }
 
-// A loadCall is one step call of a run. It has the step index, the count that
-// it returned, and its start and end. A loadChunk is one chunk of the run.
+const (
+	// loadFactor is the speed of the test clock, as a multiple of real time.
+	// So the budget of 100 ms is 100/loadFactor ms of real time.
+	loadFactor = 500
+	// loadSlack is the time that the runner can use after its last step call:
+	// its budget check and the end of the chunk. That is some µs of real time.
+	// The slack is 5 ms of real time, in the time of the test clock. This is a
+	// wide margin, so that a slow or busy host does not fail the test.
+	loadSlack = 5 * time.Millisecond * loadFactor
+	// loadCallMax bounds one step call in real time without -race. The calls
+	// took 2.9 to 7.3 ms on one host, so the bound has a margin of about 3.
+	loadCallMax = 25 * time.Millisecond
+)
+
+// A loadClock reports the real elapsed time times loadFactor. It does not
+// count the time that the test spends in its own probes.
+type loadClock struct {
+	t0     time.Time
+	paused atomic.Int64 // real ns
+}
+
+func (c *loadClock) now() time.Time {
+	return c.t0.Add((time.Since(c.t0) - time.Duration(c.paused.Load())) * loadFactor)
+}
+
+// The probes count the rows that the five corrected steps change. A call that
+// lowers a count is a call of that step, whatever its place in the step list.
+const loadProbeSQL = `SELECT
+	(SELECT count(*) FROM event WHERE kind = 'refused'),
+	(SELECT count(*) FROM event WHERE kind <> 'refused' AND ts < ?1),
+	(SELECT count(*) FROM event WHERE kind <> 'refused' AND body_prefix IS NOT NULL),
+	(SELECT count(*) FROM session WHERE ip IS NOT NULL AND last_seen >= ?1),
+	(SELECT count(*) FROM session WHERE last_seen < ?1)`
+
+var correctedNames = [...]string{"raw delete", "event delete", "field clear", "7-day step", "session delete"}
+
+// A loadCall is one step call of a run. It has the count that it returned, its
+// start and end in the test clock, its real time, and the corrected steps that
+// it changed rows for. A loadChunk is one chunk of the run.
 type loadCall struct {
-	step, n    int
+	n          int
 	start, end time.Time
+	real       time.Duration
+	changed    [len(correctedNames)]bool
 }
 
 type loadChunk struct {
 	start, end time.Time
+	closed     bool
 	calls      []loadCall
 }
 
-// T-U-27, ADR-040: there are 360 grace rows. A run with the real clock ends
-// each chunk in its budget plus one statement. Each corrected step has work for
-// more than one chunk. No step call starts after its chunk reached 100 ms. No
-// chunk takes more than 100 ms plus its last step call. One call can take the
-// whole budget under -race. So the test sets no bound on one call. It logs the
-// longest chunk, call and gap. The rows are before all cutoffs. The grace rows
-// give no row a reason to stay.
+// T-U-27, ADR-040: there are 360 grace rows. A run ends each chunk in its
+// budget plus one step call. The test clock is the real time times loadFactor.
+// So 100 ms of budget is 0.2 ms of real time. The runner and the test read that
+// clock. At least 5 chunks end on the budget. Such a chunk changed fewer
+// than 1 000 rows, and it is not the last chunk of the run. No step call
+// starts after its chunk reached the budget. No chunk takes more than the
+// budget plus its last step call plus loadSlack. Without -race, one step call
+// takes less than loadCallMax of real time. With -race, the test logs the
+// longest call. The probes find the step of a call by the rows that it
+// changes. Each corrected step has work in 2 or more chunks.
 func TestTU27ChunksWith360GraceRowsEndInTheirBudget(t *testing.T) {
 	r := newRig(t, 8)
+	clk := &loadClock{t0: time.Now()}
+	r.w.clock = clk.now
 	addNested(t, r.db, 4500, rollTDel.UnixMilli()-6*hourMs, 1000)
 	bulkEvent("refused")(t, r.db, 1, 1500, rollCutoff(130))
 	addEvents(t, r.db, "callback", 1500, rollCutoff(120), 1, nil, nil)
@@ -161,47 +209,89 @@ func TestTU27ChunksWith360GraceRowsEndInTheirBudget(t *testing.T) {
 	bulkSession(t, r.db, 1501, 2100, rollCutoff(120))
 
 	var chunks []*loadChunk
+	var before [len(correctedNames)]int
+	probe := func(tx *sql.Tx) (v [len(correctedNames)]int) {
+		p0 := time.Now()
+		defer func() { clk.paused.Add(int64(time.Since(p0))) }()
+		cut := rollCutoff(90)
+		check(t, tx.QueryRow(loadProbeSQL, cut).Scan(&v[0], &v[1], &v[2], &v[3], &v[4]))
+		return v
+	}
 	steps := runStepsKnown(rollTDel, rollTDel, rollTDel, 7, 30, 90, nil)
 	for i, step := range steps {
 		steps[i] = func(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
-			s := ctx.Value(chunkStartKey{}).(time.Time)
-			if len(chunks) == 0 || !chunks[len(chunks)-1].start.Equal(s) {
-				chunks = append(chunks, &loadChunk{start: s})
+			if len(chunks) == 0 {
+				before = probe(tx)
 			}
-			c, start := chunks[len(chunks)-1], time.Now()
+			if c := chunks; len(c) == 0 || c[len(c)-1].closed {
+				chunks = append(chunks, &loadChunk{start: ctx.Value(chunkStartKey{}).(time.Time)})
+			}
+			c, start, real := chunks[len(chunks)-1], r.w.now(), time.Now()
 			n, err := step(ctx, tx, limit)
-			c.calls = append(c.calls, loadCall{i, n, start, time.Now()})
+			call := loadCall{n: n, start: start, end: r.w.now(), real: time.Since(real)}
+			if err == nil {
+				after := probe(tx)
+				for k := range after {
+					call.changed[k] = after[k] < before[k]
+				}
+				before = after
+			}
+			c.calls = append(c.calls, call)
 			return n, err
 		}
 	}
-	r.w.beforeCommit = func(*sql.Tx) error { chunks[len(chunks)-1].end = time.Now(); return nil }
+	r.w.beforeCommit = func(*sql.Tx) error {
+		if c := chunks[len(chunks)-1]; !c.closed {
+			c.end, c.closed = r.w.now(), true
+		}
+		return nil
+	}
 	check(t, direct(r)(context.Background(), steps))
 
-	// The steps 2, 3, 5, 7 and 9 are the corrected steps.
-	work := map[int]int{}
+	var work [len(correctedNames)]int
 	var longChunk, longCall, longGap time.Duration
+	onBudget := 0
 	for i, c := range chunks {
-		last := c.calls[len(c.calls)-1]
-		if d, most := c.end.Sub(c.start), chunkBudget+last.end.Sub(last.start)+chunkSlack; d > most {
+		last, rows := c.calls[len(c.calls)-1], 0
+		if d, most := c.end.Sub(c.start), chunkBudget+last.end.Sub(last.start)+loadSlack; d > most {
 			t.Errorf("chunk %d took %v, want at most %v", i, d, most)
 		}
 		longChunk = max(longChunk, c.end.Sub(c.start))
+		var seen [len(correctedNames)]bool
 		for k, call := range c.calls {
 			if k > 0 && c.calls[k-1].end.Sub(c.start) >= chunkBudget {
 				t.Errorf("chunk %d: the call %d starts after the chunk reached the budget", i, k)
 			}
-			longCall = max(longCall, call.end.Sub(call.start))
-			if call.n > 0 {
-				work[call.step]++
+			longCall = max(longCall, call.real)
+			rows += call.n
+			for s, ok := range call.changed {
+				seen[s] = seen[s] || ok
+			}
+		}
+		for s, ok := range seen {
+			if ok {
+				work[s]++
+			}
+		}
+		if i < len(chunks)-1 && rows < chunkRows {
+			onBudget++
+			if last.end.Sub(c.start) < chunkBudget {
+				t.Errorf("chunk %d has %d rows and ends before the budget", i, rows)
 			}
 		}
 		longGap = max(longGap, c.end.Sub(last.end))
 	}
-	t.Logf("%d chunks, longest chunk %v, longest step call %v, longest gap %v",
-		len(chunks), longChunk, longCall, longGap)
-	for _, s := range []int{2, 3, 5, 7, 9} {
+	t.Logf("%d chunks, %d on the budget; real time: longest chunk %v, longest step call %v, longest gap %v",
+		len(chunks), onBudget, longChunk/loadFactor, longCall, longGap/loadFactor)
+	if onBudget < 5 {
+		t.Errorf("%d chunks end on the budget, want 5 or more", onBudget)
+	}
+	if !loadRace && longCall >= loadCallMax {
+		t.Errorf("one step call took %v, want less than %v", longCall, loadCallMax)
+	}
+	for s, name := range correctedNames {
 		if work[s] < 2 {
-			t.Errorf("step %d had work in %d chunks, want 2 or more", s, work[s])
+			t.Errorf("the %s had work in %d chunks, want 2 or more", name, work[s])
 		}
 	}
 	if n := count(t, r.db, "SELECT count(*) FROM event WHERE kind = 'refused' OR ts < "+fmt.Sprint(rollCutoff(90))+
