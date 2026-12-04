@@ -106,7 +106,9 @@ func (c chain) record(archive, sig []byte, decompress func([]byte) (*Archive, er
 // one at a time, with the read rule of a bundle file. It applies each one to
 // the compiled trust set. A bad record, a lone file, or a gap gives
 // ErrStateFault. So does a file that the read rule refuses. So does an entry at
-// the name of record 9. readChain changes nothing on disk.
+// the name of record 9. readChain changes nothing on disk. It does not remove
+// the lone signature file of a crash. A start load does that with
+// removeLoneSig before it calls readChain.
 func readChain(root *os.Root, trust TrustSet, decompress func([]byte) (*Archive, error)) (chain, error) {
 	c := chain{trust: slices.Clone(trust)}
 	ended := false
@@ -134,21 +136,84 @@ func readChain(root *os.Root, trust TrustSet, decompress func([]byte) (*Archive,
 }
 
 // writeRecord writes transition record n: the archive and the signature file of
-// the transition bundle. If a write fails, it removes the record.
+// the transition bundle. It writes and syncs both temporary files first. Then
+// it renames the signature file, then the archive, and syncs the directory
+// once. So a crash leaves no archive without its signature file. It can leave
+// temporary files, and a signature file with no archive. removeLoneSig removes
+// that signature file at the next start. If a step fails, writeRecord removes
+// the record and its temporary files.
 func writeRecord(root *os.Root, n int, archive, sig []byte) error {
-	err := writeFile(root, recordName(n, "cbnd"), archive)
-	if err == nil {
-		err = writeFile(root, recordName(n, "sig"), sig)
-	}
+	err := writeRecordFiles(root, n, archive, sig)
 	if err != nil {
 		removeRecord(root, n)
 	}
 	return err
 }
 
-// removeRecord removes the two files of transition record n.
+// writeRecordFiles is writeRecord without the removal on a failure.
+func writeRecordFiles(root *os.Root, n int, archive, sig []byte) error {
+	archiveTmp, err := safefile.WriteTemp(root, recordName(n, "cbnd"), archive, bundleWrite)
+	if err != nil {
+		return err
+	}
+	sigTmp, err := safefile.WriteTemp(root, recordName(n, "sig"), sig, bundleWrite)
+	if err != nil {
+		return err
+	}
+	if err := safefile.Rename(root, sigTmp, recordName(n, "sig")); err != nil {
+		return err
+	}
+	if err := safefile.Rename(root, archiveTmp, recordName(n, "cbnd")); err != nil {
+		return err
+	}
+	return safefile.SyncDir(root, ".", dirRule)
+}
+
+// removeRecord removes the two files of transition record n and their
+// temporary files. Then it syncs the bundle directory, so a power loss does not
+// bring the record back. Its callers give ErrStateFault, so removeRecord drops
+// each error, also of the sync.
 func removeRecord(root *os.Root, n int) {
 	for _, ext := range []string{"cbnd", "sig"} {
-		_ = root.Remove(recordName(n, ext))
+		name := recordName(n, ext)
+		_ = root.Remove(name)
+		_ = root.Remove(name + ".tmp")
 	}
+	_ = safefile.SyncDir(root, ".", dirRule)
+}
+
+// present is false only when the entry with this name does not exist. An
+// entry that Lstat cannot read counts as present.
+func present(root *os.Root, name string) bool {
+	_, err := root.Lstat(name)
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+// removeLoneSig removes the leftover of a crash during writeRecord. That is
+// the file rotation-<n>.sig. Here n is the number of whole records plus one,
+// and n is at most maxRotations. The archive of n does not exist. No entry has
+// a later record number, up to maxRotations+1. A whole record has both files.
+// After the removal, it syncs the bundle directory. Each other lone file or gap
+// stays for readChain, which gives ErrStateFault. So does a lone signature
+// file at record maxRotations+1, because writeRecord never writes that record.
+// removeLoneSig returns the error of the removal or of the sync. After an
+// error, the file can stay. The next start tries again. Only a start load
+// calls removeLoneSig, before readChain.
+func removeLoneSig(root *os.Root) error {
+	n := 1
+	for n <= maxRotations && present(root, recordName(n, "cbnd")) && present(root, recordName(n, "sig")) {
+		n++
+	}
+	if n > maxRotations || present(root, recordName(n, "cbnd")) || !present(root, recordName(n, "sig")) {
+		return nil
+	}
+	for m := n + 1; m <= maxRotations+1; m++ {
+		if present(root, recordName(m, "cbnd")) || present(root, recordName(m, "sig")) {
+			return nil
+		}
+	}
+	if err := root.Remove(recordName(n, "sig")); err != nil {
+		return err
+	}
+	return safefile.SyncDir(root, ".", dirRule)
 }
