@@ -13,10 +13,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/cybagard/cyba-phantom/internal/bundle"
+	"github.com/cybagard/cyba-phantom/internal/safefile"
+	"github.com/cybagard/cyba-phantom/internal/safefile/safefiletest"
 )
 
 // runCmd runs a command and returns the stdout, the stderr and the exit code.
@@ -586,52 +589,357 @@ func swap[T any](t *testing.T, v *T, to T) {
 	*v = to
 }
 
-// T-S-20: after a failed write or file sync, writeNew leaves an empty file at
-// the path and gives errWrite. The directory is synced after the file.
-func TestTS20WriteNewFailure(t *testing.T) {
-	dir := tempDir(t)
-	failure := errors.New("injected")
-	path := func(n string) string { return filepath.Join(dir, n) }
-	var synced []string
-	swap(t, &syncDir, func(f *os.File) error { synced = append(synced, f.Name()); return nil })
-	if err := writeNew(path("ok"), []byte("data"), 0o600); err != nil || len(synced) != 1 || synced[0] != dir {
-		t.Errorf("success: error %v, directory syncs %v", err, synced)
+// stepAt makes a Step hook that gives err at the n-th call of step.
+func stepAt(step string, n int, err error) func(string, string) error {
+	calls := 0
+	return func(s, _ string) error {
+		if s != step {
+			return nil
+		}
+		if calls++; calls == n {
+			return err
+		}
+		return nil
 	}
-	t.Run("directory sync", func(t *testing.T) {
-		swap(t, &syncDir, func(*os.File) error { return failure })
-		if err := writeNew(path("dirsync"), []byte("data"), 0o600); err != errWrite {
-			t.Errorf("error %v", err)
+}
+
+// writeSteps lists the steps of one output write. Each has the step name, the
+// call of it that the hook stops, and whether the link comes before it. The
+// removal of the temporary name runs two times: before the file is made, and
+// after the link.
+var writeSteps = []struct {
+	step   string
+	n      int
+	linked bool
+}{{"create", 1, false}, {"write", 1, false}, {"sync", 1, false},
+	{"close", 1, false}, {"link", 1, false}, {"remove", 1, false},
+	{"remove", 2, true}, {"dirsync", 1, true}}
+
+// target is one output write: the command and the path of its output file.
+type target struct {
+	args []string
+	out  string
+	want []byte // the bytes of the whole file, or nil for a key file
+}
+
+// signTarget is a sign command. Its output is the same for each run.
+func signTarget(t *testing.T) target {
+	t.Helper()
+	dir := tempDir(t)
+	p := func(n string) string { return filepath.Join(dir, n) }
+	packBundle(t, dir, p("a.cbnd"))
+	runOK(t, "keygen", "k1", p("k.key"))
+	runOK(t, "sign", "k1", p("k.key"), p("a.cbnd"), p("ref.sig"))
+	want, err := os.ReadFile(p("ref.sig"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return target{[]string{"sign", "k1", p("k.key"), p("a.cbnd"), p("out.sig")}, p("out.sig"), want}
+}
+
+// keygenTarget is a keygen command.
+func keygenTarget(t *testing.T) target {
+	t.Helper()
+	out := filepath.Join(tempDir(t), "k.key")
+	return target{[]string{"keygen", "k1", out}, out, nil}
+}
+
+// whole is true when b is all the data of the output file of tg.
+func (tg target) whole(b []byte) bool {
+	if tg.want != nil {
+		return bytes.Equal(b, tg.want)
+	}
+	text, ok := strings.CutSuffix(string(b), "\n")
+	id, enc, found := strings.Cut(text, " ")
+	seed, err := b64.DecodeString(enc)
+	return ok && found && id == "k1" && err == nil && len(seed) == ed25519.SeedSize
+}
+
+// state checks the output path of tg. With wantWhole, it has all the data.
+// Else it has no file.
+func (tg target) state(t *testing.T, wantWhole bool) {
+	t.Helper()
+	b, err := os.ReadFile(tg.out)
+	switch {
+	case wantWhole && (err != nil || !tg.whole(b)):
+		t.Errorf("output file %q, error %v; want all the data", b, err)
+	case !wantWhole && !errors.Is(err, os.ErrNotExist):
+		t.Errorf("output file %q, error %v; want no file", b, err)
+	}
+}
+
+// noTemp checks that the temporary name of the output path is absent.
+func (tg target) noTemp(t *testing.T) {
+	t.Helper()
+	if _, err := os.Lstat(tg.out + ".tmp"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("temporary file: error %v; want none", err)
+	}
+}
+
+// T-S-38: a crash at each step of the write leaves no output file or the whole
+// file, never a part. This holds for an output file and for the key file.
+func TestTS38CrashMatrix(t *testing.T) {
+	for name, mk := range map[string]func(*testing.T) target{"sign": signTarget, "keygen": keygenTarget} {
+		for _, s := range writeSteps {
+			t.Run(fmt.Sprintf("%s/%s/%d", name, s.step, s.n), func(t *testing.T) {
+				tg := mk(t)
+				safefiletest.Set(t, safefiletest.Hooks{Step: stepAt(s.step, s.n, safefiletest.Crash)})
+				_, errText, code := runCmd(tg.args...)
+				if code != 1 || errText != errWrite.Error()+"\n" {
+					t.Errorf("code %d, stderr %q", code, errText)
+				}
+				tg.state(t, s.linked)
+			})
 		}
-		// The file keeps its data after a failed directory sync.
-		if b, err := os.ReadFile(path("dirsync")); err != nil || string(b) != "data" {
-			t.Errorf("file %q, error %v; want data", b, err)
-		}
-		if fi, err := os.Stat(path("dirsync")); err != nil || fi.Size() != 4 {
-			t.Errorf("file %v, error %v; want size 4", fi, err)
-		}
-	})
-	// The write stores the data and then fails, so the file has data to cut.
-	t.Run("write", func(t *testing.T) {
-		swap(t, &writeTo, func(f *os.File, b []byte) (int, error) {
-			if _, err := f.Write(b); err != nil {
-				t.Error(err)
+	}
+}
+
+// T-S-20: a failed step before the link leaves no output file and no
+// temporary file. After the link the output file has all the data.
+func TestTS20WriteNewFailure(t *testing.T) {
+	for _, s := range writeSteps {
+		t.Run(fmt.Sprintf("%s/%d", s.step, s.n), func(t *testing.T) {
+			tg := signTarget(t)
+			safefiletest.Set(t, safefiletest.Hooks{Step: stepAt(s.step, s.n, errors.New("injected"))})
+			runFail(t, 1, errWrite, tg.args...)
+			tg.state(t, s.linked)
+			if !s.linked {
+				tg.noTemp(t)
 			}
-			return 0, failure
 		})
-		if err := writeNew(path("write"), []byte("data"), 0o600); err != errWrite {
-			t.Errorf("error %v", err)
-		}
+	}
+	t.Run("success", func(t *testing.T) {
+		tg := signTarget(t)
+		runOK(t, tg.args...)
+		tg.state(t, true)
+		tg.noTemp(t)
 	})
-	t.Run("file sync", func(t *testing.T) {
-		swap(t, &syncOne, func(*os.File) error { return failure })
-		if err := writeNew(path("sync"), []byte("data"), 0o600); err != errWrite {
-			t.Errorf("error %v", err)
+}
+
+// T-S-38: a name that exists gives errWrite. The file does not change, also
+// when the name is a link.
+func TestTS38WriteNewKeepsExistingName(t *testing.T) {
+	dir := tempDir(t)
+	old := filepath.Join(dir, "old")
+	write(t, old, "old bytes", 0o640)
+	dangling := filepath.Join(dir, "dangling")
+	if err := os.Symlink("missing", dangling); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeNew(old, []byte("new"), 0o644, outDirRule); err != errWrite {
+		t.Errorf("file: error %v", err)
+	}
+	if b, err := os.ReadFile(old); err != nil || string(b) != "old bytes" {
+		t.Errorf("file %q, error %v; want the old bytes", b, err)
+	}
+	if fi, err := os.Stat(old); err != nil || fi.Mode().Perm() != 0o640 {
+		t.Errorf("file %v, error %v; want mode 0640", fi, err)
+	}
+	if err := writeNew(dangling, []byte("new"), 0o644, outDirRule); err != errWrite {
+		t.Errorf("link: error %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("target of the link: error %v; want none", err)
+	}
+	tg := signTarget(t)
+	write(t, tg.out, "old sig", 0o600)
+	runFail(t, 1, errWrite, tg.args...)
+	if b, err := os.ReadFile(tg.out); err != nil || string(b) != "old sig" {
+		t.Errorf("sign output %q, error %v; want the old bytes", b, err)
+	}
+	tg.noTemp(t)
+}
+
+// T-S-38: each output has its mode, also with a strict umask.
+func TestTS38WriteNewMode(t *testing.T) {
+	old := syscall.Umask(0o077)
+	t.Cleanup(func() { syscall.Umask(old) })
+	dir := tempDir(t)
+	p := func(n string) string { return filepath.Join(dir, n) }
+	packBundle(t, dir, p("a.cbnd"))
+	runOK(t, "keygen", "k1", p("k.key"))
+	runOK(t, "sign", "k1", p("k.key"), p("a.cbnd"), p("a.sig"))
+	cosignCmd, sealCmd := transitionCmds(t, p("two.sig"), p("token.key"))
+	runOK(t, cosignCmd...)
+	runOK(t, sealCmd...)
+	for n, want := range map[string]os.FileMode{"a.cbnd": 0o644, "k.key": 0o600, "a.sig": 0o644,
+		"two.sig": 0o644, "token.key": 0o644} {
+		fi, err := os.Stat(p(n))
+		if err != nil {
+			t.Errorf("%s: error %v", n, err)
+		} else if fi.Mode() != want {
+			t.Errorf("%s: mode %v; want %v", n, fi.Mode(), want)
 		}
-	})
-	for _, n := range []string{"write", "sync"} {
-		if fi, err := os.Stat(path(n)); err != nil || fi.Size() != 0 {
-			t.Errorf("%s: file %v, error %v; want size 0", n, fi, err)
+	}
+}
+
+// transitionCmds makes the input files of a cosign and a seal. It gives the
+// two commands, with the output paths cosignOut and sealOut.
+func transitionCmds(t *testing.T, cosignOut, sealOut string) (cosignCmd, sealCmd []string) {
+	t.Helper()
+	r := newRig(t)
+	runOK(t, "keygen", "k1", r.p("old.key"))
+	newLine := runOK(t, "keygen", "k2", r.p("new.key"))
+	r.build("t", `,"rotation":{"from":"k1","key":"`+strings.Fields(newLine)[1]+`"}`, "k2", testVersion)
+	runOK(t, "sign", "k1", r.p("old.key"), r.p("t.cbnd"), r.p("one.sig"))
+	return []string{"cosign", "k2", r.p("new.key"), r.p("t.cbnd"), r.p("one.sig"), cosignOut},
+		[]string{"seal", filepath.Join(r.state, "keys", "install.pub"), testVersion, "k2", sealOut}
+}
+
+// T-S-38: an output file other than the key file has no directory check.
+// Here the directory is one that others can write.
+func TestTS38OutputDirIsNotChecked(t *testing.T) {
+	tg := signTarget(t)
+	open := filepath.Join(tempDir(t), "open")
+	if err := os.Mkdir(open, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	tg.out = filepath.Join(open, "out.sig")
+	tg.args[4] = tg.out
+	runOK(t, tg.args...)
+	tg.state(t, true)
+	runOK(t, "pack", filepath.Dir(tg.args[3])+"/src", filepath.Join(open, "a.cbnd"))
+	cosignCmd, sealCmd := transitionCmds(t, filepath.Join(open, "two.sig"), filepath.Join(open, "token.key"))
+	runOK(t, cosignCmd...)
+	runOK(t, sealCmd...)
+	for _, n := range []string{"two.sig", "token.key"} {
+		if fi, err := os.Stat(filepath.Join(open, n)); err != nil || fi.Size() == 0 {
+			t.Errorf("%s: %v, error %v; want a file with data", n, fi, err)
 		}
+	}
+	if err := writeNew(filepath.Join(open, "k"), []byte("x"), 0o600, keyDirRule); err != errWrite {
+		t.Errorf("key rule on a directory that others can write: error %v", err)
+	}
+}
+
+// armWriter is an output stream that runs fn at each write. keygen prints
+// the public line after the check of the key directory and before the write.
+type armWriter struct{ fn func() }
+
+func (w *armWriter) Write(b []byte) (int, error) {
+	w.fn()
+	return len(b), nil
+}
+
+// T-S-38: keygen writes the key file with the rule of the key directory. A
+// directory that the rule refuses after the print gets no key file.
+func TestTS38KeygenUsesKeyDirRule(t *testing.T) {
+	tg := keygenTarget(t)
+	armed := false
+	safefiletest.Set(t, safefiletest.Hooks{OtherOwner: func(safefile.FileID) bool { return armed }})
+	var errOut bytes.Buffer
+	code := run(tg.args, &armWriter{func() { armed = true }}, &errOut)
+	if code != 1 || errOut.String() != errWrite.Error()+"\n" {
+		t.Errorf("code %d, stderr %q", code, errOut.String())
+	}
+	tg.state(t, false)
+}
+
+// leftoverKey makes a key file with two links. keygen stops at the removal of
+// the temporary name, as a crash does. It gives the arguments of a sign.
+func leftoverKey(t *testing.T) (key string, signArgs []string) {
+	t.Helper()
+	tg := keygenTarget(t)
+	dir := filepath.Dir(tg.out)
+	safefiletest.Set(t, safefiletest.Hooks{Step: stepAt("remove", 2, safefiletest.Crash)})
+	runFail(t, 1, errWrite, tg.args...)
+	var st syscall.Stat_t
+	if err := syscall.Stat(tg.out, &st); err != nil || st.Nlink != 2 {
+		t.Fatalf("key file: error %v, links %d; want 2", err, st.Nlink)
+	}
+	archive := filepath.Join(dir, "a.cbnd")
+	packBundle(t, dir, archive)
+	return tg.out, []string{"sign", "k1", tg.out, archive, filepath.Join(dir, "out.sig")}
+}
+
+// T-S-38: a later sign with a key file that has two links removes the leftover
+// temporary name and succeeds.
+func TestTS38SignRemovesLeftoverKeyTemp(t *testing.T) {
+	key, args := leftoverKey(t)
+	if _, err := readFile(key, maxSmall, true, errKey); err != errKey {
+		t.Fatalf("key file with two links: error %v; want errKey", err)
+	}
+	runOK(t, args...)
+	if _, err := os.Lstat(key + ".tmp"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("temporary file: error %v; want none", err)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Stat(key, &st); err != nil || st.Nlink != 1 {
+		t.Errorf("key file: error %v, links %d; want 1", err, st.Nlink)
+	}
+}
+
+// T-S-38: the removal of the leftover follows no link. A name that cannot be
+// removed gives errKey.
+func TestTS38LeftoverRemoval(t *testing.T) {
+	tg := signTarget(t)
+	key := tg.args[2]
+	dir := filepath.Dir(key)
+	other := filepath.Join(dir, "other")
+	write(t, other, "other bytes", 0o600)
+	if err := os.Symlink(other, key+".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	runOK(t, tg.args...)
+	if b, err := os.ReadFile(other); err != nil || string(b) != "other bytes" {
+		t.Errorf("target of the link %q, error %v; want it kept", b, err)
+	}
+	if _, err := os.Lstat(key + ".tmp"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("link: error %v; want none", err)
+	}
+	// A directory with a file cannot be removed.
+	if err := os.MkdirAll(filepath.Join(key+".tmp", "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	two := filepath.Join(dir, "two.sig")
+	runFail(t, 1, errKey, "sign", "k1", key, tg.args[3], two)
+	noFile(t, two)
+}
+
+// readOnlyDir gives a directory on a read-only file system, or skips the test.
+func readOnlyDir(t *testing.T) string {
+	t.Helper()
+	for _, d := range []string{"/sys/kernel", "/sys", "/proc/sys"} {
+		var st syscall.Statfs_t
+		// The flag value 1 is ST_RDONLY on Linux. Package syscall has no name.
+		if syscall.Statfs(d, &st) == nil && uint64(st.Flags)&1 != 0 {
+			return d
+		}
+	}
+	t.Skip("no read-only directory on this system")
+	return ""
+}
+
+// T-S-38: a key file in a directory on a read-only file system, with no
+// leftover temporary name, is no error. The system refuses to remove a name
+// that is not there, so the tool does not try.
+func TestTS38LeftoverRemovalOnReadOnlyFileSystem(t *testing.T) {
+	key := filepath.Join(readOnlyDir(t), "nokey")
+	if err := removeLeftover(key); err != nil {
+		t.Errorf("no leftover: error %v; want nil", err)
+	}
+}
+
+// T-S-38: loadKey checks the key directory before it removes a leftover. A
+// directory that the key rule refuses keeps its temporary file.
+func TestTS38LeftoverIsKeptInRefusedDirectory(t *testing.T) {
+	dir := filepath.Join(tempDir(t), "open")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(dir, "k.key")
+	write(t, key+".tmp", "leftover", 0o600)
+	if _, err := loadKey("k1", key); err != errKey {
+		t.Errorf("error %v; want errKey", err)
+	}
+	if b, err := os.ReadFile(key + ".tmp"); err != nil || string(b) != "leftover" {
+		t.Errorf("temporary file %q, error %v; want it kept", b, err)
 	}
 }
 
