@@ -13,14 +13,19 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"golang.org/x/mod/modfile"
 )
 
-// T-S-38 (SEC-44): the walk reads the non-test .go, .s, .S and .syso files
-// of this module. It reports each selector with a listed name. It also
-// reports each form that hides a name. One form is an import of unsafe,
-// reflect, C, libc or a testdata path. Other forms are a go:linkname
-// comment, an assembly file, and a symlink. Each site needs an allow entry.
-// The walk does not read code of other modules.
+// T-S-38 (SEC-44): the walk reads the non-test .go files of this module.
+// It reports the names of .s, .S and .syso files, and does not read them.
+// A .syso file is an object file. The walk reports each selector with a
+// listed name. It also reports an import of unsafe, reflect, C, libc, or a
+// testdata, "_" or "." path. It reports a go:linkname comment, a symlink,
+// and a replace line of go.mod. Each site needs an allow entry. The walk
+// skips test files, testdata, and directories that start with "_" or ".".
+// It skips the top-level internal/safefile files. It does not read code of
+// other modules.
 
 // guardNames are the selector names that the walk reports.
 var guardNames = []string{
@@ -30,10 +35,12 @@ var guardNames = []string{
 	"SYS_FSYNC", "SYS_FDATASYNC", "SYS_SYNC_FILE_RANGE", "SYS_RENAME",
 	"SYS_RENAMEAT", "SYS_RENAMEAT2", "SYS_LINK", "SYS_LINKAT",
 	"Syscall", "Syscall6", "RawSyscall", "RawSyscall6", "Syncfs", "Msync",
-	"SYS_SYNCFS", "SYS_MSYNC",
+	"SYS_SYNCFS", "SYS_MSYNC", "SyscallNoError", "RawSyscallNoError",
+	"Syscall9", "FcntlInt", "Exchangedata",
 }
 
-// guardTop is the one directory whose non-test files the walk skips.
+// guardTop is the directory whose own non-test files the walk skips. The
+// walk reads its subdirectories.
 const guardTop = "internal/safefile"
 
 // guardOutside is the function key of a site outside a function.
@@ -42,16 +49,16 @@ const guardOutside = "<package level>"
 // guardFileFn is the function key of a site that is a file or an import.
 const guardFileFn = "<file>"
 
-// guardKey names a site. x is the receiver text of the selector. It is empty
-// for a site that is not a selector.
-type guardKey struct{ file, fn, name, x string }
+// guardKey names a site. q is the qualifier: the text before the dot of the
+// selector, a package name or a value. It is empty for another site.
+type guardKey struct{ file, fn, name, q string }
 
-// ref gives "x.name", or the name if x is empty.
+// ref gives "q.name", or the name if q is empty.
 func (k guardKey) ref() string {
-	if k.x == "" {
+	if k.q == "" {
 		return k.name
 	}
-	return k.x + "." + k.name
+	return k.q + "." + k.name
 }
 
 type guardSite struct {
@@ -65,7 +72,7 @@ type guardEntry struct {
 }
 
 // guardAllow lists the sites that the module keeps. An entry has the file,
-// function, name and receiver text of a site. It also has the count and a
+// function, name and qualifier of a site. It also has the count and a
 // reason.
 var guardAllow = map[guardKey]guardEntry{
 	{"internal/bundle/install.go", "(*Loader).installPair", "Rename", "safefile"}: {1,
@@ -121,10 +128,35 @@ func guardFunc(d ast.Decl) string {
 }
 
 // guardHidden says if an import of path p hides a call from the name list.
+// An import of a testdata, "_" or "." path hides code, not a call.
 func guardHidden(p string) bool {
 	return p == "unsafe" || p == "reflect" || p == "C" ||
 		p == "modernc.org/libc" || strings.HasPrefix(p, "modernc.org/libc/") ||
-		slices.Contains(strings.Split(p, "/"), "testdata")
+		slices.ContainsFunc(strings.Split(p, "/"), guardSkipped)
+}
+
+// guardSkipped says if the walk skips a directory of this name.
+func guardSkipped(name string) bool {
+	return name == "testdata" || strings.HasPrefix(name, "_") ||
+		strings.HasPrefix(name, ".")
+}
+
+// guardModSites gives one site for each replace line of the go.mod in dir.
+func guardModSites(dir string) ([]guardSite, error) {
+	data, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	if err != nil {
+		return nil, err
+	}
+	f, err := modfile.Parse("go.mod", data, nil)
+	if err != nil {
+		return nil, err
+	}
+	var sites []guardSite
+	for _, r := range f.Replace {
+		sites = append(sites, guardSite{guardKey{"go.mod", guardFileFn,
+			"replace " + r.Old.Path, ""}, r.Syntax.Start.Line})
+	}
+	return sites, nil
 }
 
 // guardSyntax gives the sites and the dot imports of the parsed file f.
@@ -176,7 +208,7 @@ func guardWalk(dir string) (sites []guardSite, dots []string, err error) {
 		}
 		name := d.Name()
 		if d.IsDir() {
-			if p != dir && (name == ".git" || name == "testdata") {
+			if p != dir && guardSkipped(name) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -190,9 +222,9 @@ func guardWalk(dir string) (sites []guardSite, dots []string, err error) {
 		ext := filepath.Ext(name)
 		switch {
 		case d.Type()&fs.ModeSymlink != 0:
-			sites = append(sites, guardSite{guardKey{rel, guardFileFn, "symlink", ""}, 1})
+			sites = append(sites, guardSite{guardKey{rel, guardFileFn, "symlink", ""}, 0})
 		case (ext == ".s" || ext == ".S" || ext == ".syso") && !top:
-			sites = append(sites, guardSite{guardKey{rel, guardFileFn, "file " + ext, ""}, 1})
+			sites = append(sites, guardSite{guardKey{rel, guardFileFn, "file " + ext, ""}, 0})
 		case ext == ".go" && !strings.HasSuffix(name, "_test.go") && !top:
 			f, err := parser.ParseFile(fset, p, nil, parser.ParseComments|parser.SkipObjectResolution)
 			if err != nil {
@@ -219,10 +251,15 @@ func guardProblems(sites []guardSite, dots []string, allow map[guardKey]guardEnt
 		found[s.guardKey] = append(found[s.guardKey], s.line)
 	}
 	for _, s := range sites {
-		if _, ok := allow[s.guardKey]; !ok {
-			out = append(out, fmt.Sprintf("%s:%d: %s: %s has no allow entry",
-				s.file, s.line, s.fn, s.ref()))
+		if _, ok := allow[s.guardKey]; ok {
+			continue
 		}
+		at := s.file
+		if s.line != 0 {
+			at = fmt.Sprintf("%s:%d", s.file, s.line)
+		}
+		out = append(out, fmt.Sprintf("%s: %s: %s has no allow entry",
+			at, s.fn, s.ref()))
 	}
 	for k, e := range allow {
 		lines := found[k]
@@ -258,6 +295,11 @@ func TestTS38NoRenameLinkOrSyncOutsideSafefile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mods, err := guardModSites(top)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sites = append(sites, mods...)
 	for _, p := range guardProblems(sites, dots, guardAllow) {
 		t.Error(p)
 	}
@@ -349,7 +391,8 @@ func TestTS38WalkFindsEachListedName(t *testing.T) {
 		"SYS_FSYNC", "SYS_FDATASYNC", "SYS_SYNC_FILE_RANGE", "SYS_RENAME",
 		"SYS_RENAMEAT", "SYS_RENAMEAT2", "SYS_LINK", "SYS_LINKAT",
 		"Syscall", "Syscall6", "RawSyscall", "RawSyscall6", "Syncfs", "Msync",
-		"SYS_SYNCFS", "SYS_MSYNC",
+		"SYS_SYNCFS", "SYS_MSYNC", "SyscallNoError", "RawSyscallNoError",
+		"Syscall9", "FcntlInt", "Exchangedata",
 	}
 	var want []string
 	for _, n := range pinned {
@@ -367,7 +410,8 @@ func TestTS38WalkFindsFormsThatHideAName(t *testing.T) {
 	plant := guardPlanter(t, dir)
 	plant("imp.go", "import (\n\t\"unsafe\"\n\t\"reflect\"\n\t\"C\"\n"+
 		"\t\"modernc.org/libc\"\n\t\"modernc.org/libc/sys/types\"\n"+
-		"\t\"a/testdata/b\"\n\t\"os\"\n\t\"a/mytestdata\"\n\t\"modernc.org/sqlite\"\n)\n")
+		"\t\"a/testdata/b\"\n\t\"os\"\n\t\"a/mytestdata\"\n\t\"modernc.org/sqlite\"\n"+
+		"\t\"a/_x/b\"\n\t\"a/.x/b\"\n)\n")
 	plant("imp_test.go", "import \"unsafe\"\n")
 	plant("link.go", "//go:linkname f unix.Fsync\nfunc f()\n\nfunc g() {\n\t//go:linkname h x.y\n}\n")
 	plant("prose.go", "// \"//go:linkname\" is in a comment that starts with a quote.\nfunc ok() {}\n")
@@ -380,12 +424,20 @@ func TestTS38WalkFindsFormsThatHideAName(t *testing.T) {
 		t.Fatal(err)
 	}
 	plant(".git/hooks/f.s", "")
+	for _, d := range []string{"_tmp-x", ".hid"} {
+		plant(d+"/skip.go", "func skip() { os.Rename(a, b) }\n")
+		if err := os.Symlink("skip.go", filepath.Join(dir, d, "ln")); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	want := []string{
 		"a/f.s <file> file .s",
 		"b/f.S <file> file .S",
 		"c/f.syso <file> file .syso",
 		"imp.go <file> import C",
+		"imp.go <file> import a/.x/b",
+		"imp.go <file> import a/_x/b",
 		"imp.go <file> import a/testdata/b",
 		"imp.go <file> import modernc.org/libc",
 		"imp.go <file> import modernc.org/libc/sys/types",
@@ -398,6 +450,41 @@ func TestTS38WalkFindsFormsThatHideAName(t *testing.T) {
 	}
 	if got := guardFound(t, dir); !slices.Equal(got, want) {
 		t.Errorf("found %q, want %q", got, want)
+	}
+	sites, _, err := guardWalk(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range sites {
+		if s.line == 0 != (s.fn == guardFileFn && !strings.HasPrefix(s.name, "import")) {
+			t.Errorf("site %v has line %d", s.guardKey, s.line)
+		}
+	}
+}
+
+func TestTS38ModSitesFindReplace(t *testing.T) {
+	dir := t.TempDir()
+	write := func(src string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("module m\n\ngo 1.22\n")
+	if s, err := guardModSites(dir); err != nil || len(s) != 0 {
+		t.Errorf("no replace: sites %v, err %v", s, err)
+	}
+	write("module m\n\ngo 1.22\n\nreplace a.test/old => ./old\n\nreplace (\n\tb.test/old v1.0.0 => ./b\n)\n")
+	s, err := guardModSites(dir)
+	want := []guardSite{
+		{guardKey{"go.mod", guardFileFn, "replace a.test/old", ""}, 5},
+		{guardKey{"go.mod", guardFileFn, "replace b.test/old", ""}, 8},
+	}
+	if err != nil || !slices.Equal(s, want) {
+		t.Errorf("sites %v, err %v, want %v", s, err, want)
+	}
+	if _, err := guardModSites(t.TempDir()); err == nil {
+		t.Error("a missing go.mod gave no error")
 	}
 }
 
@@ -430,7 +517,9 @@ func TestTS38ProblemsRefuseUnlistedMismatchedAndStale(t *testing.T) {
 		"count too low": {[]guardSite{site, {k, 9}}, nil, allow(1),
 			"a.go: f: os.Rename: allow count 1, found 2 at lines [7 9]"},
 		"stale entry": {nil, nil, allow(1), "stale entry: a.go: f: os.Rename"},
-		"dot import":  {nil, []string{"b.go:3"}, nil, "b.go:3: dot import"},
+		"file site": {[]guardSite{{guardKey{"a/f.s", guardFileFn, "file .s", ""}, 0}}, nil, nil,
+			"a/f.s: <file>: file .s has no allow entry"},
+		"dot import": {nil, []string{"b.go:3"}, nil, "b.go:3: dot import"},
 		"blank reason": {[]guardSite{site}, nil,
 			map[guardKey]guardEntry{k: {1, " \t"}}, "a.go: f: os.Rename: allow entry has no reason"},
 	} {
@@ -441,21 +530,21 @@ func TestTS38ProblemsRefuseUnlistedMismatchedAndStale(t *testing.T) {
 	}
 }
 
-func TestTS38KeyBindsTheReceiver(t *testing.T) {
+func TestTS38KeyBindsTheQualifier(t *testing.T) {
 	listed := guardKey{"rotate.go", "writeRecordFiles", "Rename", "safefile"}
 	allow := map[guardKey]guardEntry{listed: {1, "reason"}}
 	if p := guardProblems([]guardSite{{listed, 9}}, nil, allow); len(p) != 0 {
-		t.Errorf("listed receiver: %v", p)
+		t.Errorf("listed qualifier: %v", p)
 	}
 	for _, x := range []string{"root", "os"} {
 		other := listed
-		other.x = x
+		other.q = x
 		want := []string{
 			"rotate.go:9: writeRecordFiles: " + x + ".Rename has no allow entry",
 			"stale entry: rotate.go: writeRecordFiles: safefile.Rename",
 		}
 		if p := guardProblems([]guardSite{{other, 9}}, nil, allow); !slices.Equal(p, want) {
-			t.Errorf("receiver %s: problems %q, want %q", x, p, want)
+			t.Errorf("qualifier %s: problems %q, want %q", x, p, want)
 		}
 	}
 }
