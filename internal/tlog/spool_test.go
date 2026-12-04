@@ -591,12 +591,68 @@ func TestTS13_OpenDeletesLeftoverTempFiles(t *testing.T) {
 	}
 }
 
+// T-S-13: OpenSpool deletes a temporary name with two suffixes, as an earlier
+// version made. It deletes it for a note and for a cursor.
+func TestTS13_OpenDeletesDoubleTemporarySuffix(t *testing.T) {
+	e := newSpool(t)
+	const cursor = cursorPrefix + "0123456789abcdef"
+	names := []string{"5.note.tmp.tmp", cursor + ".tmp.tmp"}
+	for _, name := range names {
+		must(t, os.WriteFile(filepath.Join(e.dir, spoolDir, name), []byte("x"), 0o600))
+	}
+	_, err := OpenSpool(e.root, nil, testOrigin, e.verifier, spoolTargets)
+	must(t, err)
+	for _, name := range names {
+		if _, err := os.Lstat(filepath.Join(e.dir, spoolDir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: %v; want not exist", name, err)
+		}
+	}
+}
+
+// T-S-38: a crash can stop one note write at each step. The final name then
+// holds the old or the new bytes, never a part. The next write and the next
+// open of the spool remove the temporary file.
+func TestTS38_SpoolNoteWriteCrashMatrix(t *testing.T) {
+	const old, next = "old note bytes", "new note bytes"
+	for _, step := range replaceMatrixSteps {
+		for _, again := range []string{"write", "open"} {
+			t.Run(step+"/"+again, func(t *testing.T) {
+				e := newSpool(t)
+				must(t, e.replace(noteName(5), old))
+				crashed := false
+				safefiletest.Set(t, safefiletest.Hooks{Step: crashAt(step, &crashed)})
+				if err := e.replace(noteName(5), next); err == nil || !crashed {
+					t.Fatalf("write: error %v, crashed %v; want the crash", err, crashed)
+				}
+				got, err := os.ReadFile(filepath.Join(e.dir, noteName(5)))
+				must(t, err)
+				if string(got) != old && string(got) != next {
+					t.Fatalf("note %q after a crash at %s; want the old or the new bytes", got, step)
+				}
+				if again == "write" {
+					must(t, e.replace(noteName(5), next))
+				} else if _, err := OpenSpool(e.root, nil, testOrigin, e.verifier, spoolTargets); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Lstat(filepath.Join(e.dir, noteName(5)+".tmp")); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("temporary file after the %s: %v; want not exist", again, err)
+				}
+			})
+		}
+	}
+}
+
 // T-S-13: a failed sync of the spool directory is an error of Add.
 func TestTS13_FailedDirectorySyncOfANoteIsAnError(t *testing.T) {
 	e := newSpool(t)
 	msg, err := SignCheckpoint(e.signer, 5, testRoot())
 	must(t, err)
-	setHooks(t, hooks{dir: func(*os.File) error { return errors.New("injected") }})
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, _ string) error {
+		if step == "dirsync" {
+			return errors.New("injected")
+		}
+		return nil
+	}})
 	const want = "checkpoint spool checkpoints/5.note: directory cannot be synced"
 	if err := e.Add(5, msg); err == nil || err.Error() != want {
 		t.Fatalf("got %v, want %q", err, want)
@@ -614,28 +670,27 @@ func TestTS13_AddSyncsTheNoteFileAndTheSpoolDirectory(t *testing.T) {
 	must(t, err)
 	var files, dirs []string
 	var atFile []syncedText
-	setHooks(t, hooks{
-		file: func(f *os.File) error {
-			files = append(files, filepath.Base(f.Name()))
-			atFile = append(atFile, textAtSync(t, f))
-			return realSync(f)
-		},
-		dir: func(f *os.File) error {
-			dirs = append(dirs, filepath.Base(f.Name()))
-			if names := namesAtSync(t, f); !slices.Equal(names, []string{"5.note"}) {
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
+		switch step {
+		case "sync":
+			files = append(files, name)
+			atFile = append(atFile, textAt(t, stepPath(e.dir, name)))
+		case "dirsync":
+			dirs = append(dirs, name)
+			if names := namesIn(t, filepath.Join(e.dir, name)); !slices.Equal(names, []string{"5.note"}) {
 				t.Errorf("directory sync: names %q, want [5.note]", names)
 			}
-			if b, err := os.ReadFile(filepath.Join(f.Name(), "5.note")); err != nil || !bytes.Equal(b, msg) {
+			if b, err := os.ReadFile(filepath.Join(e.dir, name, "5.note")); err != nil || !bytes.Equal(b, msg) {
 				t.Errorf("directory sync: final note %q (%v), want the whole note", b, err)
 			}
-			return realSync(f)
-		},
-	})
+		}
+		return nil
+	}})
 	must(t, e.Add(5, msg))
 	for _, s := range atFile {
 		s.check(t)
 	}
-	if want := []string{"5.note.tmp.tmp"}; !slices.Equal(files, want) {
+	if want := []string{"5.note.tmp"}; !slices.Equal(files, want) {
 		t.Errorf("file syncs %q, want %q", files, want)
 	}
 	if want := []string{spoolDir}; !slices.Equal(dirs, want) {

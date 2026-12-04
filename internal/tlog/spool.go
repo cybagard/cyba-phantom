@@ -514,43 +514,44 @@ func (s *Spool) reject(name string) {
 	}
 }
 
-// replace writes name with replaceFile. The error has the rule and not the
+// replace writes name with replaceCrashSafe. The error has the rule and not the
 // cause, which can name a path.
 func (s *Spool) replace(name, text string) error {
-	if rule, err := replaceFile(s.root, name, text, spoolDir); err != nil {
+	if rule, err := replaceCrashSafe(s.root, name, text, spoolWrite); err != nil {
 		return spoolError(name, rule)
 	}
 	return nil
 }
 
-// The rules that replaceFile gives for a failed step.
+// The rules that replaceCrashSafe gives for a failed step.
 const (
 	ruleTmpRemove = "temporary file cannot be removed"
 	ruleFileWrite = "cannot be written"
 	ruleDirSync   = "directory cannot be synced"
 )
 
-// replaceFile writes name in a crash-safe way. It writes a temporary file in
-// the same directory, then runs fsync, rename, and fsync of the directory dir.
-// A file that an earlier crash left is removed first. The rename replaces a
-// symlink at name and does not follow it. For a failed step, it returns the
-// rule and the cause.
-func replaceFile(root *os.Root, name, text, dir string) (rule string, err error) {
-	tmp := name + spoolTmpSuffix
-	if err = root.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+// The write rules of the files that the package replaces. One is for a note or
+// a cursor in checkpoints/. One is for the signer state. The mode is 0600.
+var (
+	spoolWrite = safefile.WriteRule{Mode: 0o600, Temp: safefile.TempFixed, Dir: spoolDirRule}
+	stateWrite = safefile.WriteRule{Mode: 0o600, Temp: safefile.TempFixed, Dir: stateDirRule}
+)
+
+// replaceCrashSafe writes name with safefile.Replace and the rule w. The
+// temporary name is name with the suffix ".tmp". The rename replaces a symlink
+// at name and does not follow it. After a failed step, it returns the rule
+// text. It also returns the error of safefile, which keeps the system error.
+func replaceCrashSafe(root *os.Root, name, text string, w safefile.WriteRule) (rule string, err error) {
+	err = safefile.Replace(root, name, []byte(text), w)
+	switch {
+	case err == nil:
+		return "", nil
+	case errors.Is(err, safefile.ErrTempRemove):
 		return ruleTmpRemove, err
-	}
-	if err = writeNew(root, tmp, text); err != nil {
-		return ruleFileWrite, err
-	}
-	if err = root.Rename(tmp, name); err != nil {
-		_ = root.Remove(tmp)
-		return ruleFileWrite, err
-	}
-	if err = syncDir(root, dir); err != nil {
+	case errors.Is(err, safefile.ErrDirSync):
 		return ruleDirSync, err
 	}
-	return "", nil
+	return ruleFileWrite, err
 }
 
 func (s *Spool) remove(size uint64) error {

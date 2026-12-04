@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -342,7 +343,7 @@ func TestTS13UndeletableTemporaryFileNamesTheRule(t *testing.T) {
 	must(t, os.MkdirAll(filepath.Join(e.dir, stateName+".tmp", "x"), 0o700))
 	c := e.mustStart(t)
 	c.sign()
-	if err := c.Err(); err == nil || !strings.Contains(err.Error(), "temporary file") || !strings.Contains(err.Error(), "cannot be removed") || !errors.As(err, new(*fs.PathError)) {
+	if err := c.Err(); err == nil || !strings.Contains(err.Error(), "temporary file") || !strings.Contains(err.Error(), "cannot be removed") || !errors.Is(err, syscall.ENOTEMPTY) {
 		t.Fatalf("error %v; want the rule and the OS error as cause", err)
 	}
 	if got := e.sink.added(); len(got) != 0 {
