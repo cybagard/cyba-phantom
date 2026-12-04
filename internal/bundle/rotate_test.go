@@ -656,7 +656,8 @@ func recordStops() []recordStop {
 // T-S-38, T-S-20: a crash at each step of the record write leaves a bundle
 // directory that a start loads. The chain is good after the load. No
 // temporary file of a record is left. The test restores the files as they were
-// at the crash. The cleanup of a failed write does not run in a crash.
+// at the crash. The cleanup of a failed write does not run in a crash. After
+// the restore, the test checks which final names of record 1 the crash leaves.
 func TestTS38RecordWriteCrashSafe(t *testing.T) {
 	for _, s := range recordStops() {
 		t.Run(s.step+" "+s.name, func(t *testing.T) {
@@ -679,6 +680,14 @@ func TestTS38RecordWriteCrashSafe(t *testing.T) {
 			}
 			stepFn = nil
 			restoreDir(t, dir, snap)
+			// The hook runs before its step. So the signature file is there
+			// only from the archive rename on, and the archive at the dirsync.
+			dirsync := s.step == "dirsync"
+			wantSig := dirsync || (s.step == "rename" && s.name == "rotation-1.cbnd.tmp")
+			if e.has("rotation-1.sig") != wantSig || e.has("rotation-1.cbnd") != dirsync {
+				t.Fatalf("after the crash: signature file %v, archive %v; want %v, %v",
+					e.has("rotation-1.sig"), e.has("rotation-1.cbnd"), wantSig, dirsync)
+			}
 			b, err := e.loader("bundle/current.cbnd").Load(true)
 			must(t, err)
 			if b.Manifest().Version != ver(3) || e.chainSums() != 1 {
@@ -686,6 +695,26 @@ func TestTS38RecordWriteCrashSafe(t *testing.T) {
 			}
 			e.noTemps()
 		})
+	}
+}
+
+// T-S-38, T-S-20: the record write renames the signature file, then the
+// archive. The directory sync follows the archive rename with no step between.
+func TestTS38RecordWriteSyncOrder(t *testing.T) {
+	e := running(t)
+	e.putBoth(e.keys()[0], newKey(3, "k3"), ver(3))
+	var trace []string
+	setStep(t, func(step, name string) error {
+		trace = append(trace, step+" "+name)
+		return nil
+	})
+	must(t, func() error { _, err := e.l.Load(false); return err }())
+	i := slices.Index(trace, "rename rotation-1.cbnd.tmp")
+	if i < 1 || i+1 >= len(trace) {
+		t.Fatalf("steps %q have no archive rename", trace)
+	}
+	if trace[i-1] != "rename rotation-1.sig.tmp" || trace[i+1] != "dirsync ." {
+		t.Errorf("steps around the archive rename: %q; want the signature file rename before and the directory sync after", trace[i-1:i+2])
 	}
 }
 
@@ -829,7 +858,7 @@ func TestTS38LoneSignatureWithRecordNineAbove(t *testing.T) {
 // before it. That is the leftover of a crash at the first record. The start
 // load then checks the bundle against the compiled trust set only. The
 // transition bundle loads and writes its record again. A bundle that the new
-// key signs gives bad_sig. The file stays removed.
+// key signs gives bad_sig. The second case checks that the file stays removed.
 func TestTS38StartRemovesLoneSignatureOfFirstRecord(t *testing.T) {
 	k3 := newKey(3, "k3")
 	for _, name := range []string{"transition bundle", "bundle of the new key"} {
@@ -852,9 +881,9 @@ func TestTS38StartRemovesLoneSignatureOfFirstRecord(t *testing.T) {
 	}
 }
 
-// T-S-38, T-S-20: the signature file of a crash is removed only when nothing
-// else is wrong. A failed removal and a failed directory sync give a state
-// fault. The next start load tries again and works.
+// T-S-38, T-S-20: a failed removal of the signature file of a crash gives a
+// state fault. So does a failed directory sync. The next start load tries
+// again and works.
 func TestTS38StartRemovalFails(t *testing.T) {
 	t.Run("removal", func(t *testing.T) {
 		e := running(t)
@@ -889,7 +918,8 @@ func TestTS38StartRemovalFails(t *testing.T) {
 // T-S-38, T-S-20: a file that is not the leftover of a crash stays a state
 // fault at a start. A start changes no file. The cases are a lone archive and
 // a gap. They also are a lone signature file below the top. And they are a lone
-// signature file with an entry above it, and one at record 9.
+// signature file with an entry above it, and one at record 9. The last case is
+// a lone archive with a lone signature file above it.
 func TestTS38LoneFilesStayFaults(t *testing.T) {
 	two := func(e *env) {
 		e.rotates(e.keys()[0], newKey(3, "k3"), ver(3))
@@ -935,6 +965,11 @@ func TestTS38LoneFilesStayFaults(t *testing.T) {
 			e.rotates(e.keys()[0], newKey(3, "k3"), ver(3))
 			e.copyRecordSig(9)
 		}},
+		// No record is whole, so the signature file is not at the next number.
+		{"lone archive and lone signature file above it", func(e *env) {
+			e.write("bundle/rotation-1.cbnd", e.read("current.cbnd"))
+			e.write("bundle/rotation-2.sig", []byte("x"))
+		}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -963,6 +998,19 @@ func TestTS38ReadChainRemovesNothing(t *testing.T) {
 				t.Error("readChain removed the file")
 			}
 		})
+	}
+}
+
+// T-S-38, T-S-20: only a start load removes a lone signature file. A new
+// loader that first loads with start false keeps the file and gives a state
+// fault. The check of that load runs in prepare, as the check of a start does.
+func TestTS38FirstLoadWithoutStartRemovesNothing(t *testing.T) {
+	e := running(t)
+	e.rotates(e.keys()[0], newKey(3, "k3"), ver(3))
+	e.copyRecordSig(2)
+	e.fault(e.loader("bundle/current.cbnd"), false)
+	if !e.has("rotation-2.sig") {
+		t.Error("the load removed the file")
 	}
 }
 

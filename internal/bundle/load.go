@@ -394,10 +394,11 @@ func (l *Loader) Healthy() bool {
 // start finds a record that changes after a check. A failed check gives
 // ErrStateFault, also when no bundle file exists.
 // The write of a record writes both temporary files. It renames the signature
-// file, then the archive, and syncs the directory. A crash can leave the
-// signature file alone. Before the chain check, a start load removes a lone
-// rotation-<n>.sig that comes after the whole records. Its n is 8 or less,
-// and no entry has a later record number. Then the load syncs the directory.
+// file, then the archive, and syncs the directory. After a crash, the
+// signature file can be there with no archive. Before the chain check, a start
+// load removes a lone rotation-<n>.sig that comes after the whole records. Its
+// n is 8 or less, and no entry has a later record number. Then the load syncs
+// the directory.
 // A failed removal or sync gives ErrStateFault. The next start tries again.
 // Each other lone file or gap gives ErrStateFault.
 // A transition bundle has a signature line of the old key and one of the new
@@ -407,9 +408,10 @@ func (l *Loader) Healthy() bool {
 // fails, Load removes the record. It syncs the directory and gives
 // ErrStateFault. A failed check keeps its fault.
 // A failed write of the version state restores the trust set.
-// The first failed check gives the one error. A rejected bundle changes no file
-// and not the running bundle. start is true for the load at start. An accepted
-// bundle that expired then loads, and Expired is true.
+// The first failed check gives the one error. A rejected bundle does not change
+// the running bundle. It changes no file, but a start load can remove a lone
+// signature file and then reject. start is true for the load at start. An
+// accepted bundle that expired then loads, and Expired is true.
 // A path with the archive name of a record gives ErrArchiveInvalid. The name is
 // "rotation-<n>.cbnd" with n from 1 to 9. The ASCII case does not count. Load
 // checks this before the chain check and before any read.

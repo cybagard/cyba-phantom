@@ -138,9 +138,10 @@ func readChain(root *os.Root, trust TrustSet, decompress func([]byte) (*Archive,
 // writeRecord writes transition record n: the archive and the signature file of
 // the transition bundle. It writes and syncs both temporary files first. Then
 // it renames the signature file, then the archive, and syncs the directory
-// once. So a crash leaves at most a lone signature file with no archive.
-// removeLoneSig removes that file at the next start. If a step fails,
-// writeRecord removes the record and its temporary files.
+// once. So a crash leaves no archive without its signature file. It can leave
+// temporary files, and a signature file with no archive. removeLoneSig removes
+// that signature file at the next start. If a step fails, writeRecord removes
+// the record and its temporary files.
 func writeRecord(root *os.Root, n int, archive, sig []byte) error {
 	err := writeRecordFiles(root, n, archive, sig)
 	if err != nil {
