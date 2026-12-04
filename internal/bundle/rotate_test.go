@@ -775,6 +775,56 @@ func TestTS38StartRemovesLoneSignature(t *testing.T) {
 	}
 }
 
+// T-S-38, T-S-20: a start removes a lone signature file of record 8 after
+// seven whole records. Record 8 is the last record that a write makes. The
+// start syncs the directory and loads a bundle. The chain keeps seven records.
+func TestTS38StartRemovesLoneSignatureOfLastRecord(t *testing.T) {
+	e := running(t)
+	cur := e.keys()[0]
+	for i := 1; i <= 7; i++ {
+		next := newKey(byte(10+i), fmt.Sprintf("r%d", i))
+		e.rotates(cur, next, ver(2+i))
+		cur = next
+	}
+	e.copyRecordSig(8)
+	synced := false
+	setStep(t, func(step, name string) error {
+		if step == "dirsync" && name == "." && !e.has("rotation-8.sig") {
+			synced = true
+		}
+		return nil
+	})
+	l := e.loader("bundle/current.cbnd")
+	if _, err := l.Load(true); err != nil || !l.Healthy() {
+		t.Fatalf("start: %v", err)
+	}
+	if !synced {
+		t.Error("no directory sync after the removal")
+	}
+	e.absent(8)
+	if e.chainSums() != 7 {
+		t.Error("the chain has not seven records")
+	}
+}
+
+// T-S-38, T-S-20: a lone signature file with an entry at record 9 above it
+// stays a state fault. A write never makes record 9, so the start removes no
+// file. This holds for the signature file and for the archive of record 9.
+func TestTS38LoneSignatureWithRecordNineAbove(t *testing.T) {
+	for _, ext := range []string{"sig", "cbnd"} {
+		t.Run("rotation-9."+ext, func(t *testing.T) {
+			e := running(t)
+			e.rotates(e.keys()[0], newKey(3, "k3"), ver(3))
+			e.copyRecordSig(2)
+			e.write("bundle/"+recordName(9, ext), []byte("x"))
+			e.fault(e.loader("bundle/current.cbnd"), true)
+			if !e.has("rotation-2.sig") || !e.has(recordName(9, ext)) {
+				t.Error("the start removed a file")
+			}
+		})
+	}
+}
+
 // T-S-38, T-S-20: a start removes a lone signature file with no record
 // before it. That is the leftover of a crash at the first record. The start
 // load then checks the bundle against the compiled trust set only. The
