@@ -15,9 +15,6 @@ import (
 // O_NONBLOCK stops a FIFO from blocking the open.
 const readFlags = os.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
 
-// createFlags makes a new file. The open fails if the name exists.
-const createFlags = os.O_WRONLY | os.O_CREATE | os.O_EXCL | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
-
 // moreThanOneLink reports whether the file has more than one hard link. It also
 // returns true when the system gives no count. A count of 0 is a file that a
 // rename or a Delete removed after the open. The open file still holds the
