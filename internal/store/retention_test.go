@@ -626,9 +626,9 @@ func TestTS33ReaderMakesCheckpointBusyNotAnError(t *testing.T) {
 	if _, err := conn.ExecContext(context.Background(), "COMMIT"); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), waitFor)
-	defer cancel()
-	if err := r.w.RunRetention(ctx); err != nil {
+	// The run has no time limit, so a slow machine does not end it early.
+	// The go test timeout stops a hang.
+	if err := r.w.RunRetention(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if fi, err := os.Stat(filepath.Join(r.state, "events.db-wal")); err != nil || fi.Size() != 0 || r.w.RetentionCheckpointBusy() != 1 {

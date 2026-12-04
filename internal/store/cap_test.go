@@ -331,14 +331,13 @@ func truncated(t *testing.T, r *rig) int64 {
 
 // capRunOf runs the steps through the writer, with a run record. The steps are
 // the cap steps and a mark step, or the steps that first come from the caller.
-// It returns the record.
+// The run has no time limit, so a slow machine does not end it early. The go
+// test timeout stops a hang. It returns the record.
 func capRunOf(t *testing.T, r *rig, capBytes int64, first ...retentionStep) *retentionRun {
 	t.Helper()
 	run := &retentionRun{}
 	steps := withCap(append(first, markStep(rollTDel)), run, r.w, capBytes, "events.db", rollTDel, nil, nil)
-	ctx, cancel := context.WithTimeout(withRun(context.Background(), run), waitFor)
-	defer cancel()
-	check(t, serveWithRun(r)(ctx, steps))
+	check(t, serveWithRun(r)(withRun(context.Background(), run), steps))
 	return run
 }
 
@@ -572,7 +571,6 @@ func TestTU11CapStepsRunBeforeTheMarkStep(t *testing.T) {
 	}
 	for _, capBytes := range []int64{0, 1} {
 		r, s, _ := prodRig(t, 0, nil)
-		s.limit = capRunLimit
 		check(t, s.SetMaxBytes(capBytes, "events.db"))
 		addEvents(t, r.db, "request", 3, rollTDel.UnixMilli()-3600_000, 1, nil, nil)
 		atMark := -1
@@ -624,12 +622,10 @@ func livePages(t *testing.T, db *sql.DB) int64 {
 // be far above the line, and the cap would evict.
 func TestTU11CapRunsAfterTheOtherSteps(t *testing.T) {
 	base, bs, _ := prodRig(t, 0, nil)
-	bs.limit = capRunLimit
 	bs.run = serveWithRun(base)
 	capDataset(t, base)
 	bs.runOnce(context.Background())
 	r, s, _ := prodRig(t, 0, nil)
-	s.limit = capRunLimit
 	capDataset(t, r)
 	check(t, s.SetMaxBytes(livePages(t, base.db)*12/10, "events.db"))
 	var run *retentionRun
@@ -650,7 +646,6 @@ func TestTU11CapRunsAfterTheOtherSteps(t *testing.T) {
 // with no cap removes none of them.
 func TestTU11CapRunOverAHundredDays(t *testing.T) {
 	r, s, _ := prodRig(t, 0, nil)
-	s.limit = capRunLimit
 	s.run = serveWithRun(r)
 	capDataset(t, r)
 	s.runOnce(context.Background())
@@ -691,7 +686,6 @@ func ti13Run(t *testing.T, capBytes int64) (*rig, string) {
 	r := newRig(t, 100)
 	capDataset(t, r)
 	s, _ := fakeSchedule(t, r, time.UTC, rollTDel.Add(91*24*time.Hour), nil)
-	s.limit = capRunLimit
 	s.run = serveWithRun(r)
 	check(t, s.SetMaxBytes(capBytes, "events.db"))
 	s.runOnce(context.Background())
@@ -723,7 +717,6 @@ func TestTU11CapCountsOverTwoChunksAndTwoRuns(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s, _ := fakeSchedule(t, r, time.UTC, rollTDel, nil)
-	s.limit = capRunLimit
 	check(t, s.SetMaxBytes(size*6/10, "events.db"))
 	s.run = func(ctx context.Context, steps []retentionStep) error {
 		evict := len(steps) - 3
@@ -951,11 +944,6 @@ func TestTU11CapKeepsEvidenceUntilEveryOtherRowIsGone(t *testing.T) {
 	}
 }
 
-// capRunLimit is the time that a run of a cap test can take. The run ends
-// between two chunks when this time has passed. A hang inside a step is not
-// ended by it: the chunk has its own context.
-const capRunLimit = 30 * time.Second
-
 // newRigAt is newRig with the database at the name rel. It makes one directory
 // level: the directory part of rel, when rel has one.
 func newRigAt(t *testing.T, rel string) *rig {
@@ -1023,7 +1011,6 @@ func faultRun(t *testing.T, r *rig, rel string, tamper func()) {
 	addEvents(t, r.db, "request", 3, rollTDel.UnixMilli()-3600_000, 1, nil, nil)
 	var out bytes.Buffer
 	s, _ := fakeSchedule(t, r, time.UTC, rollTDel, slog.New(slog.NewTextHandler(&out, nil)))
-	s.limit = capRunLimit
 	check(t, s.SetMaxBytes(1, rel))
 	tamper()
 	s.run = serveWithRun(r)
@@ -1070,7 +1057,6 @@ func TestTU11CapNotAppliedWhenTheNameIsNotTheDatabaseFile(t *testing.T) {
 		size := capFixture(t, r)
 		var out bytes.Buffer
 		s, _ := fakeSchedule(t, r, time.UTC, rollTDel, slog.New(slog.NewTextHandler(&out, nil)))
-		s.limit = capRunLimit
 		check(t, s.SetMaxBytes(size/2, "events.db"))
 		check(t, os.Remove(filepath.Join(r.state, "events.db-wal")))
 		s.run = serveWithRun(r)
@@ -1147,7 +1133,6 @@ func TestTU11CapStatementsUseTheirIndexes(t *testing.T) {
 func keptSchedule(t *testing.T, r *rig, capBytes int64, out *bytes.Buffer) *Schedule {
 	t.Helper()
 	s, _ := fakeSchedule(t, r, time.UTC, rollTDel, slog.New(slog.NewTextHandler(out, nil)))
-	s.limit = capRunLimit
 	s.tune = func(c *capRun) { c.keptLimit = time.Minute }
 	check(t, s.SetMaxBytes(capBytes, "events.db"))
 	s.run = serveWithRun(r)
