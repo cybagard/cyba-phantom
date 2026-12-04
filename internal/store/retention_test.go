@@ -87,13 +87,13 @@ func retentionRig(t *testing.T, rows int, steps ...retentionStep) *rig {
 	return r
 }
 
-// retain starts the writer, asks for one run and returns its result.
-func (r *rig) retain(limit time.Duration) error {
+// retain starts the writer, asks for one run and returns its result. The run
+// has no time limit, so a slow machine does not end it early. The go test
+// timeout stops a hang.
+func (r *rig) retain() error {
 	r.t.Helper()
 	r.launchCancelable(context.Background())
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
-	defer cancel()
-	return r.w.RunRetention(ctx)
+	return r.w.RunRetention(context.Background())
 }
 
 // tryAdd is rig.add without Fatal. A step callback runs on the writer
@@ -159,7 +159,7 @@ func chunkLog(t *testing.T, rows int, steps ...retentionStep) (r *rig, limits, c
 // more than 1 000 rows.
 func TestTU26RunGivesChunksOfAtMost1000Rows(t *testing.T) {
 	r, _, chunks := chunkLog(t, 10_000, deleteRange(seedTS, math.MaxInt64))
-	if err := r.retain(waitFor); err != nil {
+	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
 	if len(*chunks) < 10 || slices.Max(*chunks) > 1000 || r.events() != 0 {
@@ -172,7 +172,7 @@ func TestTU26RunGivesChunksOfAtMost1000Rows(t *testing.T) {
 // its second statement gets the limit 400. The next chunk changes the rest.
 func TestTU26SecondStatementGetsTheRestOfTheLimit(t *testing.T) {
 	r, limits, chunks := chunkLog(t, 1200, deleteRange(seedTS, seedTS+600), deleteRange(seedTS+600, seedTS+1200))
-	if err := r.retain(waitFor); err != nil {
+	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(*limits, []int{1000, 400, 1000}) || !slices.Equal(*chunks, []int{1000, 200}) || r.events() != 0 {
@@ -187,7 +187,7 @@ func TestTU26EmptyStepListRunsOnlyTheCheckpoint(t *testing.T) {
 	begins := 0
 	r.w.beforeBegin = func() error { begins++; return nil }
 	stmts := r.recordPragmas()
-	if err := r.retain(waitFor); err != nil {
+	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
 	if begins != 0 || !slices.Equal(*stmts, wantCheckpoint) {
@@ -214,7 +214,7 @@ func TestTU26ChunkEndsAtTheTimeBudget(t *testing.T) {
 	r := retentionRig(t, 90, steps...)
 	r.w.clock = func() time.Time { return now }
 	r.w.beforeCommit = func(*sql.Tx) error { perChunk, calls = append(perChunk, calls), 0; return nil }
-	if err := r.retain(waitFor); err != nil {
+	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
 	if want := []int{3, 3, 3}; !slices.Equal(perChunk, want) || r.events() != 0 {
@@ -247,7 +247,7 @@ func TestTU26WaitingBatchCommitsBeforeNextChunk(t *testing.T) {
 				}
 			}))
 			r.w.onCommit = func(n int) { order = append(order, fmt.Sprint("batch ", n)) }
-			if err := r.retain(waitFor); err != nil || addErr != nil {
+			if err := r.retain(); err != nil || addErr != nil {
 				t.Fatal(err, addErr)
 			}
 			if got := strings.Join(order, ", "); got != c.want {
@@ -281,7 +281,7 @@ func TestTU26WaitingRowRequestAndTickAreServedBetweenChunks(t *testing.T) {
 		}
 	}))
 	r.w.tick = tick
-	if err := r.retain(waitFor); err != nil {
+	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
 	if rowsLeft != 0 || ticksLeft != 0 || stored != 1 {
@@ -327,7 +327,7 @@ func TestTU26ChunkErrorStopsTheWriter(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			r := retentionRig(t, 2500, c.steps...)
 			c.set(r.w)
-			err := r.retain(waitFor)
+			err := r.retain()
 			wantRule(t, err, writerName, ruleDatabase)
 			wantRule(t, r.w.Err(), writerName, ruleDatabase)
 			if _, merr := r.marker(); merr != nil || r.w.Healthy() || r.events() != 2500 {
@@ -580,7 +580,7 @@ func TestTS33RunEndsWithTruncatedWAL(t *testing.T) {
 		t.Fatalf("WAL before the run: %v, %v", fi, err)
 	}
 	stmts := r.recordPragmas()
-	if err := r.retain(waitFor); err != nil {
+	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
 	var timeout int
@@ -616,7 +616,7 @@ func TestTS33ReaderMakesCheckpointBusyNotAnError(t *testing.T) {
 		t.Fatalf("reader sees %d rows: %v", n, err)
 	}
 	stmts := r.recordPragmas()
-	err = r.retain(10 * time.Second) // a bound for a failure, not a check
+	err = r.retain()
 	if err != nil || r.w.RetentionCheckpointBusy() != 1 || !r.w.Healthy() {
 		t.Fatalf("run: %v, busy %d, healthy %v", err, r.w.RetentionCheckpointBusy(), r.w.Healthy())
 	}
