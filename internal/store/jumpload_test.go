@@ -196,7 +196,7 @@ type loadChunk struct {
 // loadCheckAges checks the data of the chunk test with the oracle. The grace
 // rows move the time of a row by 15.8 d. A row of more than 90 d stays older
 // than 90 d. Each other row stays younger than 90 d. It also stays older than
-// the cutoff of its step: 30 d for the event rows, 7 d for the session rows.
+// the cutoff of its step. That is 30 d for events and 7 d for sessions.
 // So the refused rows, which are at 60 d, are older than 30 d and younger than
 // 90 d. Only the raw delete can remove them.
 func loadCheckAges(t *testing.T, db *sql.DB, grace []graceRow) {
