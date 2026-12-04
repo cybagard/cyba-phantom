@@ -16,8 +16,9 @@ const proofLoaders = 2
 // goroutines call RootAt and ProveInclusion on the same log. Each of these calls
 // holds the write lock of the log while it reads tiles, so Append waits for
 // them. The log has bigLeaves leaves, so a proof reads tiles of level 0, 1 and
-// 2. The ns/op value is the latency of one Append. The setup does not call
-// fsync. The timed Append calls call fsync.
+// 2. The ns/op value is the latency of one Append. The setup and the timed
+// Append calls call fsync on the tile files, the head file and their
+// directories.
 func BenchmarkAppendUnderProofs(b *testing.B) {
 	dir := filepath.Join(b.TempDir(), "state")
 	if err := os.Mkdir(dir, 0o700); err != nil {
@@ -33,10 +34,7 @@ func BenchmarkAppendUnderProofs(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer l.Close()
-	restore := withoutSync(b)
-	_, err = l.AppendBatch(batchOf(0, bigLeaves))
-	restore()
-	if err != nil {
+	if _, err = l.AppendBatch(batchOf(0, bigLeaves)); err != nil {
 		b.Fatal(err)
 	}
 
@@ -99,15 +97,10 @@ const (
 	appendBenchBatch  = 500
 )
 
-// benchLog opens a new log with appendBenchLeaves leaves. The log grows only by
-// b.N calls. Each call changes few tiles, far below maxBatchTiles. The log
-// stays far below maxSize.
-func benchLog(b *testing.B) *Log {
-	withoutSync(b)
-	return openBenchLog(b)
-}
-
-// openBenchLog is benchLog with the fsync calls that the caller has set.
+// openBenchLog opens a new log with appendBenchLeaves leaves. The log grows
+// only by b.N calls. Each call changes few tiles, far below maxBatchTiles. The
+// log stays far below maxSize. The writes call fsync: safefile has no way to
+// skip it.
 func openBenchLog(b *testing.B) *Log {
 	dir := filepath.Join(b.TempDir(), "state")
 	if err := os.Mkdir(dir, 0o700); err != nil {
@@ -129,10 +122,10 @@ func openBenchLog(b *testing.B) *Log {
 	return l
 }
 
-// BenchmarkAppend measures one Append for each iteration. The fsync calls are
-// off. The ns/op has the file writes and renames, but no fsync time.
+// BenchmarkAppend measures one Append for each iteration. The ns/op has the
+// file writes, renames and the fsync calls of files and directories.
 func BenchmarkAppend(b *testing.B) {
-	l := benchLog(b)
+	l := openBenchLog(b)
 	h := testEvent(appendBenchLeaves)
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -143,17 +136,14 @@ func BenchmarkAppend(b *testing.B) {
 	}
 }
 
-// BenchmarkAppendFsync measures one Append for each iteration with the real
-// fsync calls on. The log is in b.TempDir(). It reports the fsync calls of
-// files, of directories, and the sum, for each iteration. The log has
+// BenchmarkAppendFsync measures one Append for each iteration and counts the
+// fsync calls. The log is in b.TempDir(). It reports the fsync calls of files,
+// of directories, and the sum, for each iteration. The count is the number of
+// the steps "sync" and "dirsync" of safefile. The calls are real. The log has
 // appendBenchLeaves leaves before the timed calls. The setup counts no call.
 func BenchmarkAppendFsync(b *testing.B) {
 	l := openBenchLog(b)
-	var files, dirs int
-	setHooks(b, hooks{
-		file: func(f *os.File) error { files++; return realSync(f) },
-		dir:  func(f *os.File) error { dirs++; return realSync(f) },
-	})
+	files, dirs := countSyncs(b)
 	h := testEvent(appendBenchLeaves)
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -164,16 +154,16 @@ func BenchmarkAppendFsync(b *testing.B) {
 	}
 	b.StopTimer()
 	n := float64(b.N)
-	b.ReportMetric(float64(files)/n, "file-fsync/op")
-	b.ReportMetric(float64(dirs)/n, "dir-fsync/op")
-	b.ReportMetric(float64(files+dirs)/n, "fsync/op")
+	b.ReportMetric(float64(*files)/n, "file-fsync/op")
+	b.ReportMetric(float64(*dirs)/n, "dir-fsync/op")
+	b.ReportMetric(float64(*files+*dirs)/n, "fsync/op")
 }
 
 // BenchmarkAppendBatch measures one AppendBatch of appendBenchBatch hashes for
-// each iteration. The fsync calls are off. The ns/op has the file writes and
-// renames, but no fsync time.
+// each iteration. The ns/op has the file writes, renames and the fsync calls of
+// files and directories.
 func BenchmarkAppendBatch(b *testing.B) {
-	l := benchLog(b)
+	l := openBenchLog(b)
 	hs := batchOf(0, appendBenchBatch)
 	b.ReportAllocs()
 	b.ResetTimer()

@@ -63,7 +63,6 @@ type ckEnv struct {
 
 func newEnv(t *testing.T, leaves int) *ckEnv {
 	t.Helper()
-	withoutSync(t)
 	state, dir := newLogState(t)
 	l := openTestLog(t, state)
 	appendTo(t, l, 0, leaves)
@@ -442,7 +441,6 @@ func TestTS13StoredNoteThatVerifiesStarts(t *testing.T) {
 // checkpointer accepts it and gives nothing to the sink. The first tick with
 // leaves signs with no proof: the empty tree is a prefix. Only RootAt runs.
 func TestTS13FirstStartStateStartsTheCheckpointer(t *testing.T) {
-	withoutSync(t)
 	state, dir := newLogState(t)
 	l := openTestLog(t, state)
 	signer, err := LoadOrCreateSigner(state, nil, testOrigin, false, 0)

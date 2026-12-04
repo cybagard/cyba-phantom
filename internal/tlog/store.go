@@ -103,31 +103,26 @@ var (
 
 	emptyRoot = tlog.Hash(sha256.Sum256(nil))
 
-	// The calls that make a write durable. The code calls them through these
-	// variables, so that a test can record their order. Only the helper
-	// setHooks in store_test.go sets them. It restores the earlier calls.
-	syncFile    = (*os.File).Sync
-	syncDirFile = (*os.File).Sync
-	renameFile  = (*os.Root).Rename
+	// writeRule is the rule of safefile for a tile file and the head file. The
+	// temporary name is name + tmpSuffix. A directory sync is not part of the
+	// write. SetHead syncs the tile directories before the head file. writeFile
+	// syncs the directories of the head file itself.
+	writeRule = safefile.WriteRule{
+		Mode: fileMode, Temp: safefile.TempFixed, NoDirSync: true, Dir: dirRule,
+	}
 )
 
 // ErrHeadOnDisk is the mark of an append error after which the tree head file
 // on disk can cover the batch. It marks each error of the rename of the head
 // file. A rename can take effect and still return an error. It also marks each
-// error of a later step: the open or the fsync of a directory. Test for it
-// with errors.Is. Only Store.SetHead, Log.Append and Log.AppendBatch return an
-// error that matches it. Each other error of these functions does not match
-// it. A failed directory sync of a tile file does not match it. Open and
-// OpenLog never return the mark.
+// error of a later step: the open or the fsync of a directory. The store finds
+// these errors with safefile.ErrMayBeRenamed. The returned error does not
+// match safefile.ErrMayBeRenamed. Test for the mark with errors.Is. Only
+// Store.SetHead, Log.Append and Log.AppendBatch return an error that matches
+// it. Each other error of these functions does not match it. A failed
+// directory sync of a tile file does not match it. Open and OpenLog never
+// return the mark.
 var ErrHeadOnDisk = errors.New("tree head on disk can cover the batch")
-
-// renamedError is the error of a step of writeFile that comes after the rename.
-// It is also the error of the rename of the head file. A rename can take
-// effect and still return an error.
-type renamedError struct{ err error }
-
-func (e *renamedError) Error() string { return e.err.Error() }
-func (e *renamedError) Unwrap() error { return e.err }
 
 // headError is the Error of a head write that failed at the rename of the head
 // file or after it. It has the text of that Error. It matches ErrHeadOnDisk.
@@ -493,7 +488,7 @@ func (s *Store) writeHead(tree tlog.Tree) error {
 	copy(b[sizeLen:], tree.Hash[:])
 	if err := s.writeFile(headName, b[:]); err != nil {
 		e := newError(headName, ruleWrite)
-		if errors.As(err, new(*renamedError)) {
+		if errors.Is(err, safefile.ErrMayBeRenamed) {
 			return &headError{e}
 		}
 		return e
@@ -1337,59 +1332,28 @@ func fileRule(err error) string {
 	return ruleRead
 }
 
-// writeFile writes name with a temporary file in the same directory. It
-// deletes an old temporary file first. It makes the new one with O_EXCL and
-// mode 0600. The store does not change a mode afterwards. Then writeFile calls
-// fsync on the file and renames it. For the head file, the last step is fsync
-// on the log directory. For a tile file, writeFile calls no fsync on a
-// directory. It records the directory, and SetHead syncs it before the head
-// file. Each error after the rename has the type *renamedError. This includes
-// the open or the fsync of a directory. For the head file, each error of the
-// rename has it too.
+// writeFile writes name with safefile.Replace and writeRule. The temporary file
+// is name + tmpSuffix, in the same directory. Replace deletes an old temporary
+// file first, and makes the new one with O_EXCL and mode 0600. It calls fsync
+// on the file and renames it. For the head file, the last step is fsync on the
+// log directory. For a tile file, writeFile calls no fsync on a directory. It
+// records the directory, and SetHead syncs it before the head file. For the
+// head file, each error of the rename and each error after it matches
+// safefile.ErrMayBeRenamed. This includes the open or the fsync of a directory.
 func (s *Store) writeFile(name string, data []byte) error {
 	dir := path.Dir(name)
 	if err := s.dir.MkdirAll(dir, dirMode); err != nil {
 		return err
 	}
-	tmp := name + tmpSuffix
-	if err := s.dir.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := safefile.Replace(s.dir, name, data, writeRule); err != nil {
 		return err
 	}
-	f, err := s.dir.OpenFile(tmp, createFlags, fileMode)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(data)
-	if err == nil {
-		err = syncFile(f)
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = renameFile(s.dir, tmp, name)
-		if err != nil && name == headName {
-			// A rename can take effect and still return an error. For the head
-			// file, treat each error of the rename as an error after it.
-			// A tile rename keeps the plain error. WriteTile maps both to the
-			// same rule. A retry of the tile finds the file, and SetHead syncs
-			// the directory of the file.
-			err = &renamedError{err}
-		}
-	}
-	if err == nil {
-		if name != headName {
-			// SetHead syncs the directory one time for the batch.
-			s.markDirty(dir)
-			return nil
-		}
-		if err := syncDirs(s.dir, dir); err != nil {
-			return &renamedError{err}
-		}
+	if name != headName {
+		// SetHead syncs the directory one time for the batch.
+		s.markDirty(dir)
 		return nil
 	}
-	s.dir.Remove(tmp)
-	return err
+	return syncDirs(s.dir, dir)
 }
 
 // syncDirs calls fsync on dir and on each parent of dir up to the root r.
@@ -1402,14 +1366,23 @@ func syncDirs(r *os.Root, dir string) error {
 	}
 }
 
-// syncOneDir calls fsync on dir only.
+// syncOneDir calls fsync on dir only, with safefile.SyncDir. Each error
+// matches safefile.ErrMayBeRenamed. A refusal of a directory part has the name
+// of that part and the reason that syncRule knows.
 func syncOneDir(r *os.Root, dir string) error {
-	d, err := openDir(r, dir)
-	if err != nil {
-		return err
+	err := safefile.SyncDir(r, dir, dirRule)
+	if err == nil {
+		return nil
 	}
-	defer d.Close()
-	return syncDirFile(d)
+	if !errors.As(err, new(*safefile.Error)) {
+		return err // a sync or close error: the caller names the directory
+	}
+	name := dir
+	var de *dirError
+	if errors.As(dirFailure(r, dir, err), &de) {
+		name = de.dir
+	}
+	return &dirError{name, errors.Join(dirReason(err), err)}
 }
 
 // tileReader gives tiles to tlog.TileHashReader. SaveTiles does nothing:

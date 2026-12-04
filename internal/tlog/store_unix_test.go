@@ -396,7 +396,6 @@ func wantError(t *testing.T, err error, rule, name string) {
 // T-S-13: a tile directory can get a group or other bit after Open. A proof
 // then gives the mode rule with the name of the directory. The log stops.
 func TestTS13TileDirectoryModeChangeAfterOpenStopsTheLog(t *testing.T) {
-	withoutSync(t)
 	l, file, _ := tileLog(t, 600, "tile/8/0/000")
 	mustNil(t, os.Chmod(filepath.Dir(file), 0o750))
 	_, first := l.ProveInclusion(5, 600)
@@ -409,7 +408,6 @@ func TestTS13TileDirectoryModeChangeAfterOpenStopsTheLog(t *testing.T) {
 // T-S-13: another directory can replace a directory of a tile path during the
 // walk. This gives the link rule with the name of the directory.
 func TestTS13TileDirectoryReplacedDuringTheWalkIsALink(t *testing.T) {
-	withoutSync(t)
 	l, file, _ := tileLog(t, 600, "tile/8/0/002.p/88")
 	dir := filepath.Dir(file)
 	safefiletest.Set(t, safefiletest.Hooks{AfterCheck: changeAt("002.p", func() {
@@ -587,21 +585,24 @@ func TestTS13OpenRefusesListedDirectoryWithGroupOrOtherBits(t *testing.T) {
 	}
 }
 
-// swapBeforeSync makes the n-th call of syncDirFile run swap first. A
+// swapBeforeSync makes the n-th step "dirsync" of safefile run swap first. A
 // failed swap fails the test and the fsync. The hook runs off the test
 // goroutine, so it must not stop the test.
 func swapBeforeSync(t *testing.T, n int, swap func() error) {
 	t.Helper()
 	var calls int
-	setHooks(t, hooks{dir: func(f *os.File) error {
+	onSteps(t, func(step, _ string) error {
+		if step != "dirsync" {
+			return nil
+		}
 		if calls++; calls == n {
 			if err := swap(); err != nil {
 				t.Error(err)
 				return err
 			}
 		}
-		return realSync(f)
-	}})
+		return nil
+	})
 }
 
 // Each cause of a failed fsync of a directory has its own rule. The hook
@@ -734,7 +735,6 @@ func TestTS13OpenRefusesTileOrHeadWithOtherOwner(t *testing.T) {
 // T-S-13: a tile with another owner that a proof or a root read reads stops the
 // log. Each later call returns the same error.
 func TestTS13TileWithOtherOwnerStopsTheLog(t *testing.T) {
-	withoutSync(t)
 	for _, c := range []struct {
 		name, tile string
 		read       func(l *Log) error
@@ -758,7 +758,6 @@ func TestTS13TileWithOtherOwnerStopsTheLog(t *testing.T) {
 // This is also true when it points to another tile file. A proof gives the
 // error.
 func TestTS13TileLinkInsideLogDirectoryStopsTheLog(t *testing.T) {
-	withoutSync(t)
 	for _, target := range []string{"000.real", "001"} {
 		t.Run(target, func(t *testing.T) {
 			l, file, _ := tileLog(t, 600, "tile/8/0/000")
