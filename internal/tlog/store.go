@@ -115,7 +115,8 @@ var (
 // ErrHeadOnDisk is the mark of an append error after which the tree head file
 // on disk can cover the batch. It marks each error of the rename of the head
 // file. A rename can take effect and still return an error. It also marks each
-// error of a later step: the open or the fsync of a directory. These errors
+// error of a later step: the open or the fsync of a directory. The store finds
+// these errors with safefile.ErrMayBeRenamed. The returned error does not
 // match safefile.ErrMayBeRenamed. Test for the mark with errors.Is. Only
 // Store.SetHead, Log.Append and Log.AppendBatch return an error that matches
 // it. Each other error of these functions does not match it. A failed
