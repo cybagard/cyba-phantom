@@ -655,7 +655,8 @@ func (tg target) whole(b []byte) bool {
 	return ok && found && id == "k1" && err == nil && len(seed) == ed25519.SeedSize
 }
 
-// state checks the output path of tg. It has all the data, or no file.
+// state checks the output path of tg. With wantWhole, it has all the data.
+// Else it has no file.
 func (tg target) state(t *testing.T, wantWhole bool) {
 	t.Helper()
 	b, err := os.ReadFile(tg.out)
@@ -814,7 +815,7 @@ func TestTS38OutputDirIsNotChecked(t *testing.T) {
 	}
 }
 
-// armWriter is an output stream that runs fn at its first write. keygen prints
+// armWriter is an output stream that runs fn at each write. keygen prints
 // the public line after the check of the key directory and before the write.
 type armWriter struct{ fn func() }
 

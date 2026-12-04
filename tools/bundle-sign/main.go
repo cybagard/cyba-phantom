@@ -61,15 +61,18 @@
 // Each output file is made with safefile.CreateNew. The tool writes the data
 // to the temporary file "<name>.tmp", syncs it and links it to the output
 // name. Then it removes the temporary name and syncs the directory. The output
-// name never holds a part of the data. After a failed or interrupted write,
-// the output name is absent or holds all the data. An existing name gives an
+// name never holds a part of the data. For a new name, a failed or interrupted
+// write leaves no file or all the data. An existing name gives an
 // error, and the file stays as it was. The next write of a name removes an
 // old "<name>.tmp". An entry at that name is removed. A directory that is not
 // empty there gives an error. So an output name needs 4 bytes free for ".tmp"
-// below the name length limit of the file system. Most file systems allow 255
-// bytes, so a name of more than 251 bytes is refused. For each output, the
-// tool makes the path absolute and cleans it as text before the write. So
-// "x.sig/" and "a/../x.sig" name the file x.sig.
+// below the name length limit of the file system. On a file system with a
+// limit of 255 bytes, a name of more than 251 bytes is refused. The same limit
+// applies to the key file name of sign and cosign. keygen prints the public
+// line before it writes the key file. After a failed write, no key file has
+// that public key. For each output, the tool makes the path absolute and
+// cleans it as text before the write. So "x.sig/" and "a/../x.sig" give the
+// file x.sig.
 // After a crash at the removal of the temporary name, the output file has two
 // links. The bundle loader refuses a signature or archive with two links.
 // Remove "<name>.tmp" to fix it. sign and cosign remove "<key-file>.tmp"
@@ -210,7 +213,8 @@ func writeNew(path string, b []byte, perm fs.FileMode, dir safefile.Rule) error 
 	return nil
 }
 
-// removeLeftover removes the file "<key path>.tmp" of an interrupted keygen.
+// removeLeftover removes the entry at "<key path>.tmp", for example the file
+// of an interrupted keygen.
 // It follows no link at that name. The directory path can hold a link, as in
 // checkKeyDir. A missing file is no error and gets no removal. A read-only
 // file system refuses the removal of a name that is not there. A failed
@@ -445,8 +449,8 @@ func verify(a []string, out io.Writer) error {
 }
 
 // pack builds the whole archive in memory. An error before writeNew leaves no
-// output file. If writeNew fails, the path has no file or all the data. The
-// package comment says when.
+// output file. If writeNew fails, a new name has no file or all the data, and
+// an old file stays. The package comment says when.
 func pack(a []string, _ io.Writer) error {
 	root, _ := filepath.Abs(a[0])
 	if fi, err := os.Lstat(filepath.Join(root, "manifest.json")); err != nil || !fi.Mode().IsRegular() {
