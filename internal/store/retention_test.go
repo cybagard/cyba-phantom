@@ -21,6 +21,11 @@ import (
 // seedTS is the ts of the first seeded row. The ts of rig.add is lower.
 const seedTS = 1_000_000
 
+// hangBound bounds a hang of a retention run in a test. It is not a run limit.
+// The longest whole test under CPU load took 124 s
+// (TestTI13RunWithAClockOf91DaysEndsUnderTheCap, 1 CPU with 5 busy loops).
+const hangBound = 4 * time.Minute
+
 // seedEvents inserts n request rows with ts = base + i*step. A wide row has a
 // detail text of 300 characters. Only the benchmark asks for wide rows. The
 // seed turns the CHECK constraints off: under the race detector they cost most
@@ -88,12 +93,13 @@ func retentionRig(t *testing.T, rows int, steps ...retentionStep) *rig {
 }
 
 // retain starts the writer, asks for one run and returns its result. The run
-// has no time limit, so a slow machine does not end it early. The go test
-// timeout stops a hang.
+// has a hang bound, not a run limit, so a slow machine does not end it early.
 func (r *rig) retain() error {
 	r.t.Helper()
 	r.launchCancelable(context.Background())
-	return r.w.RunRetention(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), hangBound)
+	defer cancel()
+	return r.w.RunRetention(ctx)
 }
 
 // tryAdd is rig.add without Fatal. A step callback runs on the writer
@@ -626,9 +632,11 @@ func TestTS33ReaderMakesCheckpointBusyNotAnError(t *testing.T) {
 	if _, err := conn.ExecContext(context.Background(), "COMMIT"); err != nil {
 		t.Fatal(err)
 	}
-	// The run has no time limit, so a slow machine does not end it early.
-	// The go test timeout stops a hang.
-	if err := r.w.RunRetention(context.Background()); err != nil {
+	// The run has a hang bound, not a run limit, so a slow machine does not
+	// end it early.
+	ctx, cancel := context.WithTimeout(context.Background(), hangBound)
+	defer cancel()
+	if err := r.w.RunRetention(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if fi, err := os.Stat(filepath.Join(r.state, "events.db-wal")); err != nil || fi.Size() != 0 || r.w.RetentionCheckpointBusy() != 1 {

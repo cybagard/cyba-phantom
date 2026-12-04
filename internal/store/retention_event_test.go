@@ -295,10 +295,12 @@ func TestTU11RetentionEventThroughRunningWriter(t *testing.T) {
 	r.fire()
 	r.app.next = 10_000 // above the leaf indexes of the seed
 	seedRetention(t, r.db)
-	// The run has no time limit, so a slow machine does not end it early.
-	// The go test timeout stops a hang.
+	// The run has a hang bound, not a run limit, so a slow machine does not
+	// end it early.
+	ctx, cancel := context.WithTimeout(context.Background(), hangBound)
+	defer cancel()
 	s, _ := fakeSchedule(t, r, time.UTC, rollTDel, nil)
-	s.runOnce(context.Background())
+	s.runOnce(ctx)
 	if n := retentionRows(t, r); n != 1 {
 		t.Fatalf("%d retention rows, want 1", n)
 	}

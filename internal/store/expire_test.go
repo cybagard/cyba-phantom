@@ -341,12 +341,14 @@ func TestTU11RunStepsDeletesOldIPCounterRows(t *testing.T) {
 }
 
 // runWith runs steps through the writer of r, which Run serves. The writer
-// has ended when it returns. The run has no time limit, so a slow machine does
-// not end it early. The go test timeout stops a hang.
+// has ended when it returns. The run has a hang bound, not a run limit, so a
+// slow machine does not end it early.
 func runWith(t *testing.T, r *rig, steps []retentionStep) error {
 	t.Helper()
 	_, cancel := r.launchCancelable(context.Background())
-	err := r.w.runSteps(context.Background(), steps)
+	ctx, cancelRun := context.WithTimeout(context.Background(), hangBound)
+	defer cancelRun()
+	err := r.w.runSteps(ctx, steps)
 	r.stopRun(cancel)
 	return err
 }
