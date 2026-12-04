@@ -84,8 +84,9 @@ const VKeyName = vkeyName
 //
 // The function makes a new key only on the first start. That needs no key
 // file, no sign of an earlier key (signed), and tree size 0. Such a sign is a
-// signed checkpoint or an evidence row. If the key is missing and signed is
-// true, the function returns an error. The same holds when the tree has
+// signer state, a spool entry, a checkpoint row, an event row with a leaf
+// index, or a store entry that did not open. If the key is missing and signed
+// is true, the function returns an error. The same holds when the tree has
 // leaves. The function makes no key then (SEC-16).
 //
 // A new key gets a signer state. An entry at checkpoint.state is an error: the
@@ -123,7 +124,7 @@ func LoadOrCreateSigner(root *os.Root, log *slog.Logger, origin string, signed b
 		}
 	}
 	if signed || treeSize > 0 {
-		return nil, keyError(path, "is missing but the log or the store may show an earlier key; no new key is made")
+		return nil, keyError(path, "is missing but the state directory may hold a signed checkpoint, evidence or leaves; no new key is made")
 	}
 	signer, err := createSigner(root, log, path, origin)
 	if err == nil {

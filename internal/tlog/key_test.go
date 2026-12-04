@@ -940,8 +940,9 @@ func TestTS13_VkeyWriteWarning(t *testing.T) {
 	}
 }
 
-// T-S-13: the key is missing and the log or the store may show an earlier key.
-// That is a signed checkpoint, an evidence row, or leaves. Then the function
+// T-S-13: the key is missing and the state directory may show an earlier key.
+// That is a signer state, a spool entry, a checkpoint row, an event row with a
+// leaf index, a store entry that did not open, or leaves. Then the function
 // returns an error. It makes no file.
 func TestTS13_MissingKeyNoNewKey(t *testing.T) {
 	for _, tc := range []struct {

@@ -1006,7 +1006,7 @@ func TestTS13_NoKeyOverRows(t *testing.T) {
 	}{
 		{name: "checkpoint row", writerRuns: true, prep: storeWithCheckpointRow},
 		{name: "store path cannot be examined", storePath: "x/events.db",
-			wantLog: "store path cannot be examined", notLog: "earlier key",
+			wantLog: "store path cannot be examined", notLog: "is missing but",
 			prep: func(t *testing.T, p startParams) {
 				// x is a file, so the Lstat of x/events.db gives ENOTDIR.
 				if err := os.WriteFile(filepath.Join(p.Root, "x"), nil, 0o600); err != nil {
@@ -1031,10 +1031,11 @@ func TestTS13_NoKeyOverRows(t *testing.T) {
 				}
 			}},
 		{name: "evidence row only", prep: storeWithEvidenceRow,
-			wantLog: "no new key is made"},
+			wantLog: refusalText},
 		{name: "evidence row query fails", opens: true, wantLog: "no such table: event",
-			// The clock and the writer read the event table at their start.
-			// So the hook drops it later, in the schedule step.
+			// The clock reads the event table before the hook. So the hook
+			// drops it later, in the schedule step. The writer can stop
+			// after the drop. The row does not depend on it.
 			deps: func(d *startDeps, hookErr *error) {
 				var db *sql.DB
 				newWriter := d.newWriter
@@ -1168,19 +1169,33 @@ func TestTS13_NoKeyOverRows(t *testing.T) {
 	}
 }
 
-// TestTS13_NoKeyAfterEvidenceWithoutCheckpoint runs a first start that signs no
-// checkpoint and writes one callback event. After a stop, it removes the key
-// files, the log and the signer state. The second start makes no key, no
-// public key file and no checkpointer. Its log has the refusal (T-S-13,
-// SEC-16).
+// refusalText is the rule text of the refusal to make a new key over a state
+// that may hold an earlier key (SEC-16).
+const refusalText = "is missing but the state directory may hold a signed checkpoint, evidence or leaves; no new key is made"
+
+// TestTS13_NoKeyAfterEvidenceWithoutCheckpoint runs a first start with no
+// schedule. It signs no checkpoint and writes one callback event. After a
+// stop, it removes the key files, the log and the signer state. The second
+// start makes no key, no public key file and no checkpointer. Its log has the
+// refusal (T-S-13, SEC-16).
 func TestTS13_NoKeyAfterEvidenceWithoutCheckpoint(t *testing.T) {
 	p := testParams(t, "events.db")
 	q, err := event.NewQueue(8, event.NewCounters())
 	if err != nil {
 		t.Fatal(err)
 	}
-	// This test stops the first start itself, so it has no cleanup for it.
-	s := start(p, q, realDeps, slog.New(slog.DiscardHandler))
+	// With no schedule, no retention run writes a second evidence row.
+	first := realDeps
+	first.schedule = func(*store.Writer, startParams, *slog.Logger) (func(context.Context), error) {
+		return nil, nil
+	}
+	s := start(p, q, first, slog.New(slog.DiscardHandler))
+	stopped := false
+	t.Cleanup(func() {
+		if !stopped {
+			s.Stop()
+		}
+	})
 	testutil.WaitFor(t, s.Healthy, 10*time.Second)
 	put(t, q, event.KindCallback, 1)
 	count := func(query string) (n int) {
@@ -1196,6 +1211,7 @@ func TestTS13_NoKeyAfterEvidenceWithoutCheckpoint(t *testing.T) {
 		t.Fatalf("%d checkpoint rows after the first start; want 0", n)
 	}
 	s.Stop()
+	stopped = true
 	for _, name := range []string{p.TlogDir, "keys", "checkpoint.state", tlog.SpoolDirName} {
 		if err := os.RemoveAll(filepath.Join(p.Root, name)); err != nil {
 			t.Fatal(err)
@@ -1206,7 +1222,7 @@ func TestTS13_NoKeyAfterEvidenceWithoutCheckpoint(t *testing.T) {
 	if s2.cp != nil {
 		t.Error("checkpointer started; want none")
 	}
-	if !strings.Contains(buf.String(), "no new key is made") {
+	if !strings.Contains(buf.String(), refusalText) {
 		t.Errorf("log %q; want the refusal text", buf.String())
 	}
 	for _, name := range []string{"keys", tlog.VKeyName, "checkpoint.state"} {
