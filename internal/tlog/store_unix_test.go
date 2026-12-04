@@ -587,21 +587,24 @@ func TestTS13OpenRefusesListedDirectoryWithGroupOrOtherBits(t *testing.T) {
 	}
 }
 
-// swapBeforeSync makes the n-th call of syncDirFile run swap first. A
+// swapBeforeSync makes the n-th step "dirsync" of safefile run swap first. A
 // failed swap fails the test and the fsync. The hook runs off the test
 // goroutine, so it must not stop the test.
 func swapBeforeSync(t *testing.T, n int, swap func() error) {
 	t.Helper()
 	var calls int
-	setHooks(t, hooks{dir: func(f *os.File) error {
+	onSteps(t, func(step, _ string) error {
+		if step != "dirsync" {
+			return nil
+		}
 		if calls++; calls == n {
 			if err := swap(); err != nil {
 				t.Error(err)
 				return err
 			}
 		}
-		return realSync(f)
-	}})
+		return nil
+	})
 }
 
 // Each cause of a failed fsync of a directory has its own rule. The hook

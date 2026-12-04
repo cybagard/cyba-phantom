@@ -18,8 +18,10 @@ import (
 	"golang.org/x/mod/sumdb/tlog"
 )
 
-// withoutSync turns fsync off for a test that checks proofs, not durability. The
-// returned function turns fsync on again. The test end calls it too.
+// withoutSync turns off the fsync calls of the key files, the signer state and
+// the spool files. It does not turn off the fsync calls of the tile files and
+// the head file. Safefile has no way to skip them. The returned function turns
+// the calls on again. The test end calls it too.
 func withoutSync(t testing.TB) (restore func()) {
 	t.Helper()
 	nop := func(*os.File) error { return nil }

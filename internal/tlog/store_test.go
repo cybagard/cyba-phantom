@@ -13,6 +13,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -22,6 +23,9 @@ import (
 	"time"
 
 	"golang.org/x/mod/sumdb/tlog"
+
+	"github.com/cybagard/cyba-phantom/internal/safefile"
+	"github.com/cybagard/cyba-phantom/internal/safefile/safefiletest"
 )
 
 // testLog holds every stored hash of a log in memory. It builds the tiles that
@@ -166,26 +170,46 @@ func TestTU07HeadIsWrittenLast(t *testing.T) {
 	head := filepath.Join(dir, "tlog", headName)
 	empty, err := os.ReadFile(head)
 	mustNil(t, err)
+	// The Step hook records the renames and the directory syncs, in order.
+	var steps []string
+	onSteps(t, func(step, name string) error {
+		switch step {
+		case "rename", "dirsync":
+			steps = append(steps, step+" "+name)
+		}
+		return nil
+	})
 	if err := s.SetHead(3, l.root(t, 3)); err == nil {
 		t.Fatal("tree head accepted with no tiles")
 	}
-	if now, _ := os.ReadFile(head); !bytes.Equal(now, empty) {
-		t.Fatal("a refused tree head changed the head file")
+	if now, _ := os.ReadFile(head); !bytes.Equal(now, empty) || len(steps) != 0 {
+		t.Fatalf("a refused tree head changed the head file, steps %q", steps)
 	}
 	l.put(t, s, 0, 3)
 	var e *Error
 	if err := s.SetHead(3, tlog.Hash{1}); !errors.As(err, &e) || e.Rule != ruleRoot {
 		t.Fatalf("wrong root over stored tiles: %v", err)
 	}
+	if slices.Contains(steps, "rename head.tmp") {
+		t.Fatalf("a tree head over the wrong root was written, steps %q", steps)
+	}
 	mustNil(t, s.SetHead(3, l.root(t, 3)))
+	// The tile is renamed. Then each directory of the tile is synced. The head
+	// file is renamed last. The last step syncs the log directory.
+	want := []string{"rename 3.tmp", "dirsync tile/8/0/000.p", "dirsync tile/8/0", "dirsync tile/8",
+		"dirsync tile", "dirsync .", "rename head.tmp", "dirsync ."}
+	if !slices.Equal(steps, want) {
+		t.Fatalf("steps %q, want %q", steps, want)
+	}
 	if err := s.SetHead(2, l.root(t, 2)); err == nil {
 		t.Fatal("tree head got smaller")
 	}
 }
 
-// recordDurableSteps replaces the calls that make a write durable with hooks
-// that record their order. Each hook also checks the state of the files at its
-// step. The test restores the earlier calls when it ends.
+// recordDurableSteps records the steps of the write of the file name. The file
+// is below the log directory log. It uses a Step hook of safefile. The hook
+// also checks the state of the files at the steps "sync" and "rename". The test
+// removes the hook when it ends.
 func recordDurableSteps(t *testing.T, log, name string, data []byte) *[]string {
 	t.Helper()
 	var steps []string
@@ -195,49 +219,64 @@ func recordDurableSteps(t *testing.T, log, name string, data []byte) *[]string {
 		b, err := os.ReadFile(file)
 		return err == nil && bytes.Equal(b, data)
 	}
-	file := func(f *os.File) error {
-		if !holds(tmp) || holds(final) {
-			t.Error("file sync: the temporary file lacks the data, or the final file has it already")
-		} else {
-			// The data is in the temporary file now: the write is done.
-			steps = append(steps, "write temp")
-		}
-		steps = append(steps, "sync file")
-		return realSync(f)
-	}
-	rename := func(r *os.Root, from, to string) error {
-		if from != name+tmpSuffix || to != name || !holds(tmp) || holds(final) {
-			t.Errorf("rename %s to %s: wrong names or state", from, to)
-		}
-		steps = append(steps, "rename")
-		return realRename(r, from, to)
-	}
-	dir := func(f *os.File) error {
-		if _, err := os.Lstat(tmp); err == nil || !holds(final) {
-			t.Error("directory sync: the temporary file is there, or the final file lacks the data")
-		}
-		fi, err := f.Stat()
-		mustNil(t, err)
-		for d := filepath.Dir(name); ; d = filepath.Dir(d) {
-			if di, err := os.Stat(filepath.Join(log, d)); err == nil && os.SameFile(di, fi) {
-				steps = append(steps, "sync dir "+d)
-				break
-			} else if d == "." {
-				steps = append(steps, "sync of an unknown directory")
-				break
+	onSteps(t, func(step, n string) error {
+		steps = append(steps, step)
+		switch step {
+		case "sync":
+			if !holds(tmp) || holds(final) {
+				t.Error("file sync: the temporary file lacks the data, or the final file has it already")
+			}
+		case "rename":
+			if n != path.Base(name)+tmpSuffix || !holds(tmp) || holds(final) {
+				t.Errorf("rename of %s: wrong name or state", n)
 			}
 		}
-		return realSync(f)
-	}
-	setHooks(t, hooks{file: file, dir: dir, rename: rename})
+		return nil
+	})
 	return &steps
 }
 
-// The real calls. A hook of a test calls them when it only records or checks.
+// The real call. A hook of a test calls it when it only records or checks.
+var realSync = (*os.File).Sync
+
+// stepFn is one function of the Step hook of safefile. It gets the step and the
+// name of the file or directory of the step. The name of a file step is the
+// name of the temporary file, with no directory part. The name of a directory
+// sync is the directory below the root of the call. A non-nil result fails the
+// step. The result safefiletest.Crash stops the write at the step.
+type stepFn func(step, name string) error
+
 var (
-	realSync   = (*os.File).Sync
-	realRename = (*os.Root).Rename
+	stepFns []*stepFn
+	stepsOn bool
 )
+
+// onSteps adds fn to the Step hook of safefile. Only one set of hooks is active
+// at a time. So the first call of a test sets one hook, and each call adds a
+// function to it. The functions run in the order of their calls. The first
+// error stops the step. The returned function removes fn. The test removes it
+// when it ends too. The state is package state. The tests that call onSteps
+// are not parallel.
+func onSteps(t testing.TB, fn stepFn) (stop func()) {
+	t.Helper()
+	if !stepsOn {
+		safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
+			for _, f := range slices.Clone(stepFns) {
+				if err := (*f)(step, name); err != nil {
+					return err
+				}
+			}
+			return nil
+		}})
+		stepsOn = true
+		t.Cleanup(func() { stepsOn, stepFns = false, nil })
+	}
+	p := &fn
+	stepFns = append(stepFns, p)
+	stop = func() { stepFns = slices.DeleteFunc(stepFns, func(q *stepFn) bool { return q == p }) }
+	t.Cleanup(stop)
+	return stop
+}
 
 // syncedText is the path and the text of a temporary file at its fsync.
 type syncedText struct{ path, text string }
@@ -289,33 +328,30 @@ func namesAtSync(t *testing.T, d *os.File) []string {
 
 // hooks holds the calls that setHooks replaces. A nil field keeps the call.
 type hooks struct {
-	file   func(*os.File) error                 // fsync of a file
-	dir    func(*os.File) error                 // fsync of a directory
-	rename func(*os.Root, string, string) error // rename of a file
+	file func(*os.File) error // fsync of a file
+	dir  func(*os.File) error // fsync of a directory
 }
 
-// Only setHooks sets the hooks. Two hooks replace the fsync calls of the
-// store, the key files, the signer state and the spool. The third hook
-// replaces the rename of the store. setHooks sets the calls in h and restores
-// the earlier calls when t ends. The returned function restores them earlier.
-// The calls are package state. Two parallel tests that use them at the same
-// time can race. t.Setenv panics if the test or an ancestor is parallel.
-// t.Parallel panics after a call of setHooks. A parallel subtest of a test
-// that calls setHooks is not refused. A fuzz test can call setHooks too.
+// Only setHooks sets the hooks. They replace the fsync calls of the key files,
+// the signer state and the spool. The tile files and the head file do not use
+// them: their steps go through safefile, and onSteps sees them. setHooks sets
+// the calls in h and restores the earlier calls when t ends. The returned
+// function restores them earlier. The calls are package state. Two parallel
+// tests that use them at the same time can race. t.Setenv panics if the test
+// or an ancestor is parallel. t.Parallel panics after a call of setHooks. A
+// parallel subtest of a test that calls setHooks is not refused. A fuzz test
+// can call setHooks too.
 func setHooks(t testing.TB, h hooks) (restore func()) {
 	t.Helper()
 	t.Setenv("TLOG_TEST_HOOKS", "1")
-	oldFile, oldDir, oldRename := syncFile, syncDirFile, renameFile
-	restore = func() { syncFile, syncDirFile, renameFile = oldFile, oldDir, oldRename }
+	oldFile, oldDir := syncFile, syncDirFile
+	restore = func() { syncFile, syncDirFile = oldFile, oldDir }
 	t.Cleanup(restore)
 	if h.file != nil {
 		syncFile = h.file
 	}
 	if h.dir != nil {
 		syncDirFile = h.dir
-	}
-	if h.rename != nil {
-		renameFile = h.rename
 	}
 	return restore
 }
@@ -329,7 +365,6 @@ func TestTU07DurabilityHooksAreTheFunctionsOfTheOsPackage(t *testing.T) {
 	}{
 		{"syncFile", syncFile, (*os.File).Sync},
 		{"syncDirFile", syncDirFile, (*os.File).Sync},
-		{"renameFile", renameFile, (*os.Root).Rename},
 	} {
 		if reflect.ValueOf(c.got).Pointer() != reflect.ValueOf(c.want).Pointer() {
 			t.Errorf("%s is not the function of the os package", c.name)
@@ -353,7 +388,7 @@ func TestTU07WriteOrderIsTempFsyncRenameDirectoryFsync(t *testing.T) {
 		tile := tlog.Tile{H: TileHeight, L: 0, N: 0, W: 3}
 		steps := recordDurableSteps(t, log, tile.Path(), l.tileData(tile))
 		mustNil(t, s.WriteTile(tile, l.tileData(tile)))
-		want := []string{"write temp", "sync file", "rename"}
+		want := []string{"remove", "create", "write", "sync", "close", "rename"}
 		if !slices.Equal(*steps, want) {
 			t.Fatalf("got %q, want %q", *steps, want)
 		}
@@ -368,35 +403,23 @@ func TestTU07WriteOrderIsTempFsyncRenameDirectoryFsync(t *testing.T) {
 		steps := recordDurableSteps(t, filepath.Join(dir, "tlog"), tile.Path(), l.tileData(tile))
 		mustNil(t, s.WriteTile(tile, l.tileData(tile)))
 		// The full tile and its temporary file are in the level directory.
-		want := []string{"write temp", "sync file", "rename"}
+		want := []string{"remove", "create", "write", "sync", "close", "rename"}
 		if !slices.Equal(*steps, want) {
 			t.Fatalf("got %q, want %q", *steps, want)
 		}
 	})
 	t.Run("directories and tree head", func(t *testing.T) {
 		var steps []string
-		known := []string{".", "tile", "tile/8", "tile/8/0", "tile/8/0/000.p"}
-		setHooks(t, hooks{
-			file: func(f *os.File) error {
+		onSteps(t, func(step, name string) error {
+			switch step {
+			case "sync":
 				steps = append(steps, "sync file")
-				return realSync(f)
-			},
-			rename: func(r *os.Root, from, to string) error {
-				steps = append(steps, "rename "+to)
-				return realRename(r, from, to)
-			},
-			dir: func(f *os.File) error {
-				fi, err := f.Stat()
-				mustNil(t, err)
-				name := "unknown directory"
-				for _, d := range known {
-					if di, err := os.Stat(filepath.Join(log, d)); err == nil && os.SameFile(di, fi) {
-						name = d
-					}
-				}
+			case "rename":
+				steps = append(steps, "rename "+strings.TrimSuffix(name, tmpSuffix))
+			case "dirsync":
 				steps = append(steps, "sync dir "+name)
-				return realSync(f)
-			},
+			}
+			return nil
 		})
 		mustNil(t, s.SetHead(3, l.root(t, 3)))
 		want := []string{"sync dir tile/8/0/000.p", "sync dir tile/8/0", "sync dir tile/8",
@@ -417,7 +440,12 @@ func TestTU07FailedFileFsyncWritesNoTile(t *testing.T) {
 	s := openStore(t, state)
 	var l testLog
 	l.extend(t, 3)
-	setHooks(t, hooks{file: func(*os.File) error { return errors.New("injected") }})
+	onSteps(t, func(step, _ string) error {
+		if step == "sync" {
+			return errors.New("injected")
+		}
+		return nil
+	})
 	tile := tlog.Tile{H: TileHeight, L: 0, N: 0, W: 3}
 	err := s.WriteTile(tile, l.tileData(tile))
 	var e *Error
@@ -429,6 +457,113 @@ func TestTU07FailedFileFsyncWritesNoTile(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "tlog", tile.Path()+tmpSuffix)); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("the temporary file is there: %v", err)
+	}
+}
+
+// tempNames lists the names below dir that hold "tmp": the temporary files.
+func tempNames(t *testing.T, dir string) []string {
+	t.Helper()
+	var names []string
+	mustNil(t, filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && strings.Contains(d.Name(), "tmp") {
+			names = append(names, d.Name())
+		}
+		return err
+	}))
+	return names
+}
+
+// T-S-38: a failed step of a write keeps the old file. It leaves no temporary
+// file. The write is of a tile file or the head file. Only the rename error
+// can match safefile.ErrMayBeRenamed here.
+func TestTS38FailedStepKeepsTheOldFileAndLeavesNoTemporaryFile(t *testing.T) {
+	for _, name := range []string{headName, "tile/8/0/000.p/3"} {
+		for _, step := range []string{"create", "write", "sync", "close", "rename"} {
+			t.Run(name+" "+step, func(t *testing.T) {
+				state, dir := newLogState(t)
+				s := openStore(t, state)
+				log := filepath.Join(dir, "tlog")
+				old, next := bytes.Repeat([]byte{1}, 96), bytes.Repeat([]byte{2}, 96)
+				mustNil(t, s.writeFile(name, old))
+				onSteps(t, func(st, _ string) error {
+					if st == step {
+						return errors.New("injected")
+					}
+					return nil
+				})
+				err := s.writeFile(name, next)
+				if err == nil {
+					t.Fatal("the write gave no error")
+				}
+				if got := errors.Is(err, safefile.ErrMayBeRenamed); got != (step == "rename") {
+					t.Fatalf("errors.Is(err, ErrMayBeRenamed) = %v for the step %s", got, step)
+				}
+				if got, err := os.ReadFile(filepath.Join(log, name)); err != nil || !bytes.Equal(got, old) {
+					t.Fatalf("the final file holds %d bytes (%v), want the old bytes", len(got), err)
+				}
+				if names := tempNames(t, log); len(names) != 0 {
+					t.Fatalf("temporary files after the failure: %q", names)
+				}
+			})
+		}
+	}
+}
+
+// T-S-38: take a crash at each step of the write of a tile file or the head
+// file. Then the final name holds the old bytes or the new bytes, never a
+// part. The next Open or the next write removes the leftover temporary file.
+func TestTS38CrashAtEachStepLeavesTheOldOrTheNewFile(t *testing.T) {
+	for _, name := range []string{headName, "tile/8/0/000.p/3"} {
+		// The write of the head file has the step "dirsync" after the rename.
+		steps := []string{"remove", "create", "write", "sync", "close", "rename"}
+		if name == headName {
+			steps = append(steps, "dirsync")
+		}
+		for _, step := range steps {
+			t.Run(name+" "+step, func(t *testing.T) {
+				state, dir := newLogState(t)
+				s := openStore(t, state)
+				log := filepath.Join(dir, "tlog")
+				old, next := bytes.Repeat([]byte{1}, 96), bytes.Repeat([]byte{2}, 96)
+				mustNil(t, s.writeFile(name, old))
+				stop := onSteps(t, func(st, _ string) error {
+					if st == step {
+						return safefiletest.Crash
+					}
+					return nil
+				})
+				if err := s.writeFile(name, next); !errors.Is(err, safefiletest.Crash) {
+					t.Fatalf("got %v, want the crash", err)
+				}
+				stop()
+				want := old
+				if step == "dirsync" {
+					want = next
+				}
+				if got, err := os.ReadFile(filepath.Join(log, name)); err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("the final file holds %d bytes (%v), want the whole old or new file", len(got), err)
+				}
+				left := step != "remove" && step != "create" && step != "dirsync"
+				if names := tempNames(t, log); (len(names) != 0) != left {
+					t.Fatalf("temporary files after the crash: %q, want some: %v", names, left)
+				}
+				if name != headName {
+					// Open tidies the tiles that the head does not cover.
+					s.Close()
+					s = openStore(t, state)
+					if names := tempNames(t, log); len(names) != 0 {
+						t.Fatalf("temporary files after Open: %q", names)
+					}
+				}
+				mustNil(t, s.writeFile(name, next))
+				if names := tempNames(t, log); len(names) != 0 {
+					t.Fatalf("temporary files after the next write: %q", names)
+				}
+				if got, err := os.ReadFile(filepath.Join(log, name)); err != nil || !bytes.Equal(got, next) {
+					t.Fatalf("the next write left %d bytes (%v), want the new file", len(got), err)
+				}
+			})
+		}
 	}
 }
 
@@ -1314,16 +1449,16 @@ func TestTU07OpenSyncsTheDirectoryAfterTheDelete(t *testing.T) {
 	state, dir := staleNarrowLog(t)
 	stale := filepath.Join(dir, "tlog", "tile/8/0/000.p/3")
 	var steps []string
-	setHooks(t, hooks{dir: func(f *os.File) error {
-		if strings.HasSuffix(filepath.Clean(f.Name()), "tile/8/0/000.p") {
+	onSteps(t, func(step, name string) error {
+		if step == "dirsync" && name == "tile/8/0/000.p" {
 			state := "gone"
 			if _, err := os.Lstat(stale); err == nil {
 				state = "there"
 			}
 			steps = append(steps, "sync tile directory, stale file "+state)
 		}
-		return realSync(f)
-	}})
+		return nil
+	})
 	openStore(t, state)
 	want := []string{"sync tile directory, stale file there", "sync tile directory, stale file gone"}
 	if !slices.Equal(steps, want) {
@@ -1362,17 +1497,20 @@ func TestTU07OpenSyncsSharedParentsOnce(t *testing.T) {
 		mustNil(t, os.WriteFile(file, make([]byte, tlog.HashSize), fileMode))
 	}
 	counts := map[string]int{}
-	setHooks(t, hooks{dir: func(f *os.File) error {
-		counts[filepath.Clean(f.Name())]++
-		return realSync(f)
-	}})
+	onSteps(t, func(step, name string) error {
+		if step == "dirsync" {
+			counts[name]++
+		}
+		return nil
+	})
 	openStore(t, state)
-	// Open calls fsync on the log directory two times: for the tree head and
-	// for the tidy.
-	logDir := filepath.Join(dir, "tlog")
+	// The first two calls of Open have names below the state directory. The
+	// tidy has names below the log directory. Open syncs the log directory
+	// two times. One is for the tree head ("tlog"). One is for the tidy (".").
+	// It syncs the state directory (".") one time. So "." has two calls.
 	for name, n := range counts {
 		want := 1
-		if name == logDir {
+		if name == "." {
 			want = 2
 		}
 		if n != want {
@@ -1657,26 +1795,20 @@ func TestTU07BatchBoundEdge(t *testing.T) {
 }
 
 // The rename of the head file can take effect and still return an error. Each
-// error of that rename has the mark, and the head file on disk has the new tree
-// head. A tile rename keeps the plain error. The orphan-leaf count of a marked
-// error is the test TestTU18AppendErrorWithTheMarkCountsOrphanLeaves in
-// internal/store.
+// error of that rename has the mark. So has each error of a later step: the
+// fsync of the log directory. A Step hook cannot run a rename and then fail it.
+// So the first case fails the step after the rename. The head file on disk
+// then has the new tree head. The second case fails the rename itself. A tile
+// rename error and a tile directory sync error have no mark. The orphan-leaf
+// count of a marked error is the test
+// TestTU18AppendErrorWithTheMarkCountsOrphanLeaves in internal/store.
 func TestTS13HeadRenameErrorAfterRenameIsMarked(t *testing.T) {
-	// failAfterRename makes each rename do its work and then return an error.
-	failAfterRename := func(t *testing.T) {
-		setHooks(t, hooks{rename: func(r *os.Root, from, to string) error {
-			if err := realRename(r, from, to); err != nil {
-				return err
-			}
-			return errors.New("injected")
-		}})
-	}
-	t.Run("store head", func(t *testing.T) {
+	t.Run("store head, directory sync after the rename", func(t *testing.T) {
 		state, dir := newLogState(t)
 		s := openStore(t, state)
 		var l testLog
 		l.put(t, s, 0, 3)
-		failAfterRename(t)
+		failDirSyncAfterRename(t, headName)
 		err := s.SetHead(3, l.root(t, 3))
 		var e *Error
 		if !errors.Is(err, ErrHeadOnDisk) || !errors.As(err, &e) || e.Rule != ruleWrite {
@@ -1689,18 +1821,47 @@ func TestTS13HeadRenameErrorAfterRenameIsMarked(t *testing.T) {
 			t.Fatalf("head on disk is %d, %x", n, root)
 		}
 	})
+	t.Run("store head, rename error", func(t *testing.T) {
+		state, dir := newLogState(t)
+		s := openStore(t, state)
+		var l testLog
+		l.put(t, s, 0, 3)
+		failRename(t, headName)
+		err := s.SetHead(3, l.root(t, 3))
+		var e *Error
+		if !errors.Is(err, ErrHeadOnDisk) || !errors.As(err, &e) || e.Rule != ruleWrite {
+			t.Fatalf("got %v, want the rule %q with the mark", err, ruleWrite)
+		}
+		if n, _ := diskHead(t, dir); n != 0 {
+			t.Fatalf("head on disk has size %d, want 0", n)
+		}
+	})
+	t.Run("store head, file sync error", func(t *testing.T) {
+		state, dir := newLogState(t)
+		s := openStore(t, state)
+		var l testLog
+		l.put(t, s, 0, 3)
+		onSteps(t, func(step, name string) error {
+			if step == "sync" && name == headName+tmpSuffix {
+				return errors.New("injected")
+			}
+			return nil
+		})
+		err := s.SetHead(3, l.root(t, 3))
+		var e *Error
+		if err == nil || errors.Is(err, ErrHeadOnDisk) || !errors.As(err, &e) || e.Rule != ruleWrite {
+			t.Fatalf("got %v, want the rule %q with no mark", err, ruleWrite)
+		}
+		if n, _ := diskHead(t, dir); n != 0 {
+			t.Fatalf("head on disk has size %d, want 0", n)
+		}
+	})
 	t.Run("log append", func(t *testing.T) {
 		state, dir := newLogState(t)
 		l := openTestLog(t, state)
-		restore := setHooks(t, hooks{rename: func(r *os.Root, from, to string) error {
-			err := realRename(r, from, to)
-			if err == nil && to == headName {
-				err = errors.New("injected")
-			}
-			return err
-		}})
+		stop := failDirSyncAfterRename(t, headName)
 		_, err := l.Append(testEvent(0))
-		restore()
+		stop()
 		if !errors.Is(err, ErrHeadOnDisk) {
 			t.Fatalf("got %v, want the mark", err)
 		}
@@ -1708,13 +1869,37 @@ func TestTS13HeadRenameErrorAfterRenameIsMarked(t *testing.T) {
 			t.Fatalf("head on disk has size %d, want 1", n)
 		}
 	})
-	t.Run("tile", func(t *testing.T) {
+	t.Run("tile rename", func(t *testing.T) {
 		state, _ := newLogState(t)
 		s := openStore(t, state)
-		failAfterRename(t)
-		err := s.writeFile("tile/8/0/000.p/1", make([]byte, tlog.HashSize))
-		if err == nil || errors.As(err, new(*renamedError)) {
-			t.Fatalf("got %v, want the plain error", err)
+		var l testLog
+		l.extend(t, 3)
+		failRename(t, "tile/8/0/000.p/3")
+		tile := tlog.Tile{H: TileHeight, L: 0, N: 0, W: 3}
+		err := s.WriteTile(tile, l.tileData(tile))
+		var e *Error
+		if err == nil || errors.Is(err, ErrHeadOnDisk) || !errors.As(err, &e) || e.Rule != ruleWrite {
+			t.Fatalf("got %v, want the rule %q with no mark", err, ruleWrite)
+		}
+	})
+	t.Run("tile directory sync", func(t *testing.T) {
+		state, dir := newLogState(t)
+		s := openStore(t, state)
+		var l testLog
+		l.put(t, s, 0, 3)
+		onSteps(t, func(step, name string) error {
+			if step == "dirsync" && name == "tile/8/0/000.p" {
+				return errors.New("injected")
+			}
+			return nil
+		})
+		err := s.SetHead(3, l.root(t, 3))
+		var e *Error
+		if err == nil || errors.Is(err, ErrHeadOnDisk) || !errors.As(err, &e) || e.Rule != ruleWrite {
+			t.Fatalf("got %v, want the rule %q with no mark", err, ruleWrite)
+		}
+		if n, _ := diskHead(t, dir); n != 0 {
+			t.Fatalf("head on disk has size %d, want 0", n)
 		}
 	})
 }
@@ -1733,13 +1918,16 @@ func TestTU07FailedTileDirectorySyncForgetsTheSyncedDirectories(t *testing.T) {
 	}
 	l.put(t, s, 3, 4)
 	fail, syncs := true, 0
-	setHooks(t, hooks{dir: func(f *os.File) error {
+	onSteps(t, func(step, _ string) error {
+		if step != "dirsync" {
+			return nil
+		}
 		syncs++
 		if fail {
 			return errors.New("injected")
 		}
-		return realSync(f)
-	}})
+		return nil
+	})
 	err := s.SetHead(4, l.root(t, 4))
 	if err == nil || errors.Is(err, ErrHeadOnDisk) {
 		t.Fatalf("got %v, want an error that is not marked", err)
@@ -1814,35 +2002,25 @@ func TestTU07RefusedSetHeadLeavesTheBatchForTheNextCall(t *testing.T) {
 
 // recordDeleteSteps records each fsync of a directory in dirs. Each record has
 // the files in files that are still there. It records the head rename too. A
-// name in dirs is a path below the log directory. The test restores the earlier
-// calls when it ends.
+// name in dirs is a path below the log directory. The test removes the hook
+// when it ends.
 func recordDeleteSteps(t *testing.T, log string, dirs, files []string) *[]string {
 	t.Helper()
 	var steps []string
-	setHooks(t, hooks{
-		dir: func(f *os.File) error {
-			name := filepath.Clean(f.Name())
-			for _, d := range dirs {
-				if !strings.HasSuffix(name, "/"+d) {
-					continue
+	onSteps(t, func(step, name string) error {
+		switch {
+		case step == "dirsync" && slices.Contains(dirs, name):
+			state := ""
+			for _, file := range files {
+				if _, err := os.Lstat(filepath.Join(log, file)); err == nil {
+					state += " " + file
 				}
-				state := ""
-				for _, file := range files {
-					if _, err := os.Lstat(filepath.Join(log, file)); err == nil {
-						state += " " + file
-					}
-				}
-				steps = append(steps, "sync "+d+":"+state)
-				break
 			}
-			return realSync(f)
-		},
-		rename: func(r *os.Root, from, to string) error {
-			if to == headName {
-				steps = append(steps, "head")
-			}
-			return realRename(r, from, to)
-		},
+			steps = append(steps, "sync "+name+":"+state)
+		case step == "rename" && name == headName+tmpSuffix:
+			steps = append(steps, "head")
+		}
+		return nil
 	})
 	return &steps
 }
@@ -1971,7 +2149,7 @@ func TestTU07FailedSyncOfACoveredWriteForgetsTheSyncedDirectories(t *testing.T) 
 	}
 	narrow := tlog.Tile{H: TileHeight, L: 0, N: 0, W: 3}
 	mustNil(t, os.WriteFile(filepath.Join(dir, "tlog", narrow.Path()), l.tileData(narrow), fileMode))
-	setHooks(t, hooks{dir: func(*os.File) error { return errors.New("injected") }})
+	failDirSync(t, "")
 	covered := tlog.Tile{H: TileHeight, L: 0, N: 0, W: 4}
 	if err := s.WriteTile(covered, l.tileData(covered)); err == nil {
 		t.Fatal("WriteTile returned nil after the failed fsync")
@@ -1989,21 +2167,21 @@ func TestTU07FailedHeadWriteForgetsTheSyncedDirectories(t *testing.T) {
 	var l testLog
 	l.commit(t, s, 0, 3)
 	l.put(t, s, 3, 4)
-	restore := setHooks(t, hooks{rename: func(r *os.Root, from, to string) error {
-		if to == headName {
-			return errors.New("injected")
-		}
-		return realRename(r, from, to)
-	}})
+	stop := failRename(t, headName)
 	if err := s.SetHead(4, l.root(t, 4)); !errors.Is(err, ErrHeadOnDisk) {
 		t.Fatalf("got %v, want a marked error", err)
 	}
-	restore()
+	stop()
 	if len(s.synced) != 0 {
 		t.Fatalf("the store keeps %d synced directories", len(s.synced))
 	}
 	syncs := 0
-	setHooks(t, hooks{dir: func(f *os.File) error { syncs++; return realSync(f) }})
+	onSteps(t, func(step, _ string) error {
+		if step == "dirsync" {
+			syncs++
+		}
+		return nil
+	})
 	l.put(t, s, 4, 5)
 	mustNil(t, s.SetHead(5, l.root(t, 5)))
 	// The tile directory, its 4 parents, and the log directory for the head.
