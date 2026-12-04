@@ -999,7 +999,7 @@ func TestTS16OpenCallsFsyncOnlyOnDirectoriesThatTheWalkOpened(t *testing.T) {
 
 // The sweep removes a leftover file in kd. Then kd becomes a link before the
 // sweep sync. The sync still runs on the open directory, with the step "sync".
-// A sync that opens kd by its path would find the link and run no such step.
+// A directory sync of kd by its path refuses the link and runs no such step.
 func TestTS16OpenSyncsTheDirectoryWhereItRemovedATemporaryFileAfterASwap(t *testing.T) {
 	dir := t.TempDir()
 	cache := filepath.Join(dir, "acme/cache")
