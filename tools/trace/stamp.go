@@ -44,8 +44,8 @@ type dirHash struct {
 // hashDir maps every regular file in dir (except manifest.json) to its
 // SHA-256. It reads dir, the resolved directory. Errors name specDir, the
 // typed argument. Subdirectories are findings: spec/ must be flat. A
-// non-nil error means the directory itself is unreadable. A name in skip is
-// left out, with no finding.
+// non-nil error means the directory itself is unreadable. hashDir leaves out
+// each name in skip, with no finding.
 func hashDir(dir, specDir string, skip ...string) (dirHash, error) {
 	hashes := map[string]string{}
 	flagged := map[string]bool{}
@@ -92,7 +92,8 @@ func runStamp(specDir string, write bool) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	// A write removes the leftover temp file of a crash, so it is not stamped.
+	// The write removes the leftover temp file of a crash. Thus the write does
+	// not stamp it.
 	var skip []string
 	if write {
 		skip = append(skip, manifestTemp)
