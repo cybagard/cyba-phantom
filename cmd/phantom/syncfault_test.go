@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
+	"log"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -247,12 +249,15 @@ func TestTS38_BadRuntimeDirectoryRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, dir := range map[string]string{
-		"relative":  "run/phantom",
-		"two paths": r.runtime + ":" + r.runtime,
-		"not clean": r.runtime + "/../" + filepath.Base(r.runtime),
-		"missing":   filepath.Join(r.runtime, "missing"),
-		"link":      link,
-		"root":      "/",
+		"relative":            "run/phantom",
+		"relative below root": strings.TrimPrefix(r.runtime, "/"),
+		"two paths":           r.runtime + ":" + r.runtime,
+		"not clean":           r.runtime + "/../" + filepath.Base(r.runtime),
+		"not clean, dot":      r.runtime + "/.",
+		"not clean, slashes":  r.runtime + "//x/..",
+		"missing":             filepath.Join(r.runtime, "missing"),
+		"link":                link,
+		"root":                "/",
 	} {
 		t.Run(name, func(t *testing.T) {
 			var o opens
@@ -268,20 +273,64 @@ func TestTS38_BadRuntimeDirectoryRefuses(t *testing.T) {
 	}
 }
 
-// T-S-38: with no runtime directory the start works, with one warning line.
-func TestTS38_NoRuntimeDirectoryStartsWithAWarning(t *testing.T) {
+// T-S-38: with no runtime directory the start refuses with the fixed line.
+// The start opens no log and no store.
+func TestTS38_NoRuntimeDirectoryRefusesTheStart(t *testing.T) {
 	r := newFaultRig(t)
 	p := testParams(t, "events.db")
 	p.BootCheck = true
-	var bootCalls int
 	d := r.o.deps()
-	d.bootID = func() (string, error) { bootCalls++; return bootNow, nil }
+	d.bootID = func() (string, error) { return bootNow, nil }
 	s, _ := launchLog(t, p, d, slog.New(slog.NewTextHandler(r.log, nil)))
-	if line := s.refusal(); line != "" || r.o.log != 1 || bootCalls != 0 {
-		t.Fatalf("line %q, log opens %d, boot id reads %d; want none, 1, 0", line, r.o.log, bootCalls)
+	if line := s.refusal(); line != lineRuntime || r.o.log != 0 || r.o.store != 0 {
+		t.Fatalf("line %q, log opens %d, store opens %d; want %q, 0, 0", line, r.o.log, r.o.store, lineRuntime)
 	}
-	if n := strings.Count(r.log.String(), "the runtime directory is not set"); n != 1 {
-		t.Errorf("%d warning lines in %q, want 1", n, r.log.String())
+}
+
+// T-S-38: a runtime directory that group or other can use refuses the start.
+// A sticky directory with mode 1777 is one of them.
+func TestTS38_RuntimeDirectoryModeRefuses(t *testing.T) {
+	for name, mode := range map[string]os.FileMode{
+		"0770": 0o770,
+		"0777": 0o777,
+		"1777": os.ModeSticky | 0o777,
+		"0750": 0o750,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newFaultRig(t)
+			if err := os.Chmod(r.runtime, mode); err != nil {
+				t.Fatal(err)
+			}
+			line := r.start(t, testParams(t, "events.db"), bootNow, r.o.deps())
+			if line != lineRuntime || r.o.log != 0 {
+				t.Errorf("line %q, log opens %d; want %q, 0", line, r.o.log, lineRuntime)
+			}
+			if _, err := os.Lstat(r.file()); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the start made a fault file: %v", err)
+			}
+		})
+	}
+}
+
+// T-S-38: a fault file that cannot be examined, and is not absent, refuses
+// the start. The runtime directory loses its search bit after the open, so
+// the examine of the name fails.
+func TestTS38_FaultFileThatCannotBeExaminedRefuses(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can search a directory that has no search bit")
+	}
+	r := newFaultRig(t)
+	t.Cleanup(func() { os.Chmod(r.runtime, 0o700) })
+	safefiletest.Set(t, safefiletest.Hooks{BeforeCheck: func(name string) {
+		if name == faultName {
+			if err := os.Chmod(r.runtime, 0o600); err != nil {
+				t.Error(err)
+			}
+		}
+	}})
+	line := r.start(t, testParams(t, "events.db"), bootNow, r.o.deps())
+	if line != lineRestart || r.o.log != 0 {
+		t.Errorf("line %q, log opens %d; want %q, 0", line, r.o.log, lineRestart)
 	}
 }
 
@@ -319,12 +368,16 @@ func TestTS38_FailedFaultWriteIsLoggedOnce(t *testing.T) {
 	r := newFaultRig(t)
 	hookSteps(t).set(func(step, name string) bool { return step == "sync" && strings.HasPrefix(name, faultName) })
 	d := r.o.deps()
+	went := false
 	d.openLog = func(_ *os.Root, _ string, report func()) (*tlog.Log, error) {
 		report()
 		report()
+		went = true
 		return nil, errors.New("refused")
 	}
-	r.start(t, testParams(t, "events.db"), bootNow, d)
+	if line := r.start(t, testParams(t, "events.db"), bootNow, d); line != "" || !went {
+		t.Errorf("after the failed write: line %q, call went on %v; want none, true", line, went)
+	}
 	got := r.log.String()
 	if n := strings.Count(got, "sync fault file cannot be written"); n != 1 || strings.Contains(got, r.runtime) {
 		t.Errorf("%d error lines, path in log %v: %q; want 1, false", n, strings.Contains(got, r.runtime), got)
@@ -334,13 +387,40 @@ func TestTS38_FailedFaultWriteIsLoggedOnce(t *testing.T) {
 	}
 }
 
+// T-S-38: serveOn gives the start the boot check and the runtime directory
+// of its content.
+func TestTS38_ServeOnPassesTheBootCheckToTheStart(t *testing.T) {
+	https, plain, ca := openListeners(t)
+	cfg := serveCfg(t, https.Addr().String(), plain.Addr().String(), ca)
+	oldLog := log.Writer()
+	t.Cleanup(func() { log.SetOutput(oldLog) })
+	fenceCache(t)
+	var got startParams
+	sm := *seamsOf(t)
+	sm.serveSetup = func(p startParams) (startParams, startDeps) {
+		got = p
+		return tempState(t, cfg), realDeps
+	}
+	sm.waitStop = func(context.Context) {}
+	serveOn(sm, cfg, content{bootCheck: true, runtimeDir: "/run/phantom"}, io.Discard, io.Discard)
+	if !got.BootCheck || got.RuntimeDir != "/run/phantom" {
+		t.Errorf("start got check %v, directory %q; want true, %q", got.BootCheck, got.RuntimeDir, "/run/phantom")
+	}
+}
+
 // T-S-38: run gives serve the value of RUNTIME_DIRECTORY and turns the boot
-// check on.
+// check on. A variable that occurs more than one time gives no directory, so
+// the start refuses.
 func TestTS38_RunPassesTheRuntimeDirectory(t *testing.T) {
-	for name, c := range map[string]struct{ env, want string }{
-		"set":   {"RUNTIME_DIRECTORY=/run/phantom", "/run/phantom"},
-		"empty": {"RUNTIME_DIRECTORY=", ""},
-		"unset": {"OTHER=1", ""},
+	for name, c := range map[string]struct {
+		env  []string
+		want string
+	}{
+		"set":                {[]string{"RUNTIME_DIRECTORY=/run/phantom"}, "/run/phantom"},
+		"empty":              {[]string{"RUNTIME_DIRECTORY="}, ""},
+		"unset":              {[]string{"OTHER=1"}, ""},
+		"repeated":           {[]string{"RUNTIME_DIRECTORY=/run/phantom", "RUNTIME_DIRECTORY=/run/phantom"}, ""},
+		"twice, other value": {[]string{"RUNTIME_DIRECTORY=/run/a", "RUNTIME_DIRECTORY=/run/b"}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var got content
@@ -349,7 +429,7 @@ func TestTS38_RunPassesTheRuntimeDirectory(t *testing.T) {
 			serve = func(_ *config.Config, c content, _, _ io.Writer) int { got = c; return 0 }
 			var o, e strings.Builder
 			args := []string{writeFile(t, contentBody(t, ""))}
-			env := []string{"CKPT_TOKEN=" + strings.Repeat("t", 32), c.env}
+			env := append([]string{"CKPT_TOKEN=" + strings.Repeat("t", 32)}, c.env...)
 			if code := run(args, env, &o, &e); code != 0 {
 				t.Fatalf("exit %d, stderr %q", code, e.String())
 			}

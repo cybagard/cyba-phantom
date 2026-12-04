@@ -30,21 +30,28 @@ const (
 )
 
 var (
-	runtimeRule = safefile.Rule{Type: safefile.Dir, Owner: safefile.OwnerAny}
-	faultRule   = safefile.Rule{
+	// The runtime directory is a directory of the sensor user. Group and other
+	// have no access: a foreign file there could stop the write of the fault.
+	runtimeRule       = safefile.Rule{Type: safefile.Dir, Owner: safefile.OwnerSelf, Forbid: 0o077}
+	runtimeParentRule = safefile.Rule{Type: safefile.Dir, Owner: safefile.OwnerAny}
+	faultRule         = safefile.Rule{
 		Type: safefile.Regular, Owner: safefile.OwnerSelf, Exact: 0o600, OneLink: true, MaxSize: faultMax,
 	}
 	// The runtime directory is on tmpfs, so the write needs no directory sync.
 	faultWrite = safefile.WriteRule{Mode: 0o600, Temp: safefile.TempFixed, NoDirSync: true, Dir: runtimeRule}
 )
 
-// envValue returns the value of key in env, or "". The last entry wins.
+// envValue returns the value of key in env, or "". A key that occurs more than
+// one time gives "", as the config loader refuses a repeated variable.
 func envValue(env []string, key string) string {
-	v := ""
+	v, n := "", 0
 	for _, e := range env {
 		if rest, ok := strings.CutPrefix(e, key+"="); ok {
-			v = rest
+			v, n = rest, n+1
 		}
+	}
+	if n > 1 {
+		return ""
 	}
 	return v
 }
@@ -59,8 +66,8 @@ type bootFault struct {
 }
 
 // report writes the fault file with the boot id. A failed write gives one log
-// line with no path. The process goes on: the log and the checkpointer stop on
-// the error that they got.
+// line with no path. The process goes on. The log and the checkpointer stop on
+// a failed sync, but the rewrite of a public key file only warns.
 func (f *bootFault) report() {
 	f.once.Do(func() {
 		if err := safefile.Replace(f.dir, faultName, []byte(f.boot+"\n"), faultWrite); err != nil {
@@ -78,14 +85,14 @@ func (s *storePart) faultReport() func() {
 }
 
 // checkBoot runs the boot check before the first call of tlog. It sets
-// s.bootLine to the fixed line of a refused start. Else it sets s.fault, when
-// the start has a runtime directory.
+// s.bootLine to the fixed line of a refused start. Else it sets s.fault. A
+// start with no runtime directory is refused.
 func (s *storePart) checkBoot(p startParams, d startDeps, lg *slog.Logger) {
 	if !p.BootCheck {
 		return
 	}
 	if p.RuntimeDir == "" {
-		lg.Warn("the runtime directory is not set; no check for a sync error in an earlier start")
+		s.bootLine = lineRuntime
 		return
 	}
 	dir, err := openRuntimeDir(p.RuntimeDir)
@@ -107,9 +114,11 @@ func (s *storePart) checkBoot(p startParams, d startDeps, lg *slog.Logger) {
 }
 
 // openRuntimeDir opens the runtime directory. The path must be one absolute
-// path in its clean form. A link in any part of it is an error.
+// path in its clean form. A link in any part of it is an error. Only the last
+// part must have the owner and the mode of runtimeRule: its parents are
+// system directories.
 func openRuntimeDir(p string) (*os.Root, error) {
-	if !filepath.IsAbs(p) || filepath.Clean(p) != p || strings.Contains(p, ":") {
+	if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" || strings.Contains(p, ":") {
 		return nil, errors.New("runtime directory is not one absolute path")
 	}
 	top, err := os.OpenRoot("/")
@@ -117,7 +126,15 @@ func openRuntimeDir(p string) (*os.Root, error) {
 		return nil, err
 	}
 	defer top.Close()
-	return safefile.OpenRoot(top, strings.TrimPrefix(p, "/"), runtimeRule)
+	parent, base := filepath.Split(p)
+	up := top
+	if parent = strings.Trim(parent, "/"); parent != "" {
+		if up, err = safefile.OpenRoot(top, parent, runtimeParentRule); err != nil {
+			return nil, err
+		}
+		defer up.Close()
+	}
+	return safefile.OpenRoot(up, base, runtimeRule)
 }
 
 // clearFault reads the fault file of dir. It returns the refusal line, or "".

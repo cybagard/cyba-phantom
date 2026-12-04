@@ -1470,9 +1470,14 @@ func TestTI03_ColdStartBinary(t *testing.T) {
 	httpsLn.Close()
 	plainLn.Close()
 	der := seedCache(t, startParams{Root: stateDir, CacheDir: "certs"}, ca)
+	// The start needs a runtime directory of the user, with mode 0700.
+	runtimeDir := t.TempDir()
+	if err := os.Chmod(runtimeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command(bin, writeFile(t, validBody(t)))
 	cmd.Env = append(os.Environ(), "CKPT_TOKEN="+strings.Repeat("t", 32), "PHANTOM_LISTEN_HTTPS="+https,
-		"PHANTOM_LISTEN_HTTP="+plain, "PHANTOM_ACME_CA="+ca)
+		"PHANTOM_LISTEN_HTTP="+plain, "PHANTOM_ACME_CA="+ca, runtimeEnv+"="+runtimeDir)
 	out, errb := newStartWriter(), &syncBuf{}
 	cmd.Stdout, cmd.Stderr = out, errb
 	atBegin, begin := readPressure(), time.Now()

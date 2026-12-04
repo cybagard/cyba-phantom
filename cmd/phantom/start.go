@@ -204,7 +204,8 @@ func start(p startParams, q *event.Queue, d startDeps, lg *slog.Logger) *storePa
 	var run func(context.Context) // the retention run, or nil
 	var err error
 	// The boot check runs before the first call of tlog. OpenLog calls fsync
-	// on the directories again. A refused start opens no file or key.
+	// on the directories again. The check reads only the runtime directory. A
+	// refused start opens no state file, no log and no key.
 	s.checkBoot(p, d, lg)
 	if s.bootLine != "" {
 		lg.Debug("start refused by the boot check")
