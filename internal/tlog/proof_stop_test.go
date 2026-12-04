@@ -9,7 +9,6 @@ import (
 // The tests below use a log of 600 leaves. OpenLog does not read the full
 // tiles 0/000 and 0/001 at this size, so only a proof call reads them.
 func TestTS13BadOlderTileStopsTheLog(t *testing.T) {
-	withoutSync(t)
 	for _, c := range []struct {
 		name, tile, rule string
 		index            int64
@@ -74,7 +73,6 @@ func TestTS13BadOlderTileStopsTheLog(t *testing.T) {
 }
 
 func TestTS13BadProofInputDoesNotStopTheLog(t *testing.T) {
-	withoutSync(t)
 	state, _ := newLogState(t)
 	l := openTestLog(t, state)
 	appendTo(t, l, 0, 600)

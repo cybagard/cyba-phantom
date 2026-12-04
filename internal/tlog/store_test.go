@@ -15,7 +15,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -236,9 +235,6 @@ func recordDurableSteps(t *testing.T, log, name string, data []byte) *[]string {
 	return &steps
 }
 
-// The real call. A hook of a test calls it when it only records or checks.
-var realSync = (*os.File).Sync
-
 // stepFn is one function of the Step hook of safefile. It gets the step and the
 // name of the file or directory of the step. The name of a file step is the
 // name of the temporary file, with no directory part. The name of a directory
@@ -281,18 +277,6 @@ func onSteps(t testing.TB, fn stepFn) (stop func()) {
 // syncedText is the path and the text of a temporary file at its fsync.
 type syncedText struct{ path, text string }
 
-// textAtSync reads the file that a file-sync hook gets. The fsync must come
-// after the write. textAtSync does not examine the text. The method check
-// reports an empty text and a text that differs from the final file.
-func textAtSync(t *testing.T, f *os.File) syncedText {
-	t.Helper()
-	b, err := os.ReadFile(f.Name())
-	if err != nil {
-		t.Errorf("file sync: %v", err)
-	}
-	return syncedText{f.Name(), string(b)}
-}
-
 // check compares the text at the fsync with the final file. The final name is
 // the path without its temporary suffixes. The text must be complete: the same
 // as in the final file, and not empty.
@@ -305,70 +289,6 @@ func (s syncedText) check(t *testing.T) {
 	b, err := os.ReadFile(final)
 	if err != nil || s.text == "" || string(b) != s.text {
 		t.Errorf("%s held %d bytes at its fsync, the final file holds %d bytes (%v); want the same, not empty", filepath.Base(s.path), len(s.text), len(b), err)
-	}
-}
-
-// namesAtSync lists the directory that a directory-sync hook gets. No name
-// of a temporary file can be there: the rename and the link are done.
-func namesAtSync(t *testing.T, d *os.File) []string {
-	t.Helper()
-	entries, err := os.ReadDir(d.Name())
-	if err != nil {
-		t.Errorf("directory sync: %v", err)
-	}
-	var names []string
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), tmpSuffix) {
-			t.Errorf("directory sync of %s: %s is still there", filepath.Base(d.Name()), e.Name())
-		}
-		names = append(names, e.Name())
-	}
-	return names
-}
-
-// hooks holds the calls that setHooks replaces. A nil field keeps the call.
-type hooks struct {
-	file func(*os.File) error // fsync of a file
-	dir  func(*os.File) error // fsync of a directory
-}
-
-// Only setHooks sets the hooks. They replace the fsync calls of the key files,
-// the signer state and the spool. The tile files and the head file do not use
-// them: their steps go through safefile, and onSteps sees them. setHooks sets
-// the calls in h and restores the earlier calls when t ends. The returned
-// function restores them earlier. The calls are package state. Two parallel
-// tests that use them at the same time can race. t.Setenv panics if the test
-// or an ancestor is parallel. t.Parallel panics after a call of setHooks. A
-// parallel subtest of a test that calls setHooks is not refused. A fuzz test
-// can call setHooks too.
-func setHooks(t testing.TB, h hooks) (restore func()) {
-	t.Helper()
-	t.Setenv("TLOG_TEST_HOOKS", "1")
-	oldFile, oldDir := syncFile, syncDirFile
-	restore = func() { syncFile, syncDirFile = oldFile, oldDir }
-	t.Cleanup(restore)
-	if h.file != nil {
-		syncFile = h.file
-	}
-	if h.dir != nil {
-		syncDirFile = h.dir
-	}
-	return restore
-}
-
-// T-U-07: without setHooks, the durability calls are the functions of the os
-// package. A call that does nothing cannot pass.
-func TestTU07DurabilityHooksAreTheFunctionsOfTheOsPackage(t *testing.T) {
-	for _, c := range []struct {
-		name      string
-		got, want any
-	}{
-		{"syncFile", syncFile, (*os.File).Sync},
-		{"syncDirFile", syncDirFile, (*os.File).Sync},
-	} {
-		if reflect.ValueOf(c.got).Pointer() != reflect.ValueOf(c.want).Pointer() {
-			t.Errorf("%s is not the function of the os package", c.name)
-		}
 	}
 }
 
@@ -2111,7 +2031,6 @@ func TestTU07FilledTileDeletesThePartialFileDurably(t *testing.T) {
 // T-U-07: drop holds each name one time. A write of a tile that the head covers
 // adds no name. Many writes of one tile keep drop at the same size.
 func TestTU07RepeatedAndCoveredWritesKeepDropAtTheBound(t *testing.T) {
-	withoutSync(t)
 	state, _ := newLogState(t)
 	s := openStore(t, state)
 	var l testLog

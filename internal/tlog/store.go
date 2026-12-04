@@ -103,13 +103,6 @@ var (
 
 	emptyRoot = tlog.Hash(sha256.Sum256(nil))
 
-	// The calls that make a key file or a spool file durable. The code calls
-	// them through these variables, so that a test can record their order.
-	// Only the helper setHooks in store_test.go sets them. It restores the
-	// earlier calls. The tile files and the head file use safefile instead.
-	syncFile    = (*os.File).Sync
-	syncDirFile = (*os.File).Sync
-
 	// writeRule is the rule of safefile for a tile file and the head file. The
 	// temporary name is name + tmpSuffix. A directory sync is not part of the
 	// write. SetHead syncs the tile directories before the head file. writeFile

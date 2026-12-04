@@ -33,7 +33,6 @@ func FuzzTU07Proofs(f *testing.F) {
 	for _, s := range seeds {
 		f.Add(s[0], s[1], s[2], s[3])
 	}
-	withoutSync(f)
 	dir := filepath.Join(f.TempDir(), "state")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		f.Fatal(err)

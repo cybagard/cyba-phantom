@@ -524,7 +524,6 @@ func appendSyncsTileBeforeHead(t *testing.T, l *Log) {
 // tree head does not cover the hash. After the fault stops, the log opens again,
 // and the fsync of the tile directory comes before the write of the head.
 func TestTU07NarrowWriteSyncsTheDirectoryOfTheKeptWiderFile(t *testing.T) {
-	withoutSync(t)
 	state, dir := newLogState(t)
 	l := openTestLog(t, state)
 	events := appendTo(t, l, 0, 256)
@@ -569,7 +568,6 @@ func TestTU07NarrowWriteSyncsTheDirectoryOfTheKeptWiderFile(t *testing.T) {
 // new hashes. After the fault stops, the log opens again and the same Append
 // works.
 func TestTU07NarrowWriteOverAStaleWiderFileFailsTheDirectorySync(t *testing.T) {
-	withoutSync(t)
 	state, dir := newLogState(t)
 	l := openTestLog(t, state)
 	events := appendTo(t, l, 0, 256)
@@ -1389,7 +1387,6 @@ func TestTU07OpenLogMakesLoadedHeadDurable(t *testing.T) {
 // batch allocate more than 1250 KiB. The correct code allocates less than
 // 300 KiB, also with the race detector. The limit is 500 KiB (512000 bytes).
 func TestTU07BatchCopiesALevelBufferOneTime(t *testing.T) {
-	withoutSync(t)
 	state, _ := newLogState(t)
 	l := openTestLog(t, state)
 	hs := batchOf(0, 250)

@@ -18,16 +18,6 @@ import (
 	"golang.org/x/mod/sumdb/tlog"
 )
 
-// withoutSync turns off the fsync calls of the key files, the signer state and
-// the spool files. It does not turn off the fsync calls of the tile files and
-// the head file. Safefile has no way to skip them. The returned function turns
-// the calls on again. The test end calls it too.
-func withoutSync(t testing.TB) (restore func()) {
-	t.Helper()
-	nop := func(*os.File) error { return nil }
-	return setHooks(t, hooks{file: nop, dir: nop})
-}
-
 // checkProofs checks the inclusion proof of leaf index in the tree of size
 // leaves. It also checks the consistency proof from oldSize to size. It uses
 // the checks of the verifier and a root that crypto/sha256 gives.
@@ -67,7 +57,6 @@ func checkProofs(t *testing.T, l *Log, events []EventHash, index, oldSize, size 
 }
 
 func TestTU07ProofsFromTheLogVerify(t *testing.T) {
-	withoutSync(t)
 	state, _ := newLogState(t)
 	l := openTestLog(t, state)
 	events := appendTo(t, l, 0, 600)
@@ -87,7 +76,6 @@ func TestTU07ProofsFromTheLogVerify(t *testing.T) {
 }
 
 func TestTU07ProofForASizeIsTheSameAfterMoreAppends(t *testing.T) {
-	withoutSync(t)
 	state, _ := newLogState(t)
 	l := openTestLog(t, state)
 	appendTo(t, l, 0, 300)
@@ -111,7 +99,6 @@ func TestTU07ProofForASizeIsTheSameAfterMoreAppends(t *testing.T) {
 }
 
 func TestTU07ProofInputsAreErrorsNotPanics(t *testing.T) {
-	withoutSync(t)
 	state, _ := newLogState(t)
 	l := openTestLog(t, state)
 	if root, err := l.RootAt(0); err != nil || root != emptyRoot {
@@ -380,7 +367,6 @@ func wantTileError(t *testing.T, n int, err error, rule string) *Error {
 }
 
 func TestTS13ChangedTileByteGivesAnErrorNotAProof(t *testing.T) {
-	withoutSync(t)
 	for _, c := range tileCases {
 		for _, pos := range []struct {
 			name string
@@ -411,7 +397,6 @@ func TestTS13ChangedTileByteGivesAnErrorNotAProof(t *testing.T) {
 }
 
 func TestTS13MissingOrShortTileGivesAnErrorNotAProof(t *testing.T) {
-	withoutSync(t)
 	for _, c := range tileCases {
 		for _, d := range []struct {
 			name, rule string
@@ -442,7 +427,6 @@ func TestTS13MissingOrShortTileGivesAnErrorNotAProof(t *testing.T) {
 // followed, also when the target has the same bytes. The call returns an error
 // and no proof. The target outside the state directory is not changed.
 func TestTS13TileLinkOutOfTheStateDirectoryGivesAnErrorNotAProof(t *testing.T) {
-	withoutSync(t)
 	for _, c := range tileCases {
 		t.Run(tileSubtest(c.call, c.tile, c.leaves, "link"), func(t *testing.T) {
 			l, file, _ := tileLog(t, c.leaves, c.tile)
@@ -472,7 +456,6 @@ func TestTS13TileLinkOutOfTheStateDirectoryGivesAnErrorNotAProof(t *testing.T) {
 }
 
 func TestTU07AppendAndProofsRunTogether(t *testing.T) {
-	withoutSync(t)
 	state, _ := newLogState(t)
 	l := openTestLog(t, state)
 	const total = 300
