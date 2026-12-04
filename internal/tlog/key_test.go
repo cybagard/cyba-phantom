@@ -437,7 +437,8 @@ func TestTS13_FirstStartAndReload(t *testing.T) {
 }
 
 // T-S-13: a failed write of the signer state is an error of the first start.
-// The key files stay. The next start loads the key and writes no state.
+// The key files stay. The next start loads the key and writes the state of the
+// empty tree.
 func TestTS13_FirstStartStateWriteFails(t *testing.T) {
 	root, dir := newState(t)
 	must(t, os.MkdirAll(filepath.Join(dir, stateName+".tmp", "x"), 0o700)) // Remove cannot delete it
@@ -450,11 +451,259 @@ func TestTS13_FirstStartStateWriteFails(t *testing.T) {
 		}
 	}
 	must(t, os.RemoveAll(filepath.Join(dir, stateName+".tmp")))
+	s, err := loadWithin(t, root, nil, testOrigin, false, 0)
+	if err != nil {
+		t.Fatalf("next start: %v", err)
+	}
+	msg, err := os.ReadFile(filepath.Join(dir, stateName))
+	must(t, err)
+	if cp, err := ParseCheckpoint(msg, testOrigin, verifierOf(t, dir)); err != nil || cp.Size != 0 || cp.Root != emptyRoot {
+		t.Errorf("signer state %+v, error %v; want a verified note of size 0", cp, err)
+	}
+	if s == nil {
+		t.Error("the next start gave no signer")
+	}
+}
+
+// verifierOf reads the public key file below dir.
+func verifierOf(t *testing.T, dir string) note.Verifier {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, vkeyName))
+	must(t, err)
+	v, err := note.NewVerifier(strings.TrimSpace(string(b)))
+	must(t, err)
+	return v
+}
+
+// sameKey checks that s is the key in the key file of dir. A signature of the
+// same text is equal, as Ed25519 is deterministic.
+func sameKey(t *testing.T, dir string, s note.Signer) {
+	t.Helper()
+	text, err := os.ReadFile(filepath.Join(dir, keyName))
+	must(t, err)
+	want, err := note.NewSigner(strings.TrimSpace(string(text)))
+	must(t, err)
+	msg := []byte(testOrigin + "\n1\nAAAA\n")
+	a, err := want.Sign(msg)
+	must(t, err)
+	b, err := s.Sign(msg)
+	must(t, err)
+	if s.KeyHash() != want.KeyHash() || !bytes.Equal(a, b) {
+		t.Error("the start returned another key")
+	}
+}
+
+// startCheckpointer opens the log below root. It makes a checkpointer with
+// the signer s and the public key file of dir.
+func startCheckpointer(t *testing.T, root *os.Root, dir string, s note.Signer) (*Checkpointer, error) {
+	t.Helper()
+	must(t, os.Chmod(dir, 0o700)) // the log needs a private state directory
+	return NewCheckpointer(openTestLog(t, root), s, verifierOf(t, dir), &fakeSink{}, root, testOrigin, time.Minute, nil)
+}
+
+// stepNames records the steps of a first start, in call order.
+func stepNames(t *testing.T) []string {
+	t.Helper()
+	var steps []string
+	t.Run("record", func(t *testing.T) {
+		root, _ := newState(t)
+		safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
+			steps = append(steps, step+" "+name)
+			return nil
+		}})
+		if _, err := loadWithin(t, root, nil, testOrigin, false, 0); err != nil {
+			t.Fatal(err)
+		}
+	})
+	return steps
+}
+
+// T-S-38: a crash stops the first start at each step after the key link. The
+// last step is the directory sync of the signer state. The next start has the
+// same key and writes the state of the empty tree. It leaves no temporary
+// name. After a
+// crash past the rename, the next start does not write the state again.
+func TestTS38_CrashAfterKeyLinkNextStartSignsEmptyState(t *testing.T) {
+	steps := stepNames(t)
+	first := slices.Index(steps, "link "+keyFile+".tmp")
+	if first < 0 || first+1 >= len(steps) {
+		t.Fatalf("steps %q have no key link", steps)
+	}
+	renamed := slices.Index(steps, "rename "+stateName+".tmp")
+	if renamed < 0 {
+		t.Fatalf("steps %q have no state rename", steps)
+	}
+	for i := first + 1; i < len(steps); i++ {
+		t.Run(steps[i], func(t *testing.T) {
+			root, dir := newState(t)
+			calls, armed := 0, true
+			safefiletest.Set(t, safefiletest.Hooks{Step: func(string, string) error {
+				calls++
+				if armed && calls == i+1 {
+					return safefiletest.Crash
+				}
+				return nil
+			}})
+			if s, err := loadWithin(t, root, nil, testOrigin, false, 0); !errors.Is(err, safefiletest.Crash) || s != nil {
+				t.Fatalf("got signer %v, error %v; want the crash", s, err)
+			}
+			if _, err := os.Lstat(filepath.Join(dir, keyName)); err != nil {
+				t.Fatalf("key file: %v; want the key to stay", err)
+			}
+			var before os.FileInfo
+			if i > renamed {
+				var err error
+				if before, err = os.Lstat(filepath.Join(dir, stateName)); err != nil {
+					t.Fatalf("signer state: %v; want the renamed state", err)
+				}
+			}
+			armed = false
+			log, buf := testLogger()
+			s, err := loadWithin(t, root, log, testOrigin, false, 0)
+			if err != nil || s == nil {
+				t.Fatalf("next start: signer %v, error %v", s, err)
+			}
+			sameKey(t, dir, s)
+			msg, err := os.ReadFile(filepath.Join(dir, stateName))
+			must(t, err)
+			cp, err := ParseCheckpoint(msg, testOrigin, verifierOf(t, dir))
+			if err != nil || cp.Size != 0 || cp.Root != emptyRoot {
+				t.Errorf("signer state %+v, error %v; want a verified note of size 0", cp, err)
+			}
+			if _, err := os.Lstat(filepath.Join(dir, stateName+".tmp")); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("temporary file: %v; want not exist", err)
+			}
+			written := strings.Contains(buf.String(), "signer state of the empty tree written")
+			if before != nil {
+				after, err := os.Lstat(filepath.Join(dir, stateName))
+				if err != nil || !os.SameFile(before, after) || written {
+					t.Errorf("the next start wrote the state again: %v, log %q", err, buf)
+				}
+			} else if !written {
+				t.Errorf("the log has no line for the state write: %s", buf)
+			}
+			if strings.Contains(buf.String(), dir) {
+				t.Errorf("the log has a path: %s", buf)
+			}
+			c, err := startCheckpointer(t, root, dir, s)
+			if err != nil || !c.Healthy() {
+				t.Errorf("checkpointer: error %v; want a healthy checkpointer", err)
+			}
+		})
+	}
+}
+
+// keyNoState makes a key and removes the signer state.
+func keyNoState(t *testing.T) (*os.Root, string) {
+	t.Helper()
+	root, dir, _ := firstStart(t)
+	must(t, os.Remove(filepath.Join(dir, stateName)))
+	return root, dir
+}
+
+// T-S-13: a key with no signer state gets a state only if signed is false and
+// the tree is empty. A caller with signed true, or with leaves, gets the key
+// and no state. The checkpointer reports the missing state as a fault.
+func TestTS13_KeyWithoutStateNoWrite(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		signed bool
+		size   uint64
+	}{{"signed", true, 0}, {"leaves", false, 3}, {"both", true, 3}} {
+		t.Run(c.name, func(t *testing.T) {
+			root, dir := keyNoState(t)
+			log, buf := testLogger()
+			s, err := loadWithin(t, root, log, testOrigin, c.signed, c.size)
+			if err != nil || s == nil {
+				t.Fatalf("signer %v, error %v; want the key to load", s, err)
+			}
+			if _, err := os.Lstat(filepath.Join(dir, stateName)); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("signer state: %v; want not exist", err)
+			}
+			if strings.Contains(buf.String(), "signer state of the empty tree written") {
+				t.Errorf("the log has a state write: %s", buf)
+			}
+			ck, err := startCheckpointer(t, root, dir, s)
+			if err != nil || ck.Healthy() || ck.Err() == nil || !strings.Contains(ck.Err().Error(), "signer state is missing") {
+				t.Errorf("checkpointer: error %v; want the missing-state fault", err)
+			}
+		})
+	}
+}
+
+// T-S-13: an entry at checkpoint.state is not replaced. The entry is a
+// symlink, a directory or a FIFO. No write follows it.
+func TestTS13_KeyWithEntryAtStateKeepsIt(t *testing.T) {
+	for _, kind := range []string{"symlink", "directory", "fifo"} {
+		t.Run(kind, func(t *testing.T) {
+			root, dir := keyNoState(t)
+			p := filepath.Join(dir, stateName)
+			target := filepath.Join(dir, "target")
+			must(t, os.WriteFile(target, []byte("old"), 0o600))
+			switch kind {
+			case "symlink":
+				mustSymlink(t, "target", p)
+			case "directory":
+				must(t, os.Mkdir(p, 0o700))
+			case "fifo":
+				mustFifo(t, p)
+			}
+			before, err := os.Lstat(p)
+			must(t, err)
+			if _, err := loadWithin(t, root, nil, testOrigin, false, 0); err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.Lstat(p)
+			if err != nil || !os.SameFile(before, after) || before.Mode() != after.Mode() {
+				t.Errorf("entry %v, error %v; want the entry unchanged", after, err)
+			}
+			if b, _ := os.ReadFile(target); string(b) != "old" {
+				t.Errorf("the target holds %q; want old", b)
+			}
+		})
+	}
+}
+
+// T-S-13: an Lstat error at checkpoint.state that is not "not exist" gives an
+// error. The function writes no state. The error has no system path.
+func TestTS13_KeyWithoutStateLstatError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	root, dir := keyNoState(t)
+	s, err := LoadOrCreateSigner(root, nil, testOrigin, true, 1)
+	must(t, err)
+	must(t, os.Chmod(dir, 0))
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	err = emptyStateIfFirst(root, nil, filepath.Join(dir, keyName), s, false, 0)
+	want := "checkpoint key " + filepath.Join(dir, keyName) + ": signer state cannot be examined"
+	if err == nil || err.Error() != want {
+		t.Fatalf("got %v; want %q", err, want)
+	}
+	must(t, os.Chmod(dir, 0o700))
+	if _, err := os.Lstat(filepath.Join(dir, stateName)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("signer state: %v; want not exist", err)
+	}
+}
+
+// T-S-13: a failed write of the state of a key with no state is an error of
+// the start. The key files stay and the next start writes the state.
+func TestTS13_KeyWithoutStateWriteFails(t *testing.T) {
+	root, dir := keyNoState(t)
+	// Remove cannot delete a directory that has a file.
+	must(t, os.MkdirAll(filepath.Join(dir, stateName+".tmp", "x"), 0o700))
+	if s, err := loadWithin(t, root, nil, testOrigin, false, 0); err == nil || s != nil || !strings.Contains(err.Error(), "cannot write the signer state") {
+		t.Fatalf("got signer %v, error %v; want a signer state error", s, err)
+	}
+	if names := keysNames(t, dir); !slices.Equal(names, []string{keyFile, vkeyFile}) {
+		t.Errorf("keys has %q; want the key and the public key", names)
+	}
+	must(t, os.RemoveAll(filepath.Join(dir, stateName+".tmp")))
 	if _, err := loadWithin(t, root, nil, testOrigin, false, 0); err != nil {
 		t.Fatalf("next start: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(dir, stateName)); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("signer state: %v; want not exist (a key with no state is a fault)", err)
+	if _, err := os.Lstat(filepath.Join(dir, stateName)); err != nil {
+		t.Errorf("signer state: %v; want the state", err)
 	}
 }
 

@@ -92,10 +92,15 @@ const VKeyName = vkeyName
 // A new key gets a signer state. An entry at checkpoint.state is an error: the
 // function makes no key and keeps the entry. The function writes the key file
 // and the public key file, and syncs the directories. Then it signs a checkpoint
-// of the empty tree (size 0) and writes it as checkpoint.state with the
-// crash-safe rule of the checkpointer. If that write fails, the function returns
-// an error and the key files stay. The next start then has a key with no signer state.
-// That is a fault for the checkpointer, and the operator decides.
+// of the empty tree (size 0). It writes that note as checkpoint.state with the
+// crash-safe rule of the checkpointer. If that write fails, the function
+// returns an error and the key files stay.
+//
+// A start can find a key and no entry at checkpoint.state, for example after a
+// crash or a failed write. If signed is false and treeSize is 0, the function
+// signs the empty tree with the loaded key. It writes that note as the state.
+// If that write fails, it returns an error. In each other case it writes no
+// state, and the checkpointer reports a fault. The operator decides.
 //
 // The key text, its base64 form, and the seed never go to the log or to an
 // error. The function keeps only the signer value. It derives the public key
@@ -115,10 +120,14 @@ func LoadOrCreateSigner(root *os.Root, log *slog.Logger, origin string, signed b
 		switch {
 		case err == nil:
 			signer, err := loadSigner(keys, log, path, origin)
-			if err == nil {
-				sweepState(root, log)
+			if err != nil {
+				return nil, err
 			}
-			return signer, err
+			sweepState(root, log)
+			if err := emptyStateIfFirst(root, log, path, signer, signed, treeSize); err != nil {
+				return nil, err
+			}
+			return signer, nil
 		case !errors.Is(err, fs.ErrNotExist):
 			return nil, keyError(path, "cannot be examined")
 		}
@@ -131,6 +140,32 @@ func LoadOrCreateSigner(root *os.Root, log *slog.Logger, origin string, signed b
 		sweepState(root, log)
 	}
 	return signer, err
+}
+
+// emptyStateIfFirst writes the signer state of the empty tree for a key that
+// has no state. A crash between the key link and the state write leaves such a
+// key. The write happens only if nothing is at checkpoint.state, signed is
+// false, and treeSize is 0. In each other case it writes nothing.
+func emptyStateIfFirst(root *os.Root, log *slog.Logger, path string, signer note.Signer, signed bool, treeSize uint64) error {
+	if signed || treeSize > 0 {
+		return nil
+	}
+	_, err := root.Lstat(stateName)
+	switch {
+	case err == nil:
+		return nil
+	case !errors.Is(err, fs.ErrNotExist):
+		return keyError(path, "signer state cannot be examined")
+	}
+	msg, err := SignCheckpoint(signer, 0, emptyRoot)
+	if err == nil {
+		err = writeState(root, msg)
+	}
+	if err != nil {
+		return fmt.Errorf("checkpoint key %s: cannot write the signer state: %w", path, err)
+	}
+	log.Info("checkpoint signer state of the empty tree written")
+	return nil
 }
 
 // sweepState removes the temporary names of the signer state. A crash or an

@@ -36,7 +36,8 @@ var _ NoteSink = (*Spool)(nil)
 // Err then report the fault.
 //
 // The signer state is the last signed note. LoadOrCreateSigner writes a note of
-// the empty tree when it makes the key. A key with no signer state is a fault.
+// the empty tree when it makes the key. It does the same for a key with no
+// state on the first start. Another key with no signer state is a fault.
 type Checkpointer struct {
 	log      *Log
 	signer   note.Signer

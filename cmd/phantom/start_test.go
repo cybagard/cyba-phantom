@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1230,6 +1231,77 @@ func TestTS13_NoKeyAfterEvidenceWithoutCheckpoint(t *testing.T) {
 			t.Errorf("%s: %v; want it not made", name, err)
 		}
 	}
+}
+
+// firstStartNoSchedule runs a first start with no schedule, so that no
+// retention run writes an evidence row. It gives the started part and its
+// queue and a stop function. The part stops in t.Cleanup if the test did not
+// call stop before.
+func firstStartNoSchedule(t *testing.T, p startParams) (*storePart, *event.Queue, func()) {
+	t.Helper()
+	q, err := event.NewQueue(8, event.NewCounters())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := realDeps
+	d.schedule = func(*store.Writer, startParams, *slog.Logger) (func(context.Context), error) {
+		return nil, nil
+	}
+	s := start(p, q, d, slog.New(slog.DiscardHandler))
+	stop := sync.OnceFunc(s.Stop)
+	t.Cleanup(stop)
+	testutil.WaitFor(t, s.Healthy, 10*time.Second)
+	return s, q, stop
+}
+
+// TestTS13_KeyKeptStateGoneAfterEvidenceNoNewState runs a first start and
+// writes one callback event with a leaf index. After a stop, it removes the
+// signer state and the log directory and keeps the keys. The second start
+// writes no signer state, and the checkpointer is not healthy (T-S-13,
+// SEC-44).
+func TestTS13_KeyKeptStateGoneAfterEvidenceNoNewState(t *testing.T) {
+	p := testParams(t, "events.db")
+	s, q, stop := firstStartNoSchedule(t, p)
+	put(t, q, event.KindCallback, 1)
+	testutil.WaitFor(t, func() bool {
+		var n int
+		if err := s.db.QueryRow("SELECT count(*) FROM event WHERE leaf_index IS NOT NULL").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n == 1
+	}, 10*time.Second)
+	stop()
+	for _, name := range []string{p.TlogDir, "checkpoint.state"} {
+		if err := os.RemoveAll(filepath.Join(p.Root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s2, _ := launch(t, p, realDeps)
+	if _, err := os.Lstat(filepath.Join(p.Root, "checkpoint.state")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("signer state: %v; want it not written", err)
+	}
+	if s2.TlogHealthy() {
+		t.Error("tlog healthy; want the missing-state fault")
+	}
+}
+
+// TestTS13_KeyKeptStateGoneEmptyLogWritesState runs a first start with no
+// event. After a stop, it removes the signer state and keeps the keys. The log
+// is empty, the store has no leaf row and no checkpoint row, and the spool is
+// empty. The second start writes the signer state of the empty tree, and the
+// checkpointer is healthy (T-S-13, SEC-44).
+func TestTS13_KeyKeptStateGoneEmptyLogWritesState(t *testing.T) {
+	p := testParams(t, "events.db")
+	_, _, stop := firstStartNoSchedule(t, p)
+	stop()
+	if err := os.Remove(filepath.Join(p.Root, "checkpoint.state")); err != nil {
+		t.Fatal(err)
+	}
+	s2, _ := launch(t, p, realDeps)
+	if _, err := os.Lstat(filepath.Join(p.Root, "checkpoint.state")); err != nil {
+		t.Errorf("signer state: %v; want it written", err)
+	}
+	testutil.WaitFor(t, s2.TlogHealthy, 10*time.Second)
 }
 
 // TestParamsOf checks the values that start takes from the loaded config
