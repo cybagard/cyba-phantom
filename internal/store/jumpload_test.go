@@ -138,10 +138,10 @@ const (
 	// loadFactor is the speed of the test clock, as a multiple of real time.
 	// So the budget of 100 ms is 100/loadFactor ms of real time.
 	loadFactor = 500
-	// loadSlack is the time that the runner can use after its last step call:
-	// its budget check and the end of the chunk. That is some µs of real time.
-	// The slack is 5 ms of real time, in the time of the test clock. This is a
-	// wide margin, so that a slow or busy host does not fail the test.
+	// loadSlack is the time that the runner can use after its last step call.
+	// It uses it for the budget check and the end of the chunk. That is some
+	// µs of real time. The slack is 5 ms of real time, as test clock time.
+	// This is a wide margin, so a busy host does not fail the test.
 	loadSlack = 5 * time.Millisecond * loadFactor
 	// loadCallMax bounds one step call in real time without -race. The calls
 	// took 2.9 to 7.3 ms on one host, so the bound has a margin of about 3.
@@ -170,9 +170,10 @@ const loadProbeSQL = `SELECT
 
 var correctedNames = [...]string{"raw delete", "event delete", "field clear", "7-day step", "session delete"}
 
-// A loadCall is one step call of a run. It has the count that it returned, its
-// start and end in the test clock, its real time, and the corrected steps that
-// it changed rows for. A loadChunk is one chunk of the run.
+// A loadCall is one step call of a run. It has the count that it returned. It
+// has its start and end in the test clock, and its real time. It also has a
+// flag for each corrected step that it changed rows for. A loadChunk is one
+// chunk of the run.
 type loadCall struct {
 	n          int
 	start, end time.Time
