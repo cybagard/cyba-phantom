@@ -2,8 +2,6 @@ package verify
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -114,9 +112,11 @@ func DefaultStateDir() (string, error) {
 //
 // After it takes the lock, LoadState removes each leftover temporary file of
 // this key. A crash between the create and the rename of a write leaves one.
-// Its name is the state file name, ".tmp-", and 16 lower-case hex digits. No
-// other name is removed. Each entry with such a name is removed: a file, a
-// second link, or an empty directory. A symlink with such a name is removed
+// Its name is the state file name, ".tmp-", and at least 26 characters in A-Z
+// or 2-7. The name that an older build made is also removed: ".tmp-" and 16
+// lower-case hex digits. No other name is removed. Each entry with such a name
+// is removed: a file, a second link, or an empty directory. A symlink with
+// such a name is removed
 // as a link, and its target stays. The directory is read in batches of
 // leftoverBatch entries. The cleanup is best effort. If a remove fails, the
 // cleanup goes on with the next name. If the read fails, the cleanup stops.
@@ -163,26 +163,27 @@ func LoadState(dir string, v note.Verifier, opts StateOptions) (*State, error) {
 // at one time.
 const leftoverBatch = 32
 
-// The temporary file of a write is the state file name, tmpInfix, and tmpDigits
-// lower-case hex digits.
+// The temporary file of a write is the state file name, tmpInfix, and a random
+// text of safefile. That text has at least tmpMinText characters, each in
+// tmpAlphabet. An older build used tmpOldDigits lower-case hex digits.
 const (
-	tmpInfix  = ".tmp-"
-	tmpDigits = 16
+	tmpInfix     = ".tmp-"
+	tmpMinText   = 26
+	tmpAlphabet  = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+	tmpOldDigits = 16
 )
 
-// isLeftover tells if name is a temporary file name of this state.
+// isLeftover tells if name is a temporary file name of this state. The name can
+// have the new form or the form of an older build.
 func (s *State) isLeftover(name string) bool {
-	digits, ok := strings.CutPrefix(name, s.name+tmpInfix)
-	return ok && len(digits) == tmpDigits && strings.Trim(digits, "0123456789abcdef") == ""
-}
-
-// tmpName makes the name of the temporary file of a write.
-func (s *State) tmpName() (string, error) {
-	var r [tmpDigits / 2]byte
-	if _, err := rand.Read(r[:]); err != nil {
-		return "", ErrState
+	text, ok := strings.CutPrefix(name, s.name+tmpInfix)
+	if !ok {
+		return false
 	}
-	return s.name + tmpInfix + hex.EncodeToString(r[:]), nil
+	if len(text) == tmpOldDigits && strings.Trim(text, "0123456789abcdef") == "" {
+		return true
+	}
+	return len(text) >= tmpMinText && strings.Trim(text, tmpAlphabet) == ""
 }
 
 // removeLeftovers removes the leftover temporary files of the key. It does not
@@ -268,12 +269,12 @@ func (s *State) read() ([]byte, bool, error) {
 // If the size is 0 and the root is not the empty root, it gives ErrFork and
 // writes nothing.
 //
-// The write uses a temporary file with mode 0600, Sync, and Rename. Before the
-// rename, Update reads the state file again. If the bytes differ, or the file
-// is now absent or present, Update returns ErrStateChanged. If the second read
-// fails, it returns ErrState. After the rename, Update syncs the directory. On
-// each failure before the rename, Update removes the temporary file and returns
-// 0 with the error.
+// The write uses safefile.Replace: a temporary file with mode 0600, a sync, and
+// a rename. Before the rename, Update reads the state file again. If the bytes
+// differ, or the file is now absent or present, Update returns
+// ErrStateChanged. If the second read fails, it returns ErrState. After the
+// rename, Update syncs the directory. On each failure before the rename, Update
+// removes the temporary file and returns 0 with the error.
 //
 // If the sync fails, the rename is done: the new checkpoint is the state file.
 // Update then sets the state to the new checkpoint. It returns the change that
@@ -300,27 +301,25 @@ func (s *State) Update(latest Checkpoint) (StateChange, error) {
 	return change, werr
 }
 
-// write is the temporary file, the second read, and the rename.
-func (s *State) write(latest []byte) (err error) {
-	tmp, err := s.tmpName()
-	if err != nil {
-		return err
+// writeRule is the write rule of the state file. The mode is 0600 whatever the
+// umask is. The temporary file name starts with the state file name and
+// tmpInfix. Replace does not sync the directory: syncDir does it, with the
+// DirSync option. The check is the second read of the state file.
+func (s *State) writeRule() safefile.WriteRule {
+	return safefile.WriteRule{
+		Mode:      0o600,
+		Temp:      safefile.TempRandom,
+		Prefix:    s.name + tmpInfix,
+		NoDirSync: true,
+		Dir:       stateDirRule,
+		Check:     s.checkUnchanged,
 	}
-	f, err := s.root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return ErrState
-	}
-	defer func() {
-		if err != nil && !errors.Is(err, ErrStateSync) { // the rename is done, so tmp has its new name
-			s.root.Remove(tmp)
-		}
-	}()
-	_, werr := f.Write(latest)
-	serr := f.Sync()
-	cerr := f.Close()
-	if werr != nil || serr != nil || cerr != nil {
-		return ErrState
-	}
+}
+
+// checkUnchanged reads the state file again. It gives ErrStateChanged if the
+// bytes differ, or if the file is now absent or present. A failed read gives
+// ErrState.
+func (s *State) checkUnchanged() error {
 	cur, exists, err := s.read()
 	if err != nil {
 		return err
@@ -328,7 +327,16 @@ func (s *State) write(latest []byte) (err error) {
 	if exists != s.loaded || !bytes.Equal(cur, s.cur.note) {
 		return ErrStateChanged
 	}
-	if s.root.Rename(tmp, s.name) != nil {
+	return nil
+}
+
+// write replaces the state file with safefile.Replace, then syncs the
+// directory. The errors are the fixed values of the state, with no wrap.
+func (s *State) write(latest []byte) error {
+	if err := safefile.Replace(s.root, s.name, latest, s.writeRule()); err != nil {
+		if errors.Is(err, ErrStateChanged) {
+			return ErrStateChanged
+		}
 		return ErrState
 	}
 	return s.syncDir()
