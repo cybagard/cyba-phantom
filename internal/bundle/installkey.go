@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"syscall"
 
 	"github.com/cybagard/cyba-phantom/internal/safefile"
 )
@@ -153,46 +152,27 @@ func writeInstallFiles(state, keys *os.Root, key hpke.PrivateKey, names ...strin
 			return installFault(name, err)
 		}
 	}
-	for _, r := range []*os.Root{keys, state} {
-		d, err := r.Open(".")
-		if err == nil {
-			err = errors.Join(d.Sync(), d.Close())
-		}
-		if err != nil {
-			return installFault(installKeysDir, err)
-		}
+	if err := safefile.SyncDir(state, installKeysDir, installDirRule); err != nil {
+		return installFault(installKeysDir, err)
+	}
+	if err := safefile.SyncDir(state, ".", dirRule); err != nil {
+		return installFault("state", err)
 	}
 	return nil
 }
 
-// installStep is nil, except in a test. A test sets it to act at the steps
-// "create" and "link" of a file. Production code leaves it nil.
-var installStep func(step, name string)
+// installWrite is the rule of a new key file. The caller syncs the directories
+// after both files, so the write does not.
+var installWrite = safefile.WriteRule{Mode: 0o600, Temp: safefile.TempFixed, Dir: installDirRule, NoDirSync: true}
 
 // writeInstallFile saves the text of data in a synced temporary file. Then it
-// links name to that file. link(2) fails if name exists. The caller removed a
-// temporary file that a crash left.
+// links name to that file. It never replaces an entry at name. A crash after
+// the link leaves two links, and the next open removes the temporary name.
 func writeInstallFile(keys *os.Root, name string, data []byte) error {
-	tmp := name + ".tmp"
-	if installStep != nil {
-		installStep("create", name)
-	}
-	f, err := keys.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return err
-	}
 	text := base64.StdEncoding.AppendEncode(make([]byte, 0, len(data)*2), data)
+	text = append(text, '\n')
 	defer clear(text)
-	_, werr := f.Write(append(text, '\n'))
-	// A umask can remove bits of a new file, so Chmod sets mode 0600.
-	err = errors.Join(werr, f.Chmod(0o600), f.Sync(), f.Close())
-	if err == nil {
-		if installStep != nil {
-			installStep("link", name)
-		}
-		err = keys.Link(tmp, name)
-	}
-	return errors.Join(err, keys.Remove(tmp))
+	return safefile.CreateNew(keys, name, text, installWrite)
 }
 
 // installFault makes the fault error. The rule is a text or a system error.

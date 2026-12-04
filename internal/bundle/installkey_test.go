@@ -117,7 +117,7 @@ func ikRead(t *testing.T, dir, name string) string {
 // T-S-20: the first call makes keys with mode 0700 and the files with 0600,
 // also under a restrictive umask. It sets the umask, so no t.Parallel.
 func TestTS20InstallKeyMade(t *testing.T) {
-	for _, umask := range []int{0o022, 0o277} {
+	for _, umask := range []int{0o022, 0o277, 0o377} {
 		dir, root := ikDir(t)
 		ikLogs(t)
 		old := syscall.Umask(umask)
@@ -242,18 +242,19 @@ func TestTS20InstallKeyFaults(t *testing.T) {
 }
 
 // T-S-20: a file that appears at the "create" step or the "link" step stays.
-// The call fails. No other temporary file stays below keys.
+// The hook of both steps gets the temporary name. The call fails. No other
+// temporary file stays below keys.
 func TestTS20InstallKeyNoReplace(t *testing.T) {
 	for _, step := range []string{"create", "link"} {
 		t.Run(step, func(t *testing.T) {
 			dir, root := ikDir(t)
 			planted := filepath.Join(dir, "keys", "install.key") + map[string]string{"create": ".tmp"}[step]
-			installStep = func(s, name string) {
-				if s == step && name == "install.key" {
+			setStep(t, func(s, name string) error {
+				if s == step && name == "install.key.tmp" {
 					ikMust(t, os.WriteFile(planted, []byte("planted"), 0o600))
 				}
-			}
-			t.Cleanup(func() { installStep = nil })
+				return nil
+			})
 			if key, err := LoadOrCreateInstallKey(root); key != nil || !errors.Is(err, ErrInstallKeyFault) {
 				t.Fatalf("key %v, error %v", key, err)
 			}
@@ -261,6 +262,164 @@ func TestTS20InstallKeyNoReplace(t *testing.T) {
 				t.Errorf("planted file: %q %v", b, err)
 			}
 			ikWalk(t, dir, nil, filepath.Base(planted)) // no other .tmp
+		})
+	}
+}
+
+// ikStop is one step that the hook of safefile sees in the first call.
+type ikStop struct{ step, name string }
+
+// ikFile is the list of steps of one new key file. The hook gets the temporary
+// name. The last step removes it after the link.
+func ikFile(name string) []ikStop {
+	var s []ikStop
+	for _, step := range []string{"remove", "create", "write", "sync", "close", "link", "remove"} {
+		s = append(s, ikStop{step, name + ".tmp"})
+	}
+	return s
+}
+
+// ikSequence is the order of steps of the first call. The files do not sync
+// their directory. The two directory syncs come after both files.
+func ikSequence() []ikStop {
+	s := append(ikFile("install.key"), ikFile("install.pub")...)
+	return append(s, ikStop{"dirsync", "keys"}, ikStop{"dirsync", "."})
+}
+
+// ikFull checks the text of a file that exists: the base64 text of a key and
+// one newline. It gives the decoded bytes.
+func ikFull(t *testing.T, dir, name string) []byte {
+	t.Helper()
+	text := ikRead(t, dir, name)
+	b, err := base64.StdEncoding.DecodeString(strings.TrimSuffix(text, "\n"))
+	if err != nil || len(b) != 32 || text != ikText(b) {
+		t.Fatalf("%s holds a part of a key or bad text: %q %v", name, text, err)
+	}
+	return b
+}
+
+// ikAfterStop runs the next call with no hook. It checks the files that a stop
+// left, and the files that the call makes.
+func ikAfterStop(t *testing.T, dir string, root *os.Root) {
+	t.Helper()
+	stepFn = nil
+	var before []byte
+	if _, err := os.Lstat(filepath.Join(dir, "keys", "install.key")); err == nil {
+		before = ikFull(t, dir, "install.key")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "keys", "install.pub")); err == nil {
+		ikFull(t, dir, "install.pub")
+	}
+	key, err := LoadOrCreateInstallKey(root)
+	if err != nil {
+		t.Fatalf("next call: %v", err)
+	}
+	priv, _ := key.Bytes()
+	if before != nil && !bytes.Equal(before, priv) {
+		t.Error("the next call returned another key")
+	}
+	if !bytes.Equal(ikFull(t, dir, "install.key"), priv) || !bytes.Equal(ikFull(t, dir, "install.pub"), key.PublicKey().Bytes()) {
+		t.Error("a file does not hold the key")
+	}
+	for _, n := range []string{"install.key", "install.pub"} {
+		if fi, err := os.Lstat(filepath.Join(dir, "keys", n)); err != nil || fi.Mode() != 0o600 {
+			t.Errorf("%s: %v %v", n, fi, err)
+		}
+	}
+	ikWalk(t, dir, ikMarkers(priv)) // a ".tmp" name is an error
+}
+
+// ikRecord gives the steps of a first call that no hook stops.
+func ikRecord(t *testing.T) []ikStop {
+	t.Helper()
+	_, root := ikDir(t)
+	var seen []ikStop
+	setStep(t, func(step, name string) error {
+		seen = append(seen, ikStop{step, name})
+		return nil
+	})
+	if _, err := LoadOrCreateInstallKey(root); err != nil {
+		t.Fatal(err)
+	}
+	return seen
+}
+
+// T-S-38: a crash at each step of the first call leaves each file absent or
+// complete. The next call returns the key of a file that is there. It gives
+// both files with mode 0600 and no temporary name. A crash after a link, before
+// the removal of the temporary name, leaves two links. The next call removes
+// the name. It sets the hook, so no t.Parallel.
+func TestTS38InstallKeyCrashSafe(t *testing.T) {
+	want := ikSequence()
+	if got := ikRecord(t); !slices.Equal(got, want) {
+		t.Fatalf("steps:\n%v\nwant:\n%v", got, want)
+	}
+	for i, s := range want {
+		t.Run(fmt.Sprintf("%d %s %s", i, s.step, s.name), func(t *testing.T) {
+			dir, root := ikDir(t)
+			n := 0
+			setStep(t, func(step, name string) error {
+				if step != want[n].step || name != want[n].name {
+					t.Errorf("step %d: %s %s", n, step, name)
+				}
+				n++
+				if n == i+1 {
+					return safefiletest.Crash
+				}
+				return nil
+			})
+			if key, err := LoadOrCreateInstallKey(root); key != nil || err == nil || n != i+1 {
+				t.Fatalf("key %v, error %v, steps %d", key, err, n)
+			}
+			ikAfterStop(t, dir, root)
+		})
+	}
+}
+
+// T-S-38: an error at each step of the first call gives ErrInstallKeyFault.
+// The text holds no path of the test directory and no key marker. The next
+// call with no hook succeeds.
+func TestTS38InstallKeyStepErrors(t *testing.T) {
+	// The fault names the file, or the directory of the sync.
+	subject := func(s ikStop) string {
+		switch {
+		case s.step == "dirsync" && s.name == ".":
+			return "state"
+		case s.step == "dirsync":
+			return s.name
+		}
+		return strings.TrimSuffix(s.name, ".tmp")
+	}
+	for i, s := range ikSequence() {
+		t.Run(fmt.Sprintf("%d %s %s", i, s.step, s.name), func(t *testing.T) {
+			dir, root := ikDir(t)
+			n := 0
+			setStep(t, func(step, name string) error {
+				n++
+				if n == i+1 {
+					return errInjected
+				}
+				return nil
+			})
+			key, err := LoadOrCreateInstallKey(root)
+			// A failed step adds a removal, so n can be more than i+1.
+			if key != nil || !errors.Is(err, ErrInstallKeyFault) || n < i+1 {
+				t.Fatalf("key %v, error %v, steps %d", key, err, n)
+			}
+			// The name follows "fault: ", so "install.key.tmp" does not match.
+			if !strings.Contains(err.Error(), "fault: "+subject(s)+" ") {
+				t.Errorf("no %q in %q", subject(s), err)
+			}
+			if strings.Contains(err.Error(), dir) {
+				t.Errorf("the test directory is in the error: %v", err)
+			}
+			// The key is known only when install.key is in place.
+			if _, serr := os.Lstat(filepath.Join(dir, "keys", "install.key")); serr == nil {
+				if ikHas(err.Error()+fmt.Sprintf("%+v", err), ikMarkers(ikFull(t, dir, "install.key"))) {
+					t.Error("key marker in the error")
+				}
+			}
+			ikAfterStop(t, dir, root)
 		})
 	}
 }
