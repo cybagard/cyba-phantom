@@ -140,7 +140,7 @@ func TestTS16WriteOrderIsTempFsyncRenameDirectoryFsync(t *testing.T) {
 const failText = "/private/path/to/disk: EIO"
 
 // seamError fails unless err is an *Error with the operation op and the rule
-// for a file that cannot be accessed, and its text holds no path and no key.
+// ruleIO. The text of err holds no path and no key.
 func seamError(t *testing.T, err error, op, key string) {
 	t.Helper()
 	wantError(t, err, op, ruleIO)
@@ -210,8 +210,8 @@ func TestTS16FailedDirectorySyncFailsDelete(t *testing.T) {
 	}
 }
 
-// Delete syncs the directory of the key, then each directory above it, up to
-// the cache directory, in this order and one time each.
+// Delete syncs the directory of the key. Then it syncs each directory above
+// it, up to the cache directory. Each one is synced one time, in this order.
 func TestTS16DeleteSyncsTheDirectoryOfTheKeyAndEachDirectoryAboveIt(t *testing.T) {
 	s, _ := newStore(t)
 	const key = "kd/ca/key"
