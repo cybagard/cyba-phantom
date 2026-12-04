@@ -80,7 +80,7 @@ func TestTS38ManifestCrashLeavesOldOrNewThenWriteRecovers(t *testing.T) {
 	}
 }
 
-// T-S-38 (SEC-44): a failed step, the rename included, keeps the old manifest
+// T-S-38 (SEC-44): a failed step from remove to rename keeps the old manifest
 // and leaves no temp file. The error names the typed dir.
 func TestTS38ManifestFailedStepBeforeRenameKeepsOldManifest(t *testing.T) {
 	for _, failAt := range manifestSteps[:6] {
