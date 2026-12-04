@@ -344,6 +344,149 @@ func TestTS16DeleteGivesTheLinkRuleWhenADirectoryBecomesALinkAtTheDirectorySync(
 	wantText(t, s.Delete(context.Background(), "kd/ca/key"), "delete: "+ruleLink)
 }
 
+// syncRefusals change the directory kd at the first directory sync of a key
+// below kd. The next sync, of kd, is then refused for the reason of the rule.
+var syncRefusals = []struct {
+	name, rule string
+	act        func(t *testing.T, cache string)
+	owner      bool // the owner check refuses kd
+	changed    bool // another directory takes the place of kd after its check
+}{
+	{name: "other owner", rule: ruleOwner, owner: true},
+	{name: "file in place of the directory", rule: ruleNotDir, act: fileInPlaceOfKd},
+	{name: "other directory after the check", rule: ruleLink, changed: true},
+	{name: "setgid bit", rule: ruleSpecial, act: func(t *testing.T, cache string) {
+		mustNil(t, os.Chmod(filepath.Join(cache, "kd"), 0o700|fs.ModeSetgid))
+	}},
+	{name: "sticky bit", rule: ruleSpecial, act: func(t *testing.T, cache string) {
+		mustNil(t, os.Chmod(filepath.Join(cache, "kd"), 0o700|fs.ModeSticky))
+	}},
+}
+
+// fileInPlaceOfKd moves the directory kd of the cache to kd-real and makes kd a
+// regular file.
+func fileInPlaceOfKd(t *testing.T, cache string) {
+	t.Helper()
+	mustNil(t, os.Rename(filepath.Join(cache, "kd"), filepath.Join(cache, "kd-real")))
+	mustNil(t, os.WriteFile(filepath.Join(cache, "kd"), nil, 0o600))
+}
+
+// otherDirInPlaceOfKd moves the directory kd of the cache to kd-real and puts
+// the directory "other" in its place.
+func otherDirInPlaceOfKd(t *testing.T, cache string) {
+	t.Helper()
+	mustNil(t, os.Rename(filepath.Join(cache, "kd"), filepath.Join(cache, "kd-real")))
+	mustNil(t, os.Rename(filepath.Join(cache, "other"), filepath.Join(cache, "kd")))
+}
+
+// Each refusal of the sync of a directory gives the text of its own rule, in
+// Store and in Delete, with no path in the text.
+func TestTS16StoreAndDeleteGiveTheRuleOfTheRefusalAtTheDirectorySync(t *testing.T) {
+	for _, tc := range syncRefusals {
+		for _, op := range []string{"store", "delete"} {
+			t.Run(tc.name+"/"+op, func(t *testing.T) {
+				s, dir := newStore(t)
+				cache := storeAndOther(t, s, dir, "kd/ca/key")
+				fi, err := os.Lstat(filepath.Join(cache, "kd"))
+				mustNil(t, err)
+				kd, _ := safefile.Identity(fi)
+				var armed, owner, changed bool
+				safefiletest.Set(t, safefiletest.Hooks{
+					Step: func(step, _ string) error {
+						if step == "dirsync" && !armed {
+							armed, owner, changed = true, tc.owner, tc.changed
+							if tc.act != nil {
+								tc.act(t, cache)
+							}
+						}
+						return nil
+					},
+					OtherOwner: func(id safefile.FileID) bool { return owner && id == kd },
+					AfterCheck: func(name string) {
+						if changed && name == "kd" {
+							changed = false
+							otherDirInPlaceOfKd(t, cache)
+						}
+					},
+				})
+				if op == "store" {
+					err = s.Store(context.Background(), "kd/ca/key", []byte("new"))
+				} else {
+					err = s.Delete(context.Background(), "kd/ca/key")
+				}
+				if !armed {
+					t.Error("no directory sync ran")
+				}
+				wantText(t, err, op+": "+tc.rule)
+			})
+		}
+	}
+}
+
+// The key directory is gone at the first directory sync. Store gives the rule
+// for a file that cannot be accessed, and the error does not match not exist.
+// Delete gives "key is missing", and the error matches not exist.
+func TestTS16StoreAndDeleteGiveTheirOwnRuleWhenTheKeyDirectoryIsGoneAtTheDirectorySync(t *testing.T) {
+	for _, op := range []string{"store", "delete"} {
+		t.Run(op, func(t *testing.T) {
+			s, dir := newStore(t)
+			cache := storeAndOther(t, s, dir, "kd/ca/key")
+			atFirstDirsync(t, func() { mustNil(t, os.RemoveAll(filepath.Join(cache, "kd"))) })
+			if op == "store" {
+				err := s.Store(context.Background(), "kd/ca/key", []byte("new"))
+				wantText(t, err, "store: "+ruleIO)
+				if errors.Is(err, fs.ErrNotExist) {
+					t.Error("the Store error matches not exist")
+				}
+				return
+			}
+			err := s.Delete(context.Background(), "kd/ca/key")
+			wantText(t, err, "delete: "+ruleMissing)
+			if !errors.Is(err, fs.ErrNotExist) {
+				t.Error("the Delete error does not match not exist")
+			}
+		})
+	}
+}
+
+// The key directory becomes a file, or another directory, when the write opens
+// it. The write gives the rule of the refusal, and the old value stays.
+func TestTS16StoreGivesTheRuleOfTheRefusalAtTheWrite(t *testing.T) {
+	cases := []struct {
+		name, rule string
+		afterCheck bool // swap between the check and the open, not before the check
+		swap       func(t *testing.T, cache string)
+	}{
+		{"file in place of the directory", ruleNotDir, false, fileInPlaceOfKd},
+		{"other directory after the check", ruleLink, true, otherDirInPlaceOfKd},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir := newStore(t)
+			cache := storeAndOther(t, s, dir, "kd/key")
+			done := false
+			swap := func(name string) {
+				if !done && name == "kd" {
+					done = true
+					tc.swap(t, cache)
+				}
+			}
+			h := safefiletest.Hooks{BeforeCheck: swap}
+			if tc.afterCheck {
+				h = safefiletest.Hooks{AfterCheck: swap}
+			}
+			safefiletest.Set(t, h)
+			wantText(t, s.Store(context.Background(), "kd/key", []byte("new")), "store: "+tc.rule)
+			if !done {
+				t.Error("the swap did not run")
+			}
+			if b, err := os.ReadFile(filepath.Join(cache, "kd-real/key")); err != nil || string(b) != "old" {
+				t.Errorf("the key holds %q, %v; want old", b, err)
+			}
+		})
+	}
+}
+
 // storeSteps lists the steps of one Store of key with value, in order.
 func storeSteps(t *testing.T, s *Store, key string) []string {
 	t.Helper()
