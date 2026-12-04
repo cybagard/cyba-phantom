@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -721,114 +720,39 @@ func TestTS16ListSkipsAChildDirectoryThatADeleteRemovesDuringTheList(t *testing.
 	}
 }
 
-// openHooked opens a cache in a new state directory with hooks.
-func openHooked(t *testing.T, hooks storeHooks) *Store {
-	t.Helper()
-	state, err := os.OpenRoot(t.TempDir())
-	mustNil(t, err)
-	t.Cleanup(func() { state.Close() })
-	s, err := openWith(state, "acme/cache", hooks)
-	mustNil(t, err)
-	t.Cleanup(func() { s.Close() })
-	return s
-}
-
-func TestTS16AHookOfOneStoreIsNeverCalledByAnotherStore(t *testing.T) {
-	ctx := context.Background()
-	// Each case sets one hook on store A. After the opens, the hook counts its
-	// calls and fails. The hook does not call the os function, because the
-	// test needs only the count and the error.
-	for _, c := range []struct {
-		name string
-		set  func(h *storeHooks, call func() error)
-	}{
-		{"syncFile", func(h *storeHooks, call func() error) {
-			h.syncFile = func(*os.File) error { return call() }
-		}},
-		{"syncDirFile", func(h *storeHooks, call func() error) {
-			h.syncDirFile = func(*os.File) error { return call() }
-		}},
-		{"renameFile", func(h *storeHooks, call func() error) {
-			h.renameFile = func(*os.Root, string, string) error { return call() }
-		}},
-	} {
-		for _, aFirst := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s/a first=%v", c.name, aFirst), func(t *testing.T) {
-				calls, armed := 0, false
-				ha := osHooks()
-				c.set(&ha, func() error {
-					if calls++; armed {
-						return errors.New(failText)
-					}
-					return nil
-				})
-				var a, b *Store
-				if aFirst {
-					a, b = openHooked(t, ha), openHooked(t, osHooks())
-				} else {
-					b, a = openHooked(t, osHooks()), openHooked(t, ha)
-				}
-				calls, armed = 0, true
-				mustNil(t, b.Store(ctx, "kd/key", []byte("v")))
-				mustNil(t, b.Delete(ctx, "kd/key"))
-				if calls != 0 {
-					t.Errorf("a write of store B called the hook of store A %d times", calls)
-				}
-				if err := a.Store(ctx, "kd/key", []byte("v")); err == nil || calls == 0 {
-					t.Errorf("Store of A = %v after %d calls of its hook; want an error", err, calls)
-				}
-				// A Store with a failing directory fsync has written the key.
-				// The Delete of A then calls the same failing fsync.
-				if c.name == "syncDirFile" {
-					if err := a.Delete(ctx, "kd/key"); err == nil {
-						t.Error("Delete of A gave no error")
-					}
-				}
-			})
+// TestTS16OpenSyncsTheDirectoryWhereItRemovedATemporaryFile counts the syncs
+// of Open. The walk syncs three directories. A removed temporary file adds
+// one sync of the open directory, with the step "sync".
+func TestTS16OpenSyncsTheDirectoryWhereItRemovedATemporaryFile(t *testing.T) {
+	var syncs []string
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
+		if step == "dirsync" || step == "sync" {
+			syncs = append(syncs, step+" "+name)
 		}
-	}
-}
-
-func TestTS16OpenRemovesATemporaryFileThroughTheHooksOfItsOwnStore(t *testing.T) {
-	first, second := 0, 0
-	count := func(n *int) storeHooks {
-		h := osHooks()
-		real := h.syncDirFile
-		h.syncDirFile = func(f *os.File) error { *n++; return real(f) }
-		return h
-	}
-	openHooked(t, count(&first))
-	first = 0
+		return nil
+	}})
 	state, err := os.OpenRoot(t.TempDir())
 	mustNil(t, err)
 	t.Cleanup(func() { state.Close() })
-	cache := filepath.Join(state.Name(), "acme/cache")
-	mustNil(t, os.MkdirAll(cache, 0o700))
-	mustNil(t, os.WriteFile(filepath.Join(cache, tmpPrefix+"x"), nil, 0o600))
-	s, err := openWith(state, "acme/cache", count(&second))
+	s, err := Open(state, "acme/cache")
 	mustNil(t, err)
 	s.Close()
-	// The walk calls fsync on three directories. The removal adds one call.
-	if first != 0 || second != 4 {
-		t.Errorf("fsync calls: first store %d, second store %d; want 0 and 4", first, second)
+	if want := []string{"dirsync .", "dirsync .", "dirsync ."}; !slices.Equal(syncs, want) {
+		t.Errorf("syncs without a leftover file = %q, want %q", syncs, want)
 	}
-}
-
-// TestTS16OsHooksAreTheFunctionsOfTheOsPackage pins the real functions, so
-// that a no-op hook set cannot pass.
-func TestTS16OsHooksAreTheFunctionsOfTheOsPackage(t *testing.T) {
-	h := osHooks()
-	for _, c := range []struct {
-		name      string
-		got, want any
-	}{
-		{"syncFile", h.syncFile, (*os.File).Sync},
-		{"syncDirFile", h.syncDirFile, (*os.File).Sync},
-		{"renameFile", h.renameFile, (*os.Root).Rename},
-	} {
-		if reflect.ValueOf(c.got).Pointer() != reflect.ValueOf(c.want).Pointer() {
-			t.Errorf("%s is not the function of the os package", c.name)
-		}
+	syncs = nil
+	cache := filepath.Join(state.Name(), "acme/cache")
+	mustNil(t, os.MkdirAll(filepath.Join(cache, "kd"), 0o700))
+	mustNil(t, os.WriteFile(filepath.Join(cache, "kd", tmpPrefix+"x"), nil, 0o600))
+	s, err = Open(state, "acme/cache")
+	mustNil(t, err)
+	s.Close()
+	// The removal syncs the key directory first. The walk syncs three more.
+	if want := []string{"sync kd", "dirsync .", "dirsync .", "dirsync ."}; !slices.Equal(syncs, want) {
+		t.Errorf("syncs with a leftover file = %q, want %q", syncs, want)
+	}
+	if n := countTmp(t, cache); n != 0 {
+		t.Errorf("%d temporary names stay in the cache directory", n)
 	}
 }
 
@@ -838,11 +762,12 @@ func TestTS16StoreGivesTheFileRuleWhenADeleteRemovesTheKeyDirectory(t *testing.T
 	mustNil(t, s.Store(ctx, "kd/key", []byte("old")))
 	// The hook removes the key directory after the checks of Store and before the
 	// rename. The rename then fails with ENOENT.
-	realRename := s.hooks.renameFile
-	s.hooks.renameFile = func(r *os.Root, from, to string) error {
-		mustNil(t, os.RemoveAll(filepath.Join(dir, "acme/cache/kd")))
-		return realRename(r, from, to)
-	}
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
+		if step == "rename" {
+			mustNil(t, os.RemoveAll(filepath.Join(dir, "acme/cache/kd")))
+		}
+		return nil
+	}})
 	err := s.Store(ctx, "kd/key", []byte("new"))
 	wantError(t, err, "store", ruleIO)
 	noMarker(t, err, "kd/key")
