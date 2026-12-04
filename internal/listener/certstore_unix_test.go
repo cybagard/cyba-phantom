@@ -79,6 +79,13 @@ func TestTS16WriteOrderIsTempFsyncRenameDirectoryFsync(t *testing.T) {
 		}
 		return "", false
 	}
+	// The directories that the three syncs must open, by the name of the sync.
+	wantDirs := map[string]fs.FileInfo{}
+	for _, n := range []string{"kd/ca", "kd", "."} {
+		fi, err := os.Stat(filepath.Join(cache, n))
+		mustNil(t, err)
+		wantDirs[n] = fi
+	}
 	var steps []string
 	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
 		tmp, ok := tmpFile()
@@ -102,6 +109,10 @@ func TestTS16WriteOrderIsTempFsyncRenameDirectoryFsync(t *testing.T) {
 			if ok || !holds(final, "new") {
 				t.Error("directory sync: the temporary file is there, or the key lacks the value")
 			}
+			if fi, err := os.Stat(filepath.Join(cache, name)); err != nil || wantDirs[name] == nil ||
+				!os.SameFile(fi, wantDirs[name]) {
+				t.Errorf("directory sync %q: not the expected directory", name)
+			}
 			step += " " + name
 		default:
 			t.Errorf("unexpected step %q", step)
@@ -118,17 +129,21 @@ func TestTS16WriteOrderIsTempFsyncRenameDirectoryFsync(t *testing.T) {
 	if !holds(final, "new") {
 		t.Error("the key does not hold the new value")
 	}
+	// The rename target was the key: no other name stays in the key directory.
+	if names, err := os.ReadDir(keyDir); err != nil || len(names) != 1 || names[0].Name() != "key" {
+		t.Errorf("key directory has the names %v, %v; want only key", names, err)
+	}
 }
 
 // failText is the text of a failure that a seam returns. It holds a path, so a
 // test can see that Store does not copy the text of an inner error.
 const failText = "/private/path/to/disk: EIO"
 
-// seamError fails unless err is an *Error with the operation store and the rule
+// seamError fails unless err is an *Error with the operation op and the rule
 // for a file that cannot be accessed, and its text holds no path and no key.
-func seamError(t *testing.T, err error, key string) {
+func seamError(t *testing.T, err error, op, key string) {
 	t.Helper()
-	wantError(t, err, "store", ruleIO)
+	wantError(t, err, op, ruleIO)
 	noMarker(t, err, key)
 	if err != nil && (strings.Contains(err.Error(), "private") || strings.Contains(err.Error(), "EIO")) {
 		t.Errorf("error text %q holds the text of the inner error", err)
@@ -151,7 +166,7 @@ func TestTS16FailedRenameLeavesNoTemporaryFileAndGivesAnError(t *testing.T) {
 	const key = "kd/ca/key"
 	mustNil(t, s.Store(context.Background(), key, []byte("old")))
 	failStep(t, "rename")
-	seamError(t, s.Store(context.Background(), key, []byte("new")), key)
+	seamError(t, s.Store(context.Background(), key, []byte("new")), "store", key)
 	names, err := os.ReadDir(filepath.Join(dir, "acme/cache/kd/ca"))
 	if err != nil || len(names) != 1 || names[0].Name() != "key" {
 		t.Errorf("key directory has the names %v, %v; want only key", names, err)
@@ -166,7 +181,7 @@ func TestTS16FailedFileSyncFailsStore(t *testing.T) {
 	const key = "kd/ca/key"
 	mustNil(t, s.Store(context.Background(), key, []byte("old")))
 	failStep(t, "sync")
-	seamError(t, s.Store(context.Background(), key, []byte("new")), key)
+	seamError(t, s.Store(context.Background(), key, []byte("new")), "store", key)
 	if b, err := os.ReadFile(filepath.Join(dir, "acme/cache", key)); err != nil || string(b) != "old" {
 		t.Errorf("the key holds %q, %v; want old", b, err)
 	}
@@ -179,7 +194,154 @@ func TestTS16FailedDirectorySyncFailsStore(t *testing.T) {
 	s, _ := newStore(t)
 	const key = "kd/ca/key"
 	failStep(t, "dirsync")
-	seamError(t, s.Store(context.Background(), key, []byte("new")), key)
+	seamError(t, s.Store(context.Background(), key, []byte("new")), "store", key)
+}
+
+// A failed directory sync fails Delete, with a fixed rule and no path. The
+// key is gone: the removal comes before the sync.
+func TestTS16FailedDirectorySyncFailsDelete(t *testing.T) {
+	s, dir := newStore(t)
+	const key = "kd/ca/key"
+	mustNil(t, s.Store(context.Background(), key, []byte("v")))
+	failStep(t, "dirsync")
+	seamError(t, s.Delete(context.Background(), key), "delete", key)
+	if _, err := os.Lstat(filepath.Join(dir, "acme/cache", key)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Lstat of the key = %v, want not exist", err)
+	}
+}
+
+// Delete syncs the directory of the key, then each directory above it, up to
+// the cache directory, in this order and one time each.
+func TestTS16DeleteSyncsTheDirectoryOfTheKeyAndEachDirectoryAboveIt(t *testing.T) {
+	s, _ := newStore(t)
+	const key = "kd/ca/key"
+	mustNil(t, s.Store(context.Background(), key, []byte("v")))
+	var steps []string
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
+		steps = append(steps, step+" "+name)
+		return nil
+	}})
+	mustNil(t, s.Delete(context.Background(), key))
+	if want := []string{"dirsync kd/ca", "dirsync kd", "dirsync ."}; !slices.Equal(steps, want) {
+		t.Errorf("steps = %q, want %q", steps, want)
+	}
+}
+
+// storeAndOther stores the value old at key and makes the cache directory
+// "other", a directory that a link can name.
+func storeAndOther(t *testing.T, s *Store, dir, key string) (cache string) {
+	t.Helper()
+	cache = filepath.Join(dir, "acme/cache")
+	mustNil(t, s.Store(context.Background(), key, []byte("old")))
+	mustNil(t, os.Mkdir(filepath.Join(cache, "other"), 0o700))
+	return cache
+}
+
+// atFirstDirsync runs act at the first directory sync, after the sync opened
+// its directory.
+func atFirstDirsync(t *testing.T, act func()) {
+	t.Helper()
+	done := false
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
+		if step == "dirsync" && !done {
+			done = true
+			act()
+		}
+		return nil
+	}})
+}
+
+// linkKd moves the directory kd of the cache to kd-real and makes kd a link to
+// the cache directory "other".
+func linkKd(t *testing.T, cache string) {
+	t.Helper()
+	mustNil(t, os.Rename(filepath.Join(cache, "kd"), filepath.Join(cache, "kd-real")))
+	mustNil(t, os.Symlink("other", filepath.Join(cache, "kd")))
+}
+
+// wantText fails unless the text of err is exactly want. The text has no path.
+func wantText(t *testing.T, err error, want string) {
+	t.Helper()
+	if err == nil || err.Error() != "listener: cert cache: "+want {
+		t.Errorf("error = %v, want %q", err, want)
+	}
+}
+
+// A directory above the key directory becomes a link between the first and the
+// second directory sync. Store gives the link rule and writes nothing there.
+func TestTS16StoreGivesTheLinkRuleWhenADirectoryBecomesALinkAtTheDirectorySync(t *testing.T) {
+	s, dir := newStore(t)
+	cache := storeAndOther(t, s, dir, "kd/ca/key")
+	atFirstDirsync(t, func() { linkKd(t, cache) })
+	wantText(t, s.Store(context.Background(), "kd/ca/key", []byte("new")), "store: "+ruleLink)
+	if names, err := os.ReadDir(filepath.Join(cache, "other")); err != nil || len(names) != 0 {
+		t.Errorf("the link target has the names %v, %v; want none", names, err)
+	}
+}
+
+// The same swap, before the write opens the key directory. The write is
+// refused with the link rule, and the old value stays.
+func TestTS16StoreGivesTheLinkRuleAndKeepsTheOldValueWhenTheKeyDirectoryBecomesALinkBeforeTheWrite(t *testing.T) {
+	s, dir := newStore(t)
+	cache := storeAndOther(t, s, dir, "kd/key")
+	done := false
+	// The check of the write is the first check of the name kd by name.
+	safefiletest.Set(t, safefiletest.Hooks{BeforeCheck: func(name string) {
+		if !done && name == "kd" {
+			done = true
+			linkKd(t, cache)
+		}
+	}})
+	wantText(t, s.Store(context.Background(), "kd/key", []byte("new")), "store: "+ruleLink)
+	if !done {
+		t.Error("the swap did not run")
+	}
+	if names, err := os.ReadDir(filepath.Join(cache, "other")); err != nil || len(names) != 0 {
+		t.Errorf("the link target has the names %v, %v; want none", names, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(cache, "kd-real/key")); err != nil || string(b) != "old" {
+		t.Errorf("the key holds %q, %v; want old", b, err)
+	}
+}
+
+// A directory above the key directory gets group and other bits between the
+// first and the second directory sync. Store gives the mode rule.
+func TestTS16StoreGivesTheModeRuleWhenADirectoryGetsGroupBitsAtTheDirectorySync(t *testing.T) {
+	s, dir := newStore(t)
+	cache := storeAndOther(t, s, dir, "kd/ca/key")
+	atFirstDirsync(t, func() { mustNil(t, os.Chmod(filepath.Join(cache, "kd"), 0o755)) })
+	wantText(t, s.Store(context.Background(), "kd/ca/key", []byte("new")), "store: "+ruleMode)
+}
+
+// The key directory gets group and other bits after the directory checks of
+// Store and before the write opens it. The write is refused, the old value
+// stays.
+func TestTS16StoreRefusesAKeyDirectoryThatGetsGroupBitsBeforeTheWrite(t *testing.T) {
+	s, dir := newStore(t)
+	cache := storeAndOther(t, s, dir, "kd/key")
+	done := false
+	safefiletest.Set(t, safefiletest.Hooks{BeforeCheck: func(name string) {
+		if !done && name == "kd" {
+			done = true
+			mustNil(t, os.Chmod(filepath.Join(cache, "kd"), 0o755))
+		}
+	}})
+	wantText(t, s.Store(context.Background(), "kd/key", []byte("new")), "store: "+ruleMode)
+	if !done {
+		t.Error("the mode change did not run")
+	}
+	if b, err := os.ReadFile(filepath.Join(cache, "kd/key")); err != nil || string(b) != "old" {
+		t.Errorf("the key holds %q, %v; want old", b, err)
+	}
+}
+
+// A directory above the key directory becomes a link between the first and
+// the second directory sync of Delete. Delete gives the link rule.
+func TestTS16DeleteGivesTheLinkRuleWhenADirectoryBecomesALinkAtTheDirectorySync(t *testing.T) {
+	s, dir := newStore(t)
+	cache := storeAndOther(t, s, dir, "kd/ca/key")
+	atFirstDirsync(t, func() { linkKd(t, cache) })
+	wantText(t, s.Delete(context.Background(), "kd/ca/key"), "delete: "+ruleLink)
 }
 
 // storeSteps lists the steps of one Store of key with value, in order.
@@ -642,22 +804,39 @@ func TestTS16OpenCallsFsyncOnlyOnDirectoriesThatTheWalkOpened(t *testing.T) {
 	// acme for a link to it.
 	other := filepath.Join(dir, "other")
 	mustNil(t, os.MkdirAll(filepath.Join(other, "cache"), 0o700))
-	swapped := false
+	id := func(p string) safefile.FileID {
+		fi, err := os.Stat(filepath.Join(dir, p))
+		mustNil(t, err)
+		id, ok := safefile.Identity(fi)
+		if !ok {
+			t.Fatalf("no file identity for %s", p)
+		}
+		return id
+	}
+	// The directory of a sync is the last one that the owner check saw. The
+	// state directory has no owner check, so its sync has the zero identity.
+	var last safefile.FileID
+	var got, wantIDs []safefile.FileID
 	var steps []string
+	swapped := false
 	// A sync that opened a directory by a path from the state root would find
 	// the link and fail. A sync of the opened root does not.
-	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
-		if step != "dirsync" {
+	safefiletest.Set(t, safefiletest.Hooks{
+		OtherOwner: func(id safefile.FileID) bool { last = id; return false },
+		Step: func(step, name string) error {
+			if step != "dirsync" {
+				return nil
+			}
+			if !swapped {
+				swapped = true
+				wantIDs = []safefile.FileID{id("acme/cache"), id("acme"), {}}
+				mustNil(t, os.Rename(filepath.Join(dir, "acme"), filepath.Join(dir, "acme-real")))
+				mustNil(t, os.Symlink("other", filepath.Join(dir, "acme")))
+			}
+			steps, got = append(steps, name), append(got, last)
+			last = safefile.FileID{}
 			return nil
-		}
-		if !swapped {
-			swapped = true
-			mustNil(t, os.Rename(filepath.Join(dir, "acme"), filepath.Join(dir, "acme-real")))
-			mustNil(t, os.Symlink("other", filepath.Join(dir, "acme")))
-		}
-		steps = append(steps, name)
-		return nil
-	}})
+		}})
 	s, err := Open(state, "acme/cache")
 	if err == nil {
 		s.Close()
@@ -666,8 +845,59 @@ func TestTS16OpenCallsFsyncOnlyOnDirectoriesThatTheWalkOpened(t *testing.T) {
 	if want := []string{".", ".", "."}; !slices.Equal(steps, want) {
 		t.Errorf("fsync of %q, want %q", steps, want)
 	}
+	// The order is the cache directory, its parent, then the state directory.
+	if !slices.Equal(got, wantIDs) {
+		t.Errorf("the syncs opened the directories %v, want %v", got, wantIDs)
+	}
 	if st, err := os.Lstat(filepath.Join(dir, "acme")); err != nil || st.Mode()&fs.ModeSymlink == 0 {
 		t.Errorf("the swap did not run: %v, %v", st, err)
+	}
+}
+
+// The sweep removes a leftover file in kd. Then kd becomes a link before the
+// sweep sync. The sync still runs on the open directory, with the step "sync".
+// A sync that opens kd by its path would find the link and run no such step.
+func TestTS16OpenSyncsTheDirectoryWhereItRemovedATemporaryFileAfterASwap(t *testing.T) {
+	dir := t.TempDir()
+	cache := filepath.Join(dir, "acme/cache")
+	mustNil(t, os.MkdirAll(filepath.Join(cache, "kd"), 0o700))
+	mustNil(t, os.Mkdir(filepath.Join(cache, "other"), 0o700))
+	mustNil(t, os.WriteFile(filepath.Join(cache, "kd", tmpPrefix+"x"), nil, 0o600))
+	state, err := os.OpenRoot(dir)
+	mustNil(t, err)
+	defer state.Close()
+	swapped := false
+	swap := func() {
+		if _, err := os.Lstat(filepath.Join(cache, "kd", tmpPrefix+"x")); !swapped &&
+			errors.Is(err, fs.ErrNotExist) {
+			swapped = true
+			linkKd(t, cache)
+		}
+	}
+	var syncs []string
+	safefiletest.Set(t, safefiletest.Hooks{
+		BeforeCheck: func(name string) {
+			if name == "kd" {
+				swap()
+			}
+		},
+		Step: func(step, name string) error {
+			if step == "sync" && name == "kd" {
+				swap()
+			}
+			if step == "sync" || step == "dirsync" {
+				syncs = append(syncs, step+" "+name)
+			}
+			return nil
+		}})
+	s, err := Open(state, "acme/cache")
+	mustNil(t, err)
+	s.Close()
+	if !swapped {
+		t.Error("the swap did not run")
+	}
+	if want := []string{"sync kd", "dirsync .", "dirsync .", "dirsync ."}; !slices.Equal(syncs, want) {
+		t.Errorf("syncs = %q, want %q", syncs, want)
 	}
 }
 

@@ -76,7 +76,7 @@ var (
 	keyOpenRule = func() safefile.Rule { r := keyNameRule; r.OneLink = false; return r }()
 
 	// stateDirRule is for the state directory of the caller. The caller opens
-	// it, and no rule checked it before, so it gets no owner or mode check.
+	// and checks it. Open applies no owner or mode rule to it.
 	stateDirRule = safefile.Rule{Type: safefile.Dir, Owner: safefile.OwnerAny}
 
 	// keyWriteRule writes a key file. The directory syncs are separate calls
@@ -342,7 +342,8 @@ func (s *Store) removeTemporary(parts []string) {
 		}
 	}
 	if removed {
-		_ = safefile.SyncDir(s.root, rel(parts), cacheDirRule)
+		// This syncs the open directory d, not a path that a swap can change.
+		_ = safefile.SyncFile(d, rel(parts))
 	}
 }
 
@@ -508,9 +509,23 @@ func (s *Store) Store(ctx context.Context, key string, value []byte) error {
 		return wrap(op, err)
 	}
 	if err := safefile.Replace(s.root, name, value, keyWriteRule); err != nil {
-		return wrapAfterDirs(op, err)
+		return s.writeError(op, err, dir, wrapAfterDirs)
 	}
-	return wrapAfterDirs(op, s.syncDirs(dir))
+	return s.writeError(op, s.syncDirs(dir), dir, wrapAfterDirs)
+}
+
+// writeError gives the Error for err of a write or of a directory sync below
+// dir. A link, a type, an owner, a mode or a change refusal of package safefile
+// gives its rule text. Each other error goes through other.
+func (s *Store) writeError(op string, err error, dir []string, other func(string, error) error) error {
+	var se *safefile.Error
+	if errors.As(err, &se) {
+		switch se.Reason {
+		case safefile.ErrSymlink, safefile.ErrType, safefile.ErrOwner, safefile.ErrMode, safefile.ErrChanged:
+			return refusal(op, err, dirTexts, s.root, dirPaths(dir)...)
+		}
+	}
+	return other(op, err)
 }
 
 // wrapAfterDirs is wrap for a call that runs after the check of the directories
@@ -617,7 +632,8 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 	if err := s.root.RemoveAll(rel(parts)); err != nil {
 		return wrap(op, err)
 	}
-	return wrap(op, s.syncDirs(parts[:len(parts)-1]))
+	dir := parts[:len(parts)-1]
+	return s.writeError(op, s.syncDirs(dir), dir, wrap)
 }
 
 // checkedInfo is info. For a key file it also applies the rules of Load: hard

@@ -720,14 +720,14 @@ func TestTS16ListSkipsAChildDirectoryThatADeleteRemovesDuringTheList(t *testing.
 	}
 }
 
-// TestTS16OpenSyncsTheDirectoryWhereItRemovedATemporaryFile counts the
-// directory syncs of Open. The walk syncs three directories. A removed
-// temporary file adds one sync.
+// TestTS16OpenSyncsTheDirectoryWhereItRemovedATemporaryFile counts the syncs
+// of Open. The walk syncs three directories. A removed temporary file adds
+// one sync of the open directory, with the step "sync".
 func TestTS16OpenSyncsTheDirectoryWhereItRemovedATemporaryFile(t *testing.T) {
 	var syncs []string
 	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
-		if step == "dirsync" {
-			syncs = append(syncs, name)
+		if step == "dirsync" || step == "sync" {
+			syncs = append(syncs, step+" "+name)
 		}
 		return nil
 	}})
@@ -737,7 +737,7 @@ func TestTS16OpenSyncsTheDirectoryWhereItRemovedATemporaryFile(t *testing.T) {
 	s, err := Open(state, "acme/cache")
 	mustNil(t, err)
 	s.Close()
-	if want := []string{".", ".", "."}; !slices.Equal(syncs, want) {
+	if want := []string{"dirsync .", "dirsync .", "dirsync ."}; !slices.Equal(syncs, want) {
 		t.Errorf("syncs without a leftover file = %q, want %q", syncs, want)
 	}
 	syncs = nil
@@ -748,7 +748,7 @@ func TestTS16OpenSyncsTheDirectoryWhereItRemovedATemporaryFile(t *testing.T) {
 	mustNil(t, err)
 	s.Close()
 	// The removal syncs the key directory first. The walk syncs three more.
-	if want := []string{"kd", ".", ".", "."}; !slices.Equal(syncs, want) {
+	if want := []string{"sync kd", "dirsync .", "dirsync .", "dirsync ."}; !slices.Equal(syncs, want) {
 		t.Errorf("syncs with a leftover file = %q, want %q", syncs, want)
 	}
 	if n := countTmp(t, cache); n != 0 {
