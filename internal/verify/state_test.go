@@ -1435,6 +1435,32 @@ func TestTS14_StateChangedBeforeRename(t *testing.T) {
 	f.wantEntries(t, "changed", 1)
 }
 
+// T-S-14: a good write runs the directory sync one time, through the DirSync
+// option. The write itself runs no "dirsync" step.
+func TestTS14_DirectorySyncOnce(t *testing.T) {
+	f := newWriteFixture(t, false)
+	dirSyncs := 0
+	st, err := LoadState(f.dir, f.v, StateOptions{DirSync: func(*os.File) error { dirSyncs++; return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var steps []string
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, _ string) error {
+		steps = append(steps, step)
+		return nil
+	}})
+	if got, err := st.Update(checkpointOf(t, f.v, f.next)); got != StateUpdated || err != nil {
+		t.Fatalf("Update: %v, %v", got, err)
+	}
+	if want := []string{"create", "write", "sync", "close", "check", "rename"}; !slices.Equal(steps, want) {
+		t.Errorf("steps %v, want %v", steps, want)
+	}
+	if dirSyncs != 1 {
+		t.Errorf("the DirSync option ran %d times, want 1", dirSyncs)
+	}
+}
+
 // T-S-14: the rename fails, so the new note is not the state: Update gives
 // ErrState and not ErrStateSync. A failed directory sync after the rename gives
 // ErrStateSync with the new note in the file and the object.

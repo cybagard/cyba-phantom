@@ -115,13 +115,12 @@ func DefaultStateDir() (string, error) {
 // Its name is the state file name, ".tmp-", and at least 26 characters in A-Z
 // or 2-7. The name that an older build made is also removed: ".tmp-" and 16
 // lower-case hex digits. No other name is removed. Each entry with such a name
-// is removed: a file, a second link, or an empty directory. A symlink with
-// such a name is removed
-// as a link, and its target stays. The directory is read in batches of
-// leftoverBatch entries. The cleanup is best effort. If a remove fails, the
-// cleanup goes on with the next name. If the read fails, the cleanup stops.
-// In both cases LoadState gives no error. A leftover file does no harm, and
-// it must not stop a verification.
+// is removed: a file, a second link, or an empty directory. A symlink with such
+// a name is removed as a link, and its target stays. The directory is read in
+// batches of leftoverBatch entries. The cleanup is best effort. If a remove
+// fails, the cleanup goes on with the next name. If the read fails, the cleanup
+// stops. In both cases LoadState gives no error. A leftover file does no harm,
+// and it must not stop a verification.
 func LoadState(dir string, v note.Verifier, opts StateOptions) (*State, error) {
 	if opts.LockWait == 0 {
 		opts.LockWait = defaultLockWait
