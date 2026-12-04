@@ -25,9 +25,9 @@ module github.com/cybagard/cyba-phantom
 // not in the release binaries. x/mod must stay at
 // v0.40.0 or later: earlier versions do not check every tile against its
 // parent in tlog.TileHashReader (GO-2026-6179). modernc.org/sqlite
-// v1.63.0 embeds SQLite 3.54.1; a bump names the new embedded SQLite
-// version and its sqlite.org CVE check. The second require block holds
-// the indirect modules.
+// v1.63.0 contains SQLite 3.54.1. The pull request that changes the sqlite
+// version names the new SQLite version and its sqlite.org CVE check. The
+// second require block holds the indirect modules.
 go 1.27.3
 
 require (

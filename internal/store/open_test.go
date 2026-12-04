@@ -432,8 +432,9 @@ func TestTS33OpenRefusesSecureDeleteOff(t *testing.T) {
 	}
 }
 
-// T-S-15: the embedded SQLite is 3.54.1. A driver change that changes it must
-// change this test, and the change must cite the sqlite.org CVE list.
+// T-S-15: the embedded SQLite is 3.54.1. When a new driver version gives a
+// new SQLite version, change this value. The pull request names the
+// sqlite.org CVE check of the new SQLite version.
 func TestTS15SQLiteVersion(t *testing.T) {
 	root, _, _ := newState(t)
 	db := mustOpen(t, root, "events.db")
