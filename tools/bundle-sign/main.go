@@ -69,10 +69,11 @@
 // below the name length limit of the file system. On a file system with a
 // limit of 255 bytes, a name of more than 251 bytes is refused. The same limit
 // applies to the key file name of sign and cosign. keygen prints the public
-// line before it writes the key file. After a failed write, no key file has
-// that public key. For each output, the tool makes the path absolute and
-// cleans it as text before the write. So "x.sig/" and "a/../x.sig" give the
-// file x.sig.
+// line before it writes the key file. A failure before the link leaves no key
+// file. After the link, the key file has the key of the printed line, also
+// when the write then fails. For each output, the tool makes the path absolute
+// and cleans it as text before the write. So "x.sig/" and "a/../x.sig" give
+// the file x.sig.
 // After a crash at the removal of the temporary name, the output file has two
 // links. The bundle loader refuses a signature or archive with two links.
 // Remove "<name>.tmp" to fix it. sign and cosign remove "<key-file>.tmp"
