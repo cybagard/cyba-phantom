@@ -34,6 +34,14 @@ var (
 	keyRule     = safefile.Rule{Type: safefile.Regular, Owner: safefile.OwnerSelf, Exact: 0o600, OneLink: true, MaxSize: maxKeySize}
 	vkeyRule    = safefile.Rule{Type: safefile.Regular, Owner: safefile.OwnerAny, MaxSize: maxKeySize}
 	noteRule    = safefile.Rule{Type: safefile.Regular, Owner: safefile.OwnerAny, MaxSize: maxNoteSize}
+
+	// stateDirRule is the rule of the state directory when a write syncs it. It
+	// has no owner and mode rule, as the caller opens the directory with none.
+	stateDirRule = safefile.Rule{Type: safefile.Dir, Owner: safefile.OwnerAny}
+
+	// newKeyFile is the rule for a new key file and a new public key file. The
+	// write syncs the keys directory.
+	newKeyFile = safefile.WriteRule{Mode: 0o600, Temp: safefile.TempFixed, Dir: keysDirRule}
 )
 
 // ruleText gives the fixed text of a refusal of safefile for a file with the
@@ -104,7 +112,11 @@ func LoadOrCreateSigner(root *os.Root, log *slog.Logger, origin string, signed b
 		_, err := keys.Lstat(keyFile)
 		switch {
 		case err == nil:
-			return loadSigner(keys, log, path, origin)
+			signer, err := loadSigner(keys, log, path, origin)
+			if err == nil {
+				sweepState(root, log)
+			}
+			return signer, err
 		case !errors.Is(err, fs.ErrNotExist):
 			return nil, keyError(path, "cannot be examined")
 		}
@@ -112,7 +124,22 @@ func LoadOrCreateSigner(root *os.Root, log *slog.Logger, origin string, signed b
 	if signed || treeSize > 0 {
 		return nil, keyError(path, "is missing but the log has a signed checkpoint or leaves; no new key is made")
 	}
-	return createSigner(root, log, path, origin)
+	signer, err := createSigner(root, log, path, origin)
+	if err == nil {
+		sweepState(root, log)
+	}
+	return signer, err
+}
+
+// sweepState removes the temporary names of the signer state. A crash or an
+// earlier version can leave a name with one or two suffixes. A failed removal
+// logs one fixed line and does not stop the start.
+func sweepState(root *os.Root, log *slog.Logger) {
+	for _, name := range []string{stateName + ".tmp", stateName + ".tmp.tmp"} {
+		if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			log.Warn("checkpoint signer state temporary file cannot be removed")
+		}
+	}
 }
 
 // keyError names the path and the failed rule, and nothing else.
@@ -164,6 +191,10 @@ func loadSigner(keys *os.Root, log *slog.Logger, path, origin string) (note.Sign
 	if err := keys.Remove(keyFile + ".tmp"); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Warn("checkpoint key temporary file cannot be removed")
 	}
+	// The public key file has no link rule. Its temporary name is a leftover.
+	if err := keys.Remove(vkeyFile + ".tmp"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Warn("checkpoint public key temporary file cannot be removed")
+	}
 	b, err := safefile.ReadFile(keys, keyFile, keyRule)
 	if err != nil {
 		return nil, keyError(path, ruleText(err, keyRule))
@@ -200,11 +231,8 @@ func checkVkey(keys *os.Root, log *slog.Logger, vkey string) {
 	b, err := safefile.ReadFile(keys, vkeyFile, vkeyRule)
 	switch {
 	case missing(err):
-		err = writeNew(keys, vkeyFile, vkey+"\n")
-		if err == nil {
-			err = syncDir(keys, ".")
-		}
-		if err != nil {
+		// The write syncs the keys directory after the link.
+		if err := safefile.CreateNew(keys, vkeyFile, []byte(vkey+"\n"), newKeyFile); err != nil {
 			log.Warn("checkpoint public key file cannot be written")
 		}
 	case err != nil:
@@ -282,14 +310,20 @@ func createSigner(root *os.Root, log *slog.Logger, path, origin string) (note.Si
 	if err := root.MkdirAll(keysDir, 0o700); err != nil {
 		return nil, fmt.Errorf("checkpoint key %s: cannot make the keys directory: %w", path, errnoOf(err))
 	}
-	if err := writeNew(root, keyName, skey); err != nil {
+	// The two files share one sync of the keys directory, after both links.
+	w := newKeyFile
+	w.NoDirSync = true
+	if err := safefile.CreateNew(root, keyName, []byte(skey), w); err != nil {
 		return nil, fmt.Errorf("checkpoint key %s: cannot write the key file: %w", path, err)
 	}
-	if err := writeNew(root, vkeyName, vkey+"\n"); err != nil {
+	if err := safefile.CreateNew(root, vkeyName, []byte(vkey+"\n"), w); err != nil {
 		return nil, fmt.Errorf("checkpoint key %s: cannot write the public key file: %w", path, err)
 	}
-	for _, dir := range []string{keysDir, "."} {
-		if err := syncDir(root, dir); err != nil {
+	for _, d := range []struct {
+		name string
+		rule safefile.Rule
+	}{{keysDir, keysDirRule}, {".", stateDirRule}} {
+		if err := safefile.SyncDir(root, d.name, d.rule); err != nil {
 			return nil, fmt.Errorf("checkpoint key %s: cannot sync the directory: %w", path, err)
 		}
 	}
@@ -305,55 +339,4 @@ func createSigner(root *os.Root, log *slog.Logger, path, origin string) (note.Si
 	}
 	log.Info("checkpoint signing key made", "name", origin, "vkey", vkey)
 	return signer, nil
-}
-
-// beforeLink is a test hook. Production code leaves it nil. A test sets it to
-// run after writeNew has synced the temporary file and before the link. An
-// error from the hook stops writeNew there.
-var beforeLink func() error
-
-// writeNew makes a new file with mode 0600. It writes a temporary file and
-// syncs it. Then it links the final name to the temporary file and removes the
-// temporary name. A crash leaves either no final name or a complete file.
-// link(2) fails if the final name exists, so the call never replaces an entry.
-// Remove deletes a symlink at the temporary name and not its target. A
-// temporary file that an earlier crash left goes away first.
-func writeNew(root *os.Root, name, text string) error {
-	tmp := name + ".tmp"
-	if err := root.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	f, err := root.OpenFile(tmp, createFlags, 0o600)
-	if err != nil {
-		return err
-	}
-	_, err = f.WriteString(text)
-	if err == nil {
-		err = syncFile(f)
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil && beforeLink != nil {
-		err = beforeLink()
-	}
-	if err == nil {
-		err = root.Link(tmp, name)
-	}
-	if rerr := root.Remove(tmp); err == nil {
-		err = rerr
-	}
-	return err
-}
-
-func syncDir(root *os.Root, name string) error {
-	d, err := root.Open(name)
-	if err != nil {
-		return err
-	}
-	err = syncDirFile(d)
-	if cerr := d.Close(); err == nil {
-		err = cerr
-	}
-	return err
 }

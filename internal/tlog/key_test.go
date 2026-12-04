@@ -465,32 +465,31 @@ func TestTS13_FirstStartStateWriteFails(t *testing.T) {
 // At each directory sync, the files of the step have their final names.
 // No temporary name is left: the link or the rename is done.
 func TestTS13_FirstStartSyncsEachFileAndDirectory(t *testing.T) {
-	root, _ := newState(t)
+	root, dir := newState(t)
 	var syncs []string
 	var atFile []syncedText
 	dirSyncs := 0
 	// The final names that the directory must hold at each directory sync.
 	wantNames := [][]string{{keyFile, vkeyFile}, {keysDir}, {stateName, keysDir}}
-	record := func(kind string) func(*os.File) error {
-		return func(f *os.File) error {
-			syncs = append(syncs, kind+" "+filepath.Base(f.Name()))
-			if kind == "file" {
-				atFile = append(atFile, textAtSync(t, f))
-				return realSync(f)
-			}
-			names := namesAtSync(t, f)
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
+		switch step {
+		case "sync":
+			syncs = append(syncs, "file "+name)
+			atFile = append(atFile, textAt(t, stepPath(dir, name)))
+		case "dirsync":
+			syncs = append(syncs, "dir "+name)
+			names := namesIn(t, filepath.Join(dir, name))
 			dirSyncs++
 			if len(wantNames) > 0 {
 				want := wantNames[0]
 				wantNames = wantNames[1:]
 				if !slices.Equal(names, want) {
-					t.Errorf("directory sync %d (%s): names %q, want %q", dirSyncs, filepath.Base(f.Name()), names, want)
+					t.Errorf("directory sync %d (%s): names %q, want %q", dirSyncs, name, names, want)
 				}
 			}
-			return realSync(f)
 		}
-	}
-	setHooks(t, hooks{file: record("file"), dir: record("dir")})
+		return nil
+	}})
 	if _, err := loadWithin(t, root, nil, testOrigin, false, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -503,7 +502,7 @@ func TestTS13_FirstStartSyncsEachFileAndDirectory(t *testing.T) {
 	want := []string{
 		"file checkpoint.key.tmp", "file checkpoint.vkey.tmp",
 		"dir " + keysDir, "dir .",
-		"file checkpoint.state.tmp.tmp", "dir .",
+		"file checkpoint.state.tmp", "dir .",
 	}
 	if !slices.Equal(syncs, want) {
 		t.Errorf("syncs %q, want %q", syncs, want)
@@ -527,17 +526,22 @@ func TestTS13_FirstStartSyncFailures(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			root, dir := newState(t)
-			failNth := func(n int) func(*os.File) error {
-				calls := 0
-				return func(f *os.File) error {
-					calls++
-					if calls == n {
+			var fileCalls, dirCalls int
+			safefiletest.Set(t, safefiletest.Hooks{Step: func(step, _ string) error {
+				switch step {
+				case "sync":
+					fileCalls++
+					if fileCalls == c.failFile {
 						return errors.New("injected")
 					}
-					return realSync(f)
+				case "dirsync":
+					dirCalls++
+					if dirCalls == c.failDir {
+						return errors.New("injected")
+					}
 				}
-			}
-			setHooks(t, hooks{file: failNth(c.failFile), dir: failNth(c.failDir)})
+				return nil
+			}})
 			s, err := loadWithin(t, root, nil, testOrigin, false, 0)
 			if err == nil || s != nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("got signer %v, error %v; want %q", s, err, c.want)
@@ -641,14 +645,224 @@ func keysNames(t *testing.T, dir string) []string {
 	return names
 }
 
+// stepPath gives the path of the temporary file that a Step hook names. The key
+// files are in keys. The notes and cursors are in the spool directory. The
+// signer state is in the state directory dir.
+func stepPath(dir, name string) string {
+	switch {
+	case strings.HasPrefix(name, "checkpoint.key"), strings.HasPrefix(name, "checkpoint.vkey"):
+		return filepath.Join(dir, keysDir, name)
+	case strings.HasPrefix(name, stateName):
+		return filepath.Join(dir, name)
+	}
+	return filepath.Join(dir, spoolDir, name)
+}
+
+// textAt reads the file that a Step hook names at its sync step. The write is
+// done before the sync, so the text must be whole.
+func textAt(t *testing.T, path string) syncedText {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Errorf("file sync: %v", err)
+	}
+	return syncedText{path, string(b)}
+}
+
+// namesIn lists the directory at a directory-sync step. No name of a temporary
+// file can be there: the rename and the link are done.
+func namesIn(t *testing.T, path string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		t.Errorf("directory sync: %v", err)
+	}
+	var names []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), tmpSuffix) {
+			t.Errorf("directory sync of %s: %s is still there", filepath.Base(path), e.Name())
+		}
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+// T-S-13: an in-root symlink replaces keys after the link of the public key
+// and before the directory sync. The sync refuses it and does not follow it.
+// The first start gives an error.
+func TestTS13_KeysSymlinkBeforeDirectorySyncIsRefused(t *testing.T) {
+	root, dir := newState(t)
+	linked, swapped := false, false
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
+		switch {
+		case step == "link" && name == vkeyFile+".tmp":
+			linked = true
+		case step == "remove" && linked && !swapped:
+			swapped = true
+			must(t, os.Rename(filepath.Join(dir, keysDir), filepath.Join(dir, "real")))
+			mustSymlink(t, "real", filepath.Join(dir, keysDir))
+		}
+		return nil
+	}})
+	s, err := loadWithin(t, root, nil, testOrigin, false, 0)
+	if !swapped {
+		t.Fatal("the test hook did not swap the directory")
+	}
+	if err == nil || s != nil || !errors.Is(err, safefile.ErrSymlink) || !errors.Is(err, safefile.ErrDirSync) {
+		t.Fatalf("got signer %v, error %v; want a refused directory sync of a symlink", s, err)
+	}
+}
+
+// T-S-13: a crash stops the key write after the link. The removal of the
+// temporary name does not run. Two links to the key stay. The next load
+// removes the temporary name and loads the key. It also writes the public key.
+func TestTS13_CrashAfterKeyLinkLoadsTheKey(t *testing.T) {
+	root, dir := newState(t)
+	linked, armed := false, true
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
+		switch {
+		case !armed:
+		case step == "link" && name == keyFile+".tmp":
+			linked = true
+		case step == "remove" && linked:
+			return safefiletest.Crash
+		}
+		return nil
+	}})
+	if s, err := loadWithin(t, root, nil, testOrigin, false, 0); !errors.Is(err, safefiletest.Crash) || s != nil {
+		t.Fatalf("got signer %v, error %v; want the crash", s, err)
+	}
+	if names := keysNames(t, dir); !slices.Equal(names, []string{keyFile, keyFile + ".tmp"}) {
+		t.Fatalf("keys has %q; want the key and its temporary name", names)
+	}
+	armed = false
+	s, err := loadWithin(t, root, nil, testOrigin, true, 1)
+	if err != nil || s == nil || s.Name() != testOrigin {
+		t.Fatalf("got signer %v, error %v; want the key to load", s, err)
+	}
+	if names := keysNames(t, dir); !slices.Equal(names, []string{keyFile, vkeyFile}) {
+		t.Errorf("keys has %q; want the key and the public key", names)
+	}
+}
+
+// T-S-13: a start removes each leftover temporary name. The names are the
+// public key and the signer state, with one suffix or two. A first start and a
+// load do the same.
+func TestTS13_StartSweepsLeftoverTemporaryNames(t *testing.T) {
+	leftovers := []string{vkeyName + ".tmp", stateName + ".tmp", stateName + ".tmp.tmp"}
+	for _, first := range []bool{true, false} {
+		name := "load"
+		if first {
+			name = "first start"
+		}
+		t.Run(name, func(t *testing.T) {
+			var root *os.Root
+			var dir string
+			if first {
+				root, dir = firstStartKeysDir(t)
+			} else {
+				root, dir, _ = firstStart(t)
+			}
+			for _, name := range leftovers {
+				must(t, os.WriteFile(filepath.Join(dir, name), []byte("left by a crash"), 0o600))
+			}
+			log, buf := testLogger()
+			size := uint64(1)
+			if first {
+				size = 0
+			}
+			if _, err := loadWithin(t, root, log, testOrigin, !first, size); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range leftovers {
+				if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("%s: %v; want not exist", name, err)
+				}
+			}
+			if strings.Contains(buf.String(), "level=WARN") {
+				t.Errorf("the log has a warning: %s", buf)
+			}
+		})
+	}
+}
+
+// T-S-13: a leftover temporary name of the signer state that Remove cannot
+// remove gives one fixed warning with no path. The start succeeds.
+func TestTS13_StartSweepRemoveWarning(t *testing.T) {
+	root, dir, _ := firstStart(t)
+	stuck := filepath.Join(dir, stateName+".tmp")
+	must(t, os.MkdirAll(filepath.Join(stuck, "x"), 0o700))
+	log, buf := testLogger()
+	if _, err := loadWithin(t, root, log, testOrigin, true, 1); err != nil {
+		t.Fatal(err)
+	}
+	want := "level=WARN msg=\"checkpoint signer state temporary file cannot be removed\"\n"
+	if got := buf.String(); strings.Count(got, "level=WARN") != 1 || !strings.Contains(got, want) || strings.Contains(got, dir) {
+		t.Errorf("the log has no exact warning, or has a path: %s", got)
+	}
+}
+
+// replaceMatrixSteps are the steps of Replace where a test stops the write.
+// Each name is the step name that the Step hook gets.
+var replaceMatrixSteps = []string{"remove", "create", "write", "sync", "close", "rename", "dirsync"}
+
+// crashAt returns a Step hook that stops the write at the first call of step.
+// The hook gives Crash one time. It sets *crashed when it does.
+func crashAt(step string, crashed *bool) func(string, string) error {
+	return func(got, _ string) error {
+		if got == step && !*crashed {
+			*crashed = true
+			return safefiletest.Crash
+		}
+		return nil
+	}
+}
+
+// T-S-38: a crash can stop the signer state write at each step. The final name
+// then holds the old or the new bytes, never a part. The next write and the
+// next start remove the temporary file.
+func TestTS38_SignerStateWriteCrashMatrix(t *testing.T) {
+	const next = "new state bytes"
+	for _, step := range replaceMatrixSteps {
+		for _, again := range []string{"write", "start"} {
+			t.Run(step+"/"+again, func(t *testing.T) {
+				root, dir, _ := firstStart(t)
+				old, err := os.ReadFile(filepath.Join(dir, stateName))
+				must(t, err)
+				crashed := false
+				safefiletest.Set(t, safefiletest.Hooks{Step: crashAt(step, &crashed)})
+				if err := writeState(root, []byte(next)); err == nil || !crashed {
+					t.Fatalf("write: error %v, crashed %v; want the crash", err, crashed)
+				}
+				got, err := os.ReadFile(filepath.Join(dir, stateName))
+				must(t, err)
+				if !bytes.Equal(got, old) && string(got) != next {
+					t.Fatalf("state %q after a crash at %s; want the old or the new bytes", got, step)
+				}
+				if again == "write" {
+					must(t, writeState(root, []byte(next)))
+				} else if _, err := loadWithin(t, root, nil, testOrigin, true, 1); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Lstat(filepath.Join(dir, stateName+".tmp")); !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("temporary file after the %s: %v; want not exist", again, err)
+				}
+			})
+		}
+	}
+}
+
 // T-S-13: a failure after the sync and before the link leaves no final key
 // name. The next first start makes a key, and a reload loads it.
 func TestTS13_CrashBeforeLink(t *testing.T) {
 	root, dir := newState(t)
-	called := false
-	beforeLink = func() error {
+	called, armed := false, true
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
+		if !armed || step != "link" {
+			return nil
+		}
 		called = true
-		tmp, err := os.ReadFile(filepath.Join(dir, keyName+".tmp"))
+		tmp, err := os.ReadFile(filepath.Join(dir, keysDir, keyFile+".tmp"))
 		if err != nil || !strings.HasPrefix(string(tmp), "PRIVATE+KEY+") {
 			t.Errorf("temporary file %q, error %v; want the synced key text", tmp, err)
 		}
@@ -656,8 +870,7 @@ func TestTS13_CrashBeforeLink(t *testing.T) {
 			t.Errorf("final key name: %v; want not exist before the link", err)
 		}
 		return errors.New("injected crash")
-	}
-	t.Cleanup(func() { beforeLink = nil })
+	}})
 	if s, err := loadWithin(t, root, nil, testOrigin, false, 0); err == nil || s != nil {
 		t.Fatalf("got signer %v, error %v; want an error", s, err)
 	}
@@ -667,7 +880,7 @@ func TestTS13_CrashBeforeLink(t *testing.T) {
 	if names := keysNames(t, dir); len(names) != 0 {
 		t.Errorf("keys has %v; want no file after the failure", names)
 	}
-	beforeLink = nil
+	armed = false
 	s1, err := loadWithin(t, root, nil, testOrigin, false, 0)
 	must(t, err)
 	s2, err := loadWithin(t, root, nil, testOrigin, true, 1)
@@ -709,8 +922,12 @@ func TestTS13_LeftoverTemporaryFiles(t *testing.T) {
 func TestTS13_VkeyWriteWarning(t *testing.T) {
 	root, dir, _ := firstStart(t)
 	must(t, os.Remove(filepath.Join(dir, vkeyName)))
-	beforeLink = func() error { return errors.New("injected failure") }
-	t.Cleanup(func() { beforeLink = nil })
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, _ string) error {
+		if step == "link" {
+			return errors.New("injected failure")
+		}
+		return nil
+	}})
 	log, buf := testLogger()
 	if _, err := loadWithin(t, root, log, testOrigin, true, 1); err != nil {
 		t.Fatal(err)
@@ -989,36 +1206,28 @@ func TestTS13_MissingVkeyIsWrittenOnLoad(t *testing.T) {
 func TestTS13_VkeyRewriteSyncsTheKeysDirectory(t *testing.T) {
 	root, dir, _ := firstStart(t)
 	must(t, os.Remove(filepath.Join(dir, vkeyName)))
-	keysInfo, err := os.Stat(filepath.Join(dir, keysDir))
-	must(t, err)
 	var atFile []syncedText
 	var dirs []string
 	var names [][]string
-	setHooks(t, hooks{
-		file: func(f *os.File) error {
-			atFile = append(atFile, textAtSync(t, f))
-			return realSync(f)
-		},
-		dir: func(f *os.File) error {
-			fi, err := f.Stat()
-			must(t, err)
-			kind := "other"
-			if os.SameFile(fi, keysInfo) {
-				kind = keysDir
-			}
-			dirs = append(dirs, kind)
-			names = append(names, namesAtSync(t, f))
-			return realSync(f)
-		},
-	})
-	_, err = LoadOrCreateSigner(root, nil, testOrigin, true, 1)
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
+		switch step {
+		case "sync":
+			atFile = append(atFile, textAt(t, stepPath(dir, name)))
+		case "dirsync":
+			// The write runs in the keys directory, so its name is ".".
+			dirs = append(dirs, name)
+			names = append(names, namesIn(t, filepath.Join(dir, keysDir)))
+		}
+		return nil
+	}})
+	_, err := LoadOrCreateSigner(root, nil, testOrigin, true, 1)
 	must(t, err)
 	if len(atFile) != 1 || filepath.Base(atFile[0].path) != vkeyFile+".tmp" {
 		t.Fatalf("file syncs %+v, want one of the public key temporary file", atFile)
 	}
 	atFile[0].check(t)
-	if !slices.Equal(dirs, []string{keysDir}) {
-		t.Fatalf("directory syncs of %q, want one of %q", dirs, keysDir)
+	if !slices.Equal(dirs, []string{"."}) {
+		t.Fatalf("directory syncs of %q, want one of the keys directory", dirs)
 	}
 	if want := []string{keyFile, vkeyFile}; !slices.Equal(names[0], want) {
 		t.Errorf("names at the directory sync %q, want %q", names[0], want)
