@@ -514,8 +514,8 @@ func (s *Spool) reject(name string) {
 	}
 }
 
-// replace writes name with replaceCrashSafe. The error has the rule and not the
-// cause, which can name a path.
+// replace writes name with replaceCrashSafe. The error has the name and the
+// rule. It does not have the cause.
 func (s *Spool) replace(name, text string) error {
 	if rule, err := replaceCrashSafe(s.root, name, text, spoolWrite); err != nil {
 		return spoolError(name, rule)
