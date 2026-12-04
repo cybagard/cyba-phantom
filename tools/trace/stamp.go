@@ -15,8 +15,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"syscall"
 	"time"
+
+	"github.com/cybagard/cyba-phantom/internal/safefile"
 )
 
 // manifest is spec/manifest.json. File names are keys so json.Marshal
@@ -41,8 +44,9 @@ type dirHash struct {
 // hashDir maps every regular file in dir (except manifest.json) to its
 // SHA-256. It reads dir, the resolved directory. Errors name specDir, the
 // typed argument. Subdirectories are findings: spec/ must be flat. A
-// non-nil error means the directory itself is unreadable.
-func hashDir(dir, specDir string) (dirHash, error) {
+// non-nil error means the directory itself is unreadable. A name in skip is
+// left out, with no finding.
+func hashDir(dir, specDir string, skip ...string) (dirHash, error) {
 	hashes := map[string]string{}
 	flagged := map[string]bool{}
 	var findings []string
@@ -51,6 +55,9 @@ func hashDir(dir, specDir string) (dirHash, error) {
 		return dirHash{}, fmt.Errorf("cannot read spec dir %q%s", specDir, errCause(err))
 	}
 	for _, e := range entries {
+		if slices.Contains(skip, e.Name()) {
+			continue
+		}
 		if e.IsDir() {
 			findings = append(findings, fmt.Sprintf("spec: unexpected subdirectory %s (spec/ must be flat)", printableName(e.Name())))
 			flagged[e.Name()] = true
@@ -85,7 +92,12 @@ func runStamp(specDir string, write bool) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	res, err := hashDir(dir, specDir)
+	// A write removes the leftover temp file of a crash, so it is not stamped.
+	var skip []string
+	if write {
+		skip = append(skip, manifestTemp)
+	}
+	res, err := hashDir(dir, specDir, skip...)
 	if err != nil {
 		return nil, err
 	}
@@ -100,13 +112,12 @@ func runStamp(specDir string, write bool) ([]string, error) {
 			return findings, fmt.Errorf("stamp: %v", err)
 		}
 		// Never write through a symlink: an existing manifest.json must be
-		// a regular file. Write a temp file and rename it into place, so a
-		// symlink swapped in after the check is replaced, not followed.
-		target := filepath.Join(dir, "manifest.json")
-		if fi, err := os.Lstat(target); err == nil && !fi.Mode().IsRegular() {
+		// a regular file. The write renames a synced temp file into place.
+		// A symlink swapped in after the check is replaced, not followed.
+		if fi, err := os.Lstat(filepath.Join(dir, "manifest.json")); err == nil && !fi.Mode().IsRegular() {
 			return findings, fmt.Errorf("stamp: manifest.json is not a regular file")
 		}
-		if err := writeReplace(target, append(out, '\n')); err != nil {
+		if err := writeManifest(dir, append(out, '\n')); err != nil {
 			return findings, fmt.Errorf("stamp: cannot write %s/manifest.json%s", specDir, errCause(err))
 		}
 		return findings, nil
@@ -160,24 +171,20 @@ func errCause(err error) string {
 	return ""
 }
 
-// writeReplace writes data to a temp file in the target's directory, then
-// renames it over target. Rename replaces a symlink; it never follows one.
-func writeReplace(target string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".manifest-*.tmp")
+// manifestTemp is the temp file of the manifest write. The next write removes
+// a leftover one (SEC-44).
+const manifestTemp = "manifest.json.tmp"
+
+// manifestRule is the rule of the manifest write (SEC-44). The write syncs
+// the temp file and the directory. A rename never follows a symlink.
+var manifestRule = safefile.WriteRule{Mode: 0o644, Temp: safefile.TempFixed, Dir: dirRule}
+
+// writeManifest writes data to manifest.json in dir, the resolved spec dir.
+func writeManifest(dir string, data []byte) error {
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name()) // no-op after a successful rename
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o644); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), target)
+	defer root.Close()
+	return safefile.Replace(root, "manifest.json", data, manifestRule)
 }
