@@ -84,6 +84,7 @@ func run(args, env []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "phantom: config is valid")
 		return 0
 	}
+	c.bootCheck, c.runtimeDir = true, envValue(env, runtimeEnv)
 	return serve(cfg, c, stdout, stderr)
 }
 
@@ -102,7 +103,9 @@ func serveOn(sm seams, cfg *config.Config, c content, stdout, stderr io.Writer) 
 	defer stop()
 	hup := notifyReload()
 	defer signal.Stop(hup)
-	p, d := sm.serveSetup(paramsOf(cfg))
+	p := paramsOf(cfg)
+	p.BootCheck, p.RuntimeDir = c.bootCheck, c.runtimeDir
+	p, d := sm.serveSetup(p)
 	return serveWith(ctx, serveArgs{seams: sm, stop: stop, hup: hup, cfg: cfg, c: c, p: p, d: d, stdout: stdout, stderr: stderr})
 }
 
@@ -226,9 +229,14 @@ func checkContent(cfg *config.Config, now time.Time, stderr io.Writer) (c conten
 // roots is nil without acme.ca_root.
 // static has one entry for each tls.certs entry that parsed.
 // When checkContent returns ok, all entries parsed.
+// run also sets bootCheck and runtimeDir from its environment (SEC-44).
+// bootCheck turns on the check for a sync fault of the same boot.
+// runtimeDir is the value of RUNTIME_DIRECTORY.
 type content struct {
-	roots  *listener.ACMERoots
-	static []listener.StaticEntry
+	roots      *listener.ACMERoots
+	static     []listener.StaticEntry
+	bootCheck  bool
+	runtimeDir string
 }
 
 // loadWith is the one load function of both modes. A test replaces it to see the Net.

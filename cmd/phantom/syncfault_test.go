@@ -1,0 +1,361 @@
+package main
+
+import (
+	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/cybagard/cyba-phantom/internal/config"
+	"github.com/cybagard/cyba-phantom/internal/safefile/safefiletest"
+	"github.com/cybagard/cyba-phantom/internal/tlog"
+)
+
+const (
+	bootNow   = "11111111-2222-3333-4444-555555555555"
+	bootEarly = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+)
+
+// faultRig is a start with a runtime directory and a boot id.
+type faultRig struct {
+	runtime string
+	o       opens
+	log     *syncBuf
+}
+
+func newFaultRig(t *testing.T) *faultRig {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return &faultRig{runtime: dir, log: &syncBuf{}}
+}
+
+func (r *faultRig) file() string { return filepath.Join(r.runtime, faultName) }
+
+// start runs start with the state directory of p and the boot id boot. It
+// returns the refusal line of the store part.
+func (r *faultRig) start(t *testing.T, p startParams, boot string, d startDeps) (line string) {
+	t.Helper()
+	p.BootCheck, p.RuntimeDir = true, r.runtime
+	d.bootID = func() (string, error) { return boot, nil }
+	s, _ := launchLog(t, p, d, slog.New(slog.NewTextHandler(r.log, nil)))
+	return s.refusal()
+}
+
+// text returns the fault file, or "" if there is none.
+func (r *faultRig) text() string {
+	b, _ := os.ReadFile(r.file())
+	return string(b)
+}
+
+// failSteps fails each safefile step that fail selects. The test sets fail
+// after the setup.
+type failSteps struct {
+	mu   sync.Mutex
+	fail func(step, name string) bool
+}
+
+func hookSteps(t *testing.T) *failSteps {
+	t.Helper()
+	f := &failSteps{}
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.fail != nil && f.fail(step, name) {
+			return errors.New("injected")
+		}
+		return nil
+	}})
+	return f
+}
+
+func (f *failSteps) set(fail func(step, name string) bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fail = fail
+}
+
+// T-S-38: a failed fsync of the log writes the fault file with the boot id.
+// A start in the same boot refuses with the fixed line and opens no log. A
+// start after a reboot works and removes the file.
+func TestTS38_FailedSyncRefusesTheNextStartOfTheSameBoot(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		fail func(step, name string) bool
+	}{
+		{"log directory", func(step, name string) bool { return step == "dirsync" && name == "tlog" }},
+		{"tree head", func(step, name string) bool { return step == "sync" && name == "head.tmp" }},
+		{"key file", func(step, name string) bool { return step == "sync" && name == "checkpoint.key.tmp" }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newFaultRig(t)
+			p := testParams(t, "events.db")
+			h := hookSteps(t)
+			h.set(c.fail)
+			if line := r.start(t, p, bootNow, r.o.deps()); line != "" {
+				t.Fatalf("the first start refused with %q", line)
+			}
+			if got := r.text(); got != bootNow+"\n" {
+				t.Fatalf("fault file %q, want the boot id", got)
+			}
+			h.set(nil)
+			var second opens
+			line := r.start(t, p, bootNow, second.deps())
+			if line != lineRestart || second.log != 0 || second.store != 0 {
+				t.Errorf("second start: line %q, log opens %d, store opens %d; want %q, 0, 0", line, second.log, second.store, lineRestart)
+			}
+			if strings.Contains(line, r.runtime) {
+				t.Errorf("the line %q has the path", line)
+			}
+			var third opens
+			if line := r.start(t, testParams(t, "events.db"), bootEarly, third.deps()); line != "" || third.log != 1 {
+				t.Errorf("start after a reboot: line %q, log opens %d; want none, 1", line, third.log)
+			}
+			if _, err := os.Lstat(r.file()); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the fault file stays after a reboot: %v", err)
+			}
+		})
+	}
+}
+
+// T-S-38: a failed write or rename of the log writes no fault file.
+func TestTS38_OtherFailedStepWritesNoFaultFile(t *testing.T) {
+	for _, st := range []string{"write", "rename"} {
+		t.Run(st, func(t *testing.T) {
+			r := newFaultRig(t)
+			hookSteps(t).set(func(step, name string) bool { return step == st && name == "head.tmp" })
+			r.start(t, testParams(t, "events.db"), bootNow, r.o.deps())
+			if got := r.text(); got != "" {
+				t.Errorf("fault file %q, want none", got)
+			}
+		})
+	}
+}
+
+// T-S-38: a fault file of an earlier boot is removed and the start works.
+func TestTS38_FileOfAnEarlierBootIsRemoved(t *testing.T) {
+	r := newFaultRig(t)
+	if err := os.WriteFile(r.file(), []byte(bootEarly+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if line := r.start(t, testParams(t, "events.db"), bootNow, r.o.deps()); line != "" || r.o.log != 1 {
+		t.Fatalf("line %q, log opens %d; want none, 1", line, r.o.log)
+	}
+	if got := r.text(); got != "" {
+		t.Errorf("fault file %q, want none", got)
+	}
+	if !strings.Contains(r.log.String(), "sync fault file of an earlier boot removed") {
+		t.Errorf("no info line in %q", r.log.String())
+	}
+}
+
+// T-S-38: a start with no fault file works.
+func TestTS38_NoFileStarts(t *testing.T) {
+	r := newFaultRig(t)
+	if line := r.start(t, testParams(t, "events.db"), bootNow, r.o.deps()); line != "" || r.o.log != 1 {
+		t.Fatalf("line %q, log opens %d; want none, 1", line, r.o.log)
+	}
+}
+
+// T-S-38: a fault file that is not one boot id, a link, or not a regular file
+// refuses the start. The start opens no log.
+func TestTS38_BadFaultFileRefuses(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		make func(t *testing.T, r *faultRig)
+	}{
+		{"not an id", func(t *testing.T, r *faultRig) { writeFault(t, r, "not a boot id\n") }},
+		{"no newline", func(t *testing.T, r *faultRig) { writeFault(t, r, bootEarly) }},
+		{"two lines", func(t *testing.T, r *faultRig) { writeFault(t, r, bootEarly+"\n"+bootNow+"\n") }},
+		{"empty", func(t *testing.T, r *faultRig) { writeFault(t, r, "") }},
+		{"too long", func(t *testing.T, r *faultRig) { writeFault(t, r, strings.Repeat("a", 4096)) }},
+		{"mode", func(t *testing.T, r *faultRig) {
+			writeFault(t, r, bootEarly+"\n")
+			if err := os.Chmod(r.file(), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"link", func(t *testing.T, r *faultRig) {
+			target := filepath.Join(r.runtime, "target")
+			if err := os.WriteFile(target, []byte(bootEarly+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, r.file()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"directory", func(t *testing.T, r *faultRig) {
+			if err := os.Mkdir(r.file(), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newFaultRig(t)
+			c.make(t, r)
+			line := r.start(t, testParams(t, "events.db"), bootNow, r.o.deps())
+			if line != lineRestart || r.o.log != 0 || r.o.store != 0 {
+				t.Errorf("line %q, log opens %d, store opens %d; want %q, 0, 0", line, r.o.log, r.o.store, lineRestart)
+			}
+		})
+	}
+}
+
+func writeFault(t *testing.T, r *faultRig, text string) {
+	t.Helper()
+	if err := os.WriteFile(r.file(), []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// T-S-38: a boot id that the host cannot give refuses the start.
+func TestTS38_UnreadableBootIDRefuses(t *testing.T) {
+	for name, boot := range map[string]func() (string, error){
+		"error":     func() (string, error) { return "", errors.New("no boot id") },
+		"empty":     func() (string, error) { return "", nil },
+		"malformed": func() (string, error) { return "boot", nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newFaultRig(t)
+			p := testParams(t, "events.db")
+			p.BootCheck, p.RuntimeDir = true, r.runtime
+			d := r.o.deps()
+			d.bootID = boot
+			s, _ := launchLog(t, p, d, slog.New(slog.DiscardHandler))
+			if line := s.refusal(); line != lineRestart || r.o.log != 0 {
+				t.Errorf("line %q, log opens %d; want %q, 0", line, r.o.log, lineRestart)
+			}
+		})
+	}
+}
+
+// T-S-38: a runtime directory that is not one absolute path, or that does not
+// open, refuses the start.
+func TestTS38_BadRuntimeDirectoryRefuses(t *testing.T) {
+	r := newFaultRig(t)
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(r.runtime, link); err != nil {
+		t.Fatal(err)
+	}
+	for name, dir := range map[string]string{
+		"relative":  "run/phantom",
+		"two paths": r.runtime + ":" + r.runtime,
+		"not clean": r.runtime + "/../" + filepath.Base(r.runtime),
+		"missing":   filepath.Join(r.runtime, "missing"),
+		"link":      link,
+		"root":      "/",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var o opens
+			p := testParams(t, "events.db")
+			p.BootCheck, p.RuntimeDir = true, dir
+			d := o.deps()
+			d.bootID = func() (string, error) { return bootNow, nil }
+			s, _ := launchLog(t, p, d, slog.New(slog.DiscardHandler))
+			if line := s.refusal(); line != lineRuntime || o.log != 0 {
+				t.Errorf("line %q, log opens %d; want %q, 0", line, o.log, lineRuntime)
+			}
+		})
+	}
+}
+
+// T-S-38: with no runtime directory the start works, with one warning line.
+func TestTS38_NoRuntimeDirectoryStartsWithAWarning(t *testing.T) {
+	r := newFaultRig(t)
+	p := testParams(t, "events.db")
+	p.BootCheck = true
+	var bootCalls int
+	d := r.o.deps()
+	d.bootID = func() (string, error) { bootCalls++; return bootNow, nil }
+	s, _ := launchLog(t, p, d, slog.New(slog.NewTextHandler(r.log, nil)))
+	if line := s.refusal(); line != "" || r.o.log != 1 || bootCalls != 0 {
+		t.Fatalf("line %q, log opens %d, boot id reads %d; want none, 1, 0", line, r.o.log, bootCalls)
+	}
+	if n := strings.Count(r.log.String(), "the runtime directory is not set"); n != 1 {
+		t.Errorf("%d warning lines in %q, want 1", n, r.log.String())
+	}
+}
+
+// T-S-38: more than one report writes the fault file one time.
+func TestTS38_ManyReportsWriteTheFileOnce(t *testing.T) {
+	r := newFaultRig(t)
+	renames := 0
+	hookSteps(t).set(func(step, name string) bool {
+		if step == "rename" && strings.HasPrefix(name, faultName) {
+			renames++
+		}
+		return false
+	})
+	d := r.o.deps()
+	d.openLog = func(_ *os.Root, _ string, report func()) (*tlog.Log, error) {
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(report)
+		}
+		wg.Wait()
+		return nil, errors.New("refused")
+	}
+	r.start(t, testParams(t, "events.db"), bootNow, d)
+	if renames != 1 {
+		t.Errorf("%d writes of the fault file, want 1", renames)
+	}
+	if got := r.text(); got != bootNow+"\n" {
+		t.Errorf("fault file %q, want the boot id", got)
+	}
+}
+
+// T-S-38: a failed write of the fault file gives one log line with no path,
+// and the start goes on.
+func TestTS38_FailedFaultWriteIsLoggedOnce(t *testing.T) {
+	r := newFaultRig(t)
+	hookSteps(t).set(func(step, name string) bool { return step == "sync" && strings.HasPrefix(name, faultName) })
+	d := r.o.deps()
+	d.openLog = func(_ *os.Root, _ string, report func()) (*tlog.Log, error) {
+		report()
+		report()
+		return nil, errors.New("refused")
+	}
+	r.start(t, testParams(t, "events.db"), bootNow, d)
+	got := r.log.String()
+	if n := strings.Count(got, "sync fault file cannot be written"); n != 1 || strings.Contains(got, r.runtime) {
+		t.Errorf("%d error lines, path in log %v: %q; want 1, false", n, strings.Contains(got, r.runtime), got)
+	}
+	if got := r.text(); got != "" {
+		t.Errorf("fault file %q, want none", got)
+	}
+}
+
+// T-S-38: run gives serve the value of RUNTIME_DIRECTORY and turns the boot
+// check on.
+func TestTS38_RunPassesTheRuntimeDirectory(t *testing.T) {
+	for name, c := range map[string]struct{ env, want string }{
+		"set":   {"RUNTIME_DIRECTORY=/run/phantom", "/run/phantom"},
+		"empty": {"RUNTIME_DIRECTORY=", ""},
+		"unset": {"OTHER=1", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var got content
+			old := serve
+			t.Cleanup(func() { serve = old })
+			serve = func(_ *config.Config, c content, _, _ io.Writer) int { got = c; return 0 }
+			var o, e strings.Builder
+			args := []string{writeFile(t, contentBody(t, ""))}
+			env := []string{"CKPT_TOKEN=" + strings.Repeat("t", 32), c.env}
+			if code := run(args, env, &o, &e); code != 0 {
+				t.Fatalf("exit %d, stderr %q", code, e.String())
+			}
+			if !got.bootCheck || got.runtimeDir != c.want {
+				t.Errorf("serve got check %v, directory %q; want true, %q", got.bootCheck, got.runtimeDir, c.want)
+			}
+		})
+	}
+}

@@ -661,9 +661,9 @@ func TestTI03_StartAndStopOrder(t *testing.T) {
 	bound := func() bool { return https.isBound() && plain.isBound() }
 	var q *event.Queue
 	d := depsWithQueue(&q)
-	d.openLog = func(r *os.Root, dir string) (*tlog.Log, error) {
+	d.openLog = func(r *os.Root, dir string, report func()) (*tlog.Log, error) {
 		note(fmt.Sprint("store bound=", bound()))
-		return tlog.OpenLog(r, dir)
+		return realDeps.openLog(r, dir, report)
 	}
 	sm := seamsOf(t)
 	sm.startACME = func(ctx context.Context, a *listener.ACME) error {

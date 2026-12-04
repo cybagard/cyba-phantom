@@ -39,12 +39,21 @@ type startParams struct {
 	// The days are store.retention_days.{ip,raw,events}.
 	IPDays, RawDays, EventsDays int
 	MaxBytes                    int64 // store.max_bytes
+
+	// BootCheck turns on the check for a sync fault of the same boot (SEC-44).
+	// RuntimeDir is the runtime directory. Empty means that the host gave none:
+	// start then writes one warning and does not check.
+	BootCheck  bool
+	RuntimeDir string
 }
 
 // startDeps holds the parts that a test replaces. A test counts the calls that
 // open the log and the store, or looks at the sink.
 type startDeps struct {
-	openLog   func(*os.Root, string) (*tlog.Log, error)
+	// openLog opens the log. It gets the function that tlog calls after a
+	// failed fsync, or nil.
+	openLog   func(*os.Root, string, func()) (*tlog.Log, error)
+	bootID    func() (string, error) // the boot id of the host
 	openStore func(*os.Root, string, store.Options) (*sql.DB, error)
 	migrate   func(*sql.DB, string) error
 	newWriter func(*sql.DB, *event.Queue, bool, *slog.Logger,
@@ -68,7 +77,10 @@ type startDeps struct {
 }
 
 var realDeps = startDeps{
-	openLog:         tlog.OpenLog,
+	openLog: func(r *os.Root, dir string, report func()) (*tlog.Log, error) {
+		return tlog.OpenLog(r, dir, tlog.WithSyncFault(report))
+	},
+	bootID:          func() (string, error) { return sensortime.DefaultSource().BootID() },
 	openStore:       store.Open,
 	migrate:         store.Migrate,
 	newWriter:       store.NewWriterWithDayKey,
@@ -142,12 +154,17 @@ type storePart struct {
 	sched     sync.WaitGroup
 	capErr    error // the schedule refused the cap, so it did not start
 	clockErr  error // the sensor time did not start, so the writer did not run
+
+	bootLine string     // the boot check refused the start: its fixed line
+	fault    *bootFault // writes the fault file; nil without a boot check
 }
 
 // refusal gives the fixed stderr line of a refused start, or "" when the start
 // works. After a refusal, serve closes the listeners and stops.
 func (s *storePart) refusal() string {
 	switch {
+	case s.bootLine != "":
+		return s.bootLine
 	case s.clockErr != nil:
 		return "phantom: sensor time does not start"
 	case s.capErr != nil:
@@ -186,9 +203,14 @@ func start(p startParams, q *event.Queue, d startDeps, lg *slog.Logger) *storePa
 	s := &storePart{q: q, dk: session.NewDayKey(), cancel: func() {}, stopSched: func() {}}
 	var run func(context.Context) // the retention run, or nil
 	var err error
-	if s.root, err = os.OpenRoot(p.Root); err != nil {
+	// The boot check runs before the first call of tlog. OpenLog calls fsync
+	// on the directories again. A refused start opens no file or key.
+	s.checkBoot(p, d, lg)
+	if s.bootLine != "" {
+		lg.Debug("start refused by the boot check")
+	} else if s.root, err = os.OpenRoot(p.Root); err != nil {
 		lg.Error("state directory does not open", "error", err)
-	} else if s.log, err = d.openLog(s.root, p.TlogDir); err != nil {
+	} else if s.log, err = d.openLog(s.root, p.TlogDir, s.faultReport()); err != nil {
 		lg.Error("log does not open", "error", err)
 		s.log = nil
 	} else if s.db, err = s.openDB(p, d); err != nil {
@@ -341,7 +363,8 @@ func (s *storePart) startCheckpointer(p startParams, d startDeps, lg *slog.Logge
 		return err
 	}
 	size, _ := s.log.Head()
-	signer, err := tlog.LoadOrCreateSigner(s.root, lg, p.Origin, exists || signed, uint64(size))
+	signer, err := tlog.LoadOrCreateSigner(s.root, lg, p.Origin, exists || signed, uint64(size),
+		tlog.WithSyncFault(s.faultReport()))
 	if err != nil {
 		return err
 	}
@@ -402,5 +425,8 @@ func (s *storePart) Stop() {
 	}
 	if s.root != nil {
 		s.root.Close()
+	}
+	if s.fault != nil {
+		s.fault.dir.Close()
 	}
 }

@@ -181,6 +181,9 @@ type Store struct {
 	// the Store clears it. This includes syncBatch, unlinkDropped, and the
 	// delete of a tile that the head covers. A failed head write clears it too.
 	synced map[string]bool
+
+	// report is the function of WithSyncFault, or nil. Only Open sets it.
+	report func()
 }
 
 // Open opens the log directory dir below the state directory. The path dir is
@@ -224,13 +227,14 @@ type Store struct {
 // pass. If a check or one of these fsync calls fails, Open returns an error
 // and deletes no file. A delete can fail, or the fsync after the deletes can
 // fail. Then Open returns an error, and some files can be deleted.
-func Open(state *os.Root, dir string) (*Store, error) {
+func Open(state *os.Root, dir string, opts ...Option) (*Store, error) {
+	report := reportOf(opts)
 	sub, err := state.OpenRoot(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		if err = state.MkdirAll(dir, dirMode); err != nil {
 			return nil, newError("tlog directory", ruleWrite)
 		}
-		if err = syncDirs(state, dir); err != nil {
+		if err = syncDirs(state, dir, report); err != nil {
 			return nil, newError(syncName(err, dir), syncRule(err))
 		}
 		sub, err = state.OpenRoot(dir)
@@ -249,11 +253,11 @@ func Open(state *os.Root, dir string) (*Store, error) {
 	// A write before a crash can rename the tree head and then fail the fsync of
 	// the directory. Make the tree head durable now. Do it before load, so that
 	// a refusal or a failed fsync here deletes and writes nothing.
-	if err := syncDirs(state, dir); err != nil {
+	if err := syncDirs(state, dir, report); err != nil {
 		sub.Close()
 		return nil, newError(syncName(err, dir), syncRule(err))
 	}
-	s := &Store{dir: sub, head: tlog.Tree{Hash: emptyRoot}, written: map[tlog.Tile]int{}}
+	s := &Store{dir: sub, head: tlog.Tree{Hash: emptyRoot}, written: map[tlog.Tile]int{}, report: report}
 	if err := s.load(); err != nil {
 		sub.Close()
 		return nil, err
@@ -451,7 +455,7 @@ func (s *Store) syncAll(dirs []string) error {
 	done := map[string]bool{}
 	for _, dir := range slices.Compact(dirs) {
 		for d := dir; !done[d]; d = path.Dir(d) {
-			if err := syncOneDir(s.dir, d); err != nil {
+			if err := syncOneDir(s.dir, d, s.report); err != nil {
 				return newError(dirName(err, d), syncRule(err))
 			}
 			done[d] = true
@@ -640,7 +644,7 @@ func (s *Store) syncBatch() error {
 	done := map[string]bool{}
 	for _, dir := range slices.Sorted(maps.Keys(s.dirty)) {
 		for d := dir; !done[d]; d = path.Dir(d) {
-			if err := syncOneDir(s.dir, d); err != nil {
+			if err := syncOneDir(s.dir, d, s.report); err != nil {
 				s.synced = nil
 				return newError(dirName(err, d), syncRule(err))
 			}
@@ -688,7 +692,7 @@ func (s *Store) unlinkDropped() error {
 	}
 	slices.Sort(dirs)
 	for _, dir := range slices.Compact(dirs) {
-		if err := syncOneDir(s.dir, dir); err != nil {
+		if err := syncOneDir(s.dir, dir, s.report); err != nil {
 			s.synced = nil
 			return newError(dirName(err, dir), syncRule(err))
 		}
@@ -1346,6 +1350,7 @@ func (s *Store) writeFile(name string, data []byte) error {
 		return err
 	}
 	if err := safefile.Replace(s.dir, name, data, writeRule); err != nil {
+		reportSync(s.report, err)
 		return err
 	}
 	if name != headName {
@@ -1353,13 +1358,13 @@ func (s *Store) writeFile(name string, data []byte) error {
 		s.markDirty(dir)
 		return nil
 	}
-	return syncDirs(s.dir, dir)
+	return syncDirs(s.dir, dir, s.report)
 }
 
 // syncDirs calls fsync on dir and on each parent of dir up to the root r.
-func syncDirs(r *os.Root, dir string) error {
+func syncDirs(r *os.Root, dir string, report func()) error {
 	for {
-		if err := syncOneDir(r, dir); err != nil || dir == "." {
+		if err := syncOneDir(r, dir, report); err != nil || dir == "." {
 			return err
 		}
 		dir = path.Dir(dir)
@@ -1368,12 +1373,14 @@ func syncDirs(r *os.Root, dir string) error {
 
 // syncOneDir calls fsync on dir only, with safefile.SyncDir. Each error
 // matches safefile.ErrMayBeRenamed. A refusal of a directory part has the name
-// of that part and the reason that syncRule knows.
-func syncOneDir(r *os.Root, dir string) error {
+// of that part and the reason that syncRule knows. A failed fsync goes to
+// report (SEC-44).
+func syncOneDir(r *os.Root, dir string, report func()) error {
 	err := safefile.SyncDir(r, dir, dirRule)
 	if err == nil {
 		return nil
 	}
+	reportSync(report, err)
 	if !errors.As(err, new(*safefile.Error)) {
 		return err // a sync or close error: the caller names the directory
 	}

@@ -58,7 +58,10 @@ type opens struct{ log, store, migrate int }
 
 func (o *opens) deps() startDeps {
 	d := realDeps
-	d.openLog = func(r *os.Root, dir string) (*tlog.Log, error) { o.log++; return tlog.OpenLog(r, dir) }
+	d.openLog = func(r *os.Root, dir string, report func()) (*tlog.Log, error) {
+		o.log++
+		return realDeps.openLog(r, dir, report)
+	}
 	d.openStore = func(r *os.Root, p string, opt store.Options) (*sql.DB, error) {
 		o.store++
 		return store.Open(r, p, opt)
@@ -188,7 +191,7 @@ func TestTU18_StoreRefused(t *testing.T) {
 func TestTU18_LogRefused(t *testing.T) {
 	var o opens
 	d := o.deps()
-	d.openLog = func(*os.Root, string) (*tlog.Log, error) { o.log++; return nil, errors.New("refused") }
+	d.openLog = func(*os.Root, string, func()) (*tlog.Log, error) { o.log++; return nil, errors.New("refused") }
 	p := testParams(t, "events.db")
 	s, _ := launch(t, p, d)
 	if s.Healthy() || s.TlogHealthy() || s.writer != nil {
