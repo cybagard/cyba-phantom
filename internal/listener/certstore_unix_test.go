@@ -379,8 +379,8 @@ func otherDirInPlaceOfKd(t *testing.T, cache string) {
 	mustNil(t, os.Rename(filepath.Join(cache, "other"), filepath.Join(cache, "kd")))
 }
 
-// Each refusal of the sync of a directory gives the text of its own rule, in
-// Store and in Delete, with no path in the text.
+// Each refusal at the directory sync gives its own rule text in Store and in
+// Delete. The text has no path.
 func TestTS16StoreAndDeleteGiveTheRuleOfTheRefusalAtTheDirectorySync(t *testing.T) {
 	for _, tc := range syncRefusals {
 		for _, op := range []string{"store", "delete"} {
@@ -454,7 +454,7 @@ func TestTS16StoreAndDeleteGiveTheirOwnRuleWhenTheKeyDirectoryIsGoneAtTheDirecto
 func TestTS16StoreGivesTheRuleOfTheRefusalAtTheWrite(t *testing.T) {
 	cases := []struct {
 		name, rule string
-		afterCheck bool // swap between the check and the open, not before the check
+		afterCheck bool // swap after the check, not before it
 		swap       func(t *testing.T, cache string)
 	}{
 		{"file in place of the directory", ruleNotDir, false, fileInPlaceOfKd},
