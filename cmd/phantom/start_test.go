@@ -949,6 +949,19 @@ func TestTU18_SameKey(t *testing.T) {
 // closes it.
 func storeWithCheckpointRow(t *testing.T, p startParams) {
 	t.Helper()
+	storeWithRow(t, p, "INSERT INTO checkpoint (tree_size, root_hash, signed_note, created_at) VALUES (1, zeroblob(32), 'n', 1)")
+}
+
+// storeWithEvidenceRow makes the store of p with one event row that has a
+// leaf index, and closes it.
+func storeWithEvidenceRow(t *testing.T, p startParams) {
+	t.Helper()
+	storeWithRow(t, p, "INSERT INTO event (ts, kind, hash, leaf_index) VALUES (1, 'callback', zeroblob(32), 0)")
+}
+
+// storeWithRow makes the store of p, runs the statement stmt, and closes it.
+func storeWithRow(t *testing.T, p startParams, stmt string) {
+	t.Helper()
 	r, err := os.OpenRoot(p.Root)
 	if err != nil {
 		t.Fatal(err)
@@ -962,7 +975,7 @@ func storeWithCheckpointRow(t *testing.T, p startParams) {
 	if err := store.Migrate(db, p.Origin); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec("INSERT INTO checkpoint (tree_size, root_hash, signed_note, created_at) VALUES (1, zeroblob(32), 'n', 1)"); err != nil {
+	if _, err := db.Exec(stmt); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -970,7 +983,10 @@ func storeWithCheckpointRow(t *testing.T, p startParams) {
 // TestTS13_NoKeyOverRows checks a start with keys/, checkpoint.state and tlog/
 // removed. A store with a checkpoint row gives no new key, no signer state and
 // no checkpointer. A spool with an entry does the same (T-S-13, SEC-16). A
-// store that exists and does not open also gives no key. A store path that
+// store with an event row that has a leaf index does the same. A query of
+// that row that fails gives no key, and start returns. A store with rows that
+// have no leaf index still makes a key. A store that exists and does not open
+// also gives no key. A store path that
 // cannot be examined gives no key and names that cause. A spool that start
 // cannot read does the same. A spool that is a FIFO or a symlink gives no key,
 // and start returns. The empty store with no spool entry still makes a key
@@ -990,7 +1006,7 @@ func TestTS13_NoKeyOverRows(t *testing.T) {
 	}{
 		{name: "checkpoint row", writerRuns: true, prep: storeWithCheckpointRow},
 		{name: "store path cannot be examined", storePath: "x/events.db",
-			wantLog: "store path cannot be examined", notLog: "signed checkpoint",
+			wantLog: "store path cannot be examined", notLog: "earlier key",
 			prep: func(t *testing.T, p startParams) {
 				// x is a file, so the Lstat of x/events.db gives ENOTDIR.
 				if err := os.WriteFile(filepath.Join(p.Root, "x"), nil, 0o600); err != nil {
@@ -1012,6 +1028,23 @@ func TestTS13_NoKeyOverRows(t *testing.T) {
 					}
 					_, *hookErr = db.Exec("DROP TABLE checkpoint")
 					return *hookErr
+				}
+			}},
+		{name: "evidence row only", prep: storeWithEvidenceRow,
+			wantLog: "no new key is made"},
+		{name: "evidence row query fails", opens: true, wantLog: "no such table: event",
+			// The clock and the writer read the event table at their start.
+			// So the hook drops it later, in the schedule step.
+			deps: func(d *startDeps, hookErr *error) {
+				var db *sql.DB
+				newWriter := d.newWriter
+				d.newWriter = func(h *sql.DB, q *event.Queue, bp bool, lg *slog.Logger, r store.Recovery, dk *session.DayKey) *store.Writer {
+					db = h
+					return newWriter(h, q, bp, lg, r, dk)
+				}
+				d.schedule = func(*store.Writer, startParams, *slog.Logger) (func(context.Context), error) {
+					_, *hookErr = db.Exec("DROP TABLE event")
+					return nil, nil
 				}
 			}},
 		{name: "spool entry", prep: func(t *testing.T, p startParams) {
@@ -1053,6 +1086,11 @@ func TestTS13_NoKeyOverRows(t *testing.T) {
 			// The cleanup of the temporary directory needs the mode back.
 			t.Cleanup(func() { os.Chmod(dir, 0o700) })
 		}},
+		{name: "rows with no leaf index only", wantKey: true, prep: func(t *testing.T, p startParams) {
+			for _, k := range []string{"request", "refused", "beacon"} {
+				storeWithRow(t, p, "INSERT INTO event (ts, kind) VALUES (1, '"+k+"')")
+			}
+		}},
 		{name: "empty store, no spool", wantKey: true},
 		{name: "empty store, empty spool directory", wantKey: true, prep: func(t *testing.T, p startParams) {
 			if err := os.Mkdir(filepath.Join(p.Root, tlog.SpoolDirName), 0o700); err != nil {
@@ -1084,7 +1122,7 @@ func TestTS13_NoKeyOverRows(t *testing.T) {
 			}
 			// A FIFO in the spool path must not block start.
 			done := make(chan *storePart, 1)
-			var buf bytes.Buffer
+			var buf syncBuf // the retention run also writes the log
 			go func() { done <- start(p, q, d, slog.New(slog.NewTextHandler(&buf, nil))) }()
 			var s *storePart
 			select {
@@ -1127,6 +1165,54 @@ func TestTS13_NoKeyOverRows(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestTS13_NoKeyAfterEvidenceWithoutCheckpoint runs a first start that signs no
+// checkpoint and writes one callback event. After a stop, it removes the key
+// files, the log and the signer state. The second start makes no key, no
+// public key file and no checkpointer. Its log has the refusal (T-S-13,
+// SEC-16).
+func TestTS13_NoKeyAfterEvidenceWithoutCheckpoint(t *testing.T) {
+	p := testParams(t, "events.db")
+	q, err := event.NewQueue(8, event.NewCounters())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This test stops the first start itself, so it has no cleanup for it.
+	s := start(p, q, realDeps, slog.New(slog.DiscardHandler))
+	testutil.WaitFor(t, s.Healthy, 10*time.Second)
+	put(t, q, event.KindCallback, 1)
+	count := func(query string) (n int) {
+		if err := s.db.QueryRow(query).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	testutil.WaitFor(t, func() bool {
+		return count("SELECT count(*) FROM event WHERE leaf_index IS NOT NULL") == 1
+	}, 10*time.Second)
+	if n := count("SELECT count(*) FROM checkpoint"); n != 0 {
+		t.Fatalf("%d checkpoint rows after the first start; want 0", n)
+	}
+	s.Stop()
+	for _, name := range []string{p.TlogDir, "keys", "checkpoint.state", tlog.SpoolDirName} {
+		if err := os.RemoveAll(filepath.Join(p.Root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf syncBuf
+	s2, _ := launchLog(t, p, realDeps, slog.New(slog.NewTextHandler(&buf, nil)))
+	if s2.cp != nil {
+		t.Error("checkpointer started; want none")
+	}
+	if !strings.Contains(buf.String(), "no new key is made") {
+		t.Errorf("log %q; want the refusal text", buf.String())
+	}
+	for _, name := range []string{"keys", tlog.VKeyName, "checkpoint.state"} {
+		if _, err := os.Stat(filepath.Join(p.Root, name)); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s: %v; want it not made", name, err)
+		}
 	}
 }
 
