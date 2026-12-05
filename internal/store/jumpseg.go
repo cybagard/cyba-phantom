@@ -46,6 +46,11 @@ type jumpSums struct {
 	low int64
 }
 
+// sumsSQL returns the statement that rowKind.sums runs.
+func (k rowKind) sumsSQL() string {
+	return "SELECT " + k.from + ", " + k.to + ", j, at FROM clock_jump WHERE " + k.from + " <= " + k.to
+}
+
 // sums reads the ranges of the clock_jump rows of kind k. It returns nil when
 // no range is used. A range with its start after its end is not used. The
 // ranges of one host boot overlap. Thus a rowid has the sum of j of each range
@@ -60,7 +65,7 @@ type jumpSums struct {
 // bytes for each clock_jump row. This is two changes of 40 bytes, two segments
 // of 24 bytes and one grace row of 32 bytes.
 func (k rowKind) sums(ctx context.Context, tx *sql.Tx) (*jumpSums, error) {
-	rows, err := tx.QueryContext(ctx, "SELECT "+k.from+", "+k.to+", j, at FROM clock_jump WHERE "+k.from+" <= "+k.to)
+	rows, err := tx.QueryContext(ctx, k.sumsSQL())
 	if err != nil {
 		return nil, err
 	}

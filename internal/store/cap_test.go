@@ -602,14 +602,22 @@ func TestTU11CapStepsRunBeforeTheMarkStep(t *testing.T) {
 // an address, 100 request rows with a body, and a callback with a body.
 func capDataset(t *testing.T, r *rig) {
 	t.Helper()
+	capDatasetAt(t, r, rollTDel)
+}
+
+// capDatasetAt is capDataset with the base time `base`. The newest rows are
+// just before it.
+func capDatasetAt(t *testing.T, r *rig, base time.Time) {
+	t.Helper()
+	ms := base.UnixMilli()
 	mustExec(t, r.db, `WITH RECURSIVE d(k) AS (SELECT 0 UNION ALL SELECT k+1 FROM d WHERE k < 99)
 		INSERT INTO session (id, first_seen, last_seen, ip, ip_hmac, band)
-		SELECT 's' || k, ?1 - k*86400000, ?1 - k*86400000, '192.0.2.1', 'h', 'human' FROM d`, rollTDel.UnixMilli())
+		SELECT 's' || k, ?1 - k*86400000, ?1 - k*86400000, '192.0.2.1', 'h', 'human' FROM d`, ms)
 	mustExec(t, r.db, `WITH RECURSIVE d(k) AS (SELECT 0 UNION ALL SELECT k+1 FROM d WHERE k < 99), n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i < 99)
-		INSERT INTO event (ts, kind, session_id, vhost, body_prefix) SELECT ?1 - k*86400000 - i - 1, 'request', 's' || k, 'v', randomblob(300) FROM d, n`, rollTDel.UnixMilli())
+		INSERT INTO event (ts, kind, session_id, vhost, body_prefix) SELECT ?1 - k*86400000 - i - 1, 'request', 's' || k, 'v', randomblob(300) FROM d, n`, ms)
 	mustExec(t, r.db, `WITH RECURSIVE d(k) AS (SELECT 0 UNION ALL SELECT k+1 FROM d WHERE k < 99)
 		INSERT INTO event (ts, kind, session_id, detail, body_prefix, hash, leaf_index)
-		SELECT ?1 - k*86400000 - 500, 'callback', 's' || k, '{}', randomblob(8), zeroblob(32), k FROM d`, rollTDel.UnixMilli())
+		SELECT ?1 - k*86400000 - 500, 'callback', 's' || k, '{}', randomblob(8), zeroblob(32), k FROM d`, ms)
 }
 
 // livePages returns the bytes of the pages in use.
