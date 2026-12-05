@@ -78,10 +78,11 @@ func rollRig(t *testing.T, steps ...retentionStep) (r *rig, chunks *[]int) {
 
 // runDirect makes the writer of the rig serve one retention run in this
 // goroutine. It does not start Run. The start check of Run reads the log, and
-// the tests write callback rows with no leaf in the log. It returns the error
-// of the run.
+// the tests write callback rows with no leaf in the log. The run has a hang
+// bound, not a run limit, so a slow machine does not end it early. It returns
+// the error of the run.
 func (r *rig) runDirect() error {
-	ctx, cancel := context.WithTimeout(context.Background(), waitFor)
+	ctx, cancel := context.WithTimeout(context.Background(), hangBound)
 	defer cancel()
 	rq := retentionRequest{reply: make(chan error, 1), gone: ctx.Done()}
 	r.w.serveRetention(ctx, r.tick, nil, rq)
