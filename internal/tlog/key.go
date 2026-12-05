@@ -92,7 +92,7 @@ const VKeyName = vkeyName
 // A new key gets a signer state. An entry at checkpoint.state is an error: the
 // function makes no key and keeps the entry. The function writes the key file
 // and the public key file, and syncs the directories. Then it signs a checkpoint
-// of the empty tree (size 0) and writes it as checkpoint.state with the
+// of the empty tree (size 0). It writes that as checkpoint.state with the
 // crash-safe rule of the checkpointer. If that write fails, the function returns
 // an error and the key files stay. The next start then has a key with no signer state.
 // That is a fault for the checkpointer, and the operator decides.
@@ -100,7 +100,11 @@ const VKeyName = vkeyName
 // The key text, its base64 form, and the seed never go to the log or to an
 // error. The function keeps only the signer value. It derives the public key
 // text from the key and logs it. It never logs the bytes of a file.
-func LoadOrCreateSigner(root *os.Root, log *slog.Logger, origin string, signed bool, treeSize uint64) (note.Signer, error) {
+//
+// The options set optional parts. WithSyncFault gets a failed fsync call on a
+// key file, a key directory or the signer state.
+func LoadOrCreateSigner(root *os.Root, log *slog.Logger, origin string, signed bool, treeSize uint64, opts ...Option) (note.Signer, error) {
+	report := reportOf(opts)
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
@@ -114,7 +118,7 @@ func LoadOrCreateSigner(root *os.Root, log *slog.Logger, origin string, signed b
 		_, err := keys.Lstat(keyFile)
 		switch {
 		case err == nil:
-			signer, err := loadSigner(keys, log, path, origin)
+			signer, err := loadSigner(keys, log, path, origin, report)
 			if err == nil {
 				sweepState(root, log)
 			}
@@ -126,7 +130,7 @@ func LoadOrCreateSigner(root *os.Root, log *slog.Logger, origin string, signed b
 	if signed || treeSize > 0 {
 		return nil, keyError(path, "is missing but the state directory may hold a signed checkpoint, evidence or leaves; no new key is made")
 	}
-	signer, err := createSigner(root, log, path, origin)
+	signer, err := createSigner(root, log, path, origin, report)
 	if err == nil {
 		sweepState(root, log)
 	}
@@ -187,7 +191,7 @@ func fault(step, name string) error {
 // loadSigner loads the key below keys, the keys directory that the caller
 // checked and opened. Every later access goes through keys, so a swap of the
 // directory name after the check has no effect.
-func loadSigner(keys *os.Root, log *slog.Logger, path, origin string) (note.Signer, error) {
+func loadSigner(keys *os.Root, log *slog.Logger, path, origin string, report func()) (note.Signer, error) {
 	// A crash after the link can leave a second name of the key file. The key
 	// rule needs one link, so the temporary name goes before the check.
 	if err := keys.Remove(keyFile + ".tmp"); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -217,7 +221,7 @@ func loadSigner(keys *os.Root, log *slog.Logger, path, origin string) (note.Sign
 	clear(b)
 
 	log.Info("checkpoint signing key loaded", "name", origin, "key_hash", fmt.Sprintf("%08x", signer.KeyHash()), "vkey", vkey)
-	checkVkey(keys, log, vkey)
+	checkVkey(keys, log, vkey, report)
 	return signer, nil
 }
 
@@ -225,7 +229,7 @@ func loadSigner(keys *os.Root, log *slog.Logger, path, origin string) (note.Sign
 // exists, checkVkey reads it with the type and size rule of the key file. It
 // does not check the owner and the mode. It warns when the text differs from
 // vkey. The warnings have fixed text and never have file bytes.
-func checkVkey(keys *os.Root, log *slog.Logger, vkey string) {
+func checkVkey(keys *os.Root, log *slog.Logger, vkey string, report func()) {
 	const (
 		cannotCheck = "checkpoint public key file cannot be checked; the log has the correct key"
 		differs     = "checkpoint public key file differs from the key; the log has the correct key"
@@ -235,6 +239,7 @@ func checkVkey(keys *os.Root, log *slog.Logger, vkey string) {
 	case missing(err):
 		// The write syncs the keys directory after the link.
 		if err := safefile.CreateNew(keys, vkeyFile, []byte(vkey+"\n"), newKeyFile); err != nil {
+			reportSync(report, err)
 			log.Warn("checkpoint public key file cannot be written")
 		}
 	case err != nil:
@@ -292,7 +297,7 @@ func mustBeAbsent(root *os.Root, path, name, what string) error {
 	return fmt.Errorf("checkpoint key %s: %s cannot be examined: %w", path, what, errnoOf(err))
 }
 
-func createSigner(root *os.Root, log *slog.Logger, path, origin string) (note.Signer, error) {
+func createSigner(root *os.Root, log *slog.Logger, path, origin string, report func()) (note.Signer, error) {
 	skey, vkey, err := note.GenerateKey(rand.Reader, origin)
 	if err != nil {
 		return nil, keyError(path, "cannot make a key for the configured origin")
@@ -316,9 +321,11 @@ func createSigner(root *os.Root, log *slog.Logger, path, origin string) (note.Si
 	w := newKeyFile
 	w.NoDirSync = true
 	if err := safefile.CreateNew(root, keyName, []byte(skey), w); err != nil {
+		reportSync(report, err)
 		return nil, fmt.Errorf("checkpoint key %s: cannot write the key file: %w", path, err)
 	}
 	if err := safefile.CreateNew(root, vkeyName, []byte(vkey+"\n"), w); err != nil {
+		reportSync(report, err)
 		return nil, fmt.Errorf("checkpoint key %s: cannot write the public key file: %w", path, err)
 	}
 	for _, d := range []struct {
@@ -326,6 +333,7 @@ func createSigner(root *os.Root, log *slog.Logger, path, origin string) (note.Si
 		rule safefile.Rule
 	}{{keysDir, keysDirRule}, {".", stateDirRule}} {
 		if err := safefile.SyncDir(root, d.name, d.rule); err != nil {
+			reportSync(report, err)
 			return nil, fmt.Errorf("checkpoint key %s: cannot sync the directory: %w", path, err)
 		}
 	}
@@ -334,7 +342,7 @@ func createSigner(root *os.Root, log *slog.Logger, path, origin string) (note.Si
 	// emptyRoot is the value that Log.RootAt(0) gives.
 	msg, err := SignCheckpoint(signer, 0, emptyRoot)
 	if err == nil {
-		err = writeState(root, msg)
+		err = writeState(root, msg, report)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint key %s: cannot write the signer state: %w", path, err)

@@ -258,7 +258,7 @@ func (c *Checkpointer) sign() {
 		c.fail(fmt.Errorf("checkpointer: %w", err))
 		return
 	}
-	if err = writeState(c.state, msg); err != nil {
+	if err = writeState(c.state, msg, c.log.store.report); err != nil {
 		c.fail(err)
 		return
 	}
@@ -355,9 +355,11 @@ func SignerState(root *os.Root) (size uint64, exists bool, err error) {
 
 // writeState replaces the signer state with the crash-safe rule: a temporary
 // file in the same directory, fsync, rename, fsync of the directory. The mode
-// is 0600. It does not follow a symlink at the final name.
-func writeState(root *os.Root, msg []byte) error {
+// is 0600. It does not follow a symlink at the final name. A failed fsync call
+// goes to report (SEC-44).
+func writeState(root *os.Root, msg []byte, report func()) error {
 	if rule, err := replaceCrashSafe(root, stateName, string(msg), stateWrite); err != nil {
+		reportSync(report, err)
 		return stateError(rule, err)
 	}
 	return nil

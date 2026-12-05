@@ -580,7 +580,7 @@ func TestTS13_FirstStartLstatError(t *testing.T) {
 	root, dir := firstStartKeysDir(t)
 	must(t, os.Chmod(filepath.Join(dir, keysDir), 0))
 	t.Cleanup(func() { os.Chmod(filepath.Join(dir, keysDir), 0o700) })
-	_, err := createSigner(root, nil, filepath.Join(dir, keyName), testOrigin)
+	_, err := createSigner(root, nil, filepath.Join(dir, keyName), testOrigin, nil)
 	if err == nil || !strings.Contains(err.Error(), "public key file cannot be examined") {
 		t.Fatalf("got %v; want the cannot-be-examined rule", err)
 	}
@@ -831,7 +831,7 @@ func TestTS38_SignerStateWriteCrashMatrix(t *testing.T) {
 				must(t, err)
 				crashed := false
 				safefiletest.Set(t, safefiletest.Hooks{Step: crashAt(step, &crashed)})
-				if err := writeState(root, []byte(next)); err == nil || !crashed {
+				if err := writeState(root, []byte(next), nil); err == nil || !crashed {
 					t.Fatalf("write: error %v, crashed %v; want the crash", err, crashed)
 				}
 				got, err := os.ReadFile(filepath.Join(dir, stateName))
@@ -840,7 +840,7 @@ func TestTS38_SignerStateWriteCrashMatrix(t *testing.T) {
 					t.Fatalf("state %q after a crash at %s; want the old or the new bytes", got, step)
 				}
 				if again == "write" {
-					must(t, writeState(root, []byte(next)))
+					must(t, writeState(root, []byte(next), nil))
 				} else if _, err := loadWithin(t, root, nil, testOrigin, true, 1); err != nil {
 					t.Fatal(err)
 				}
