@@ -46,7 +46,7 @@ type jumpSums struct {
 	low int64
 }
 
-// sumsSQL returns the statement that sums runs.
+// sumsSQL returns the statement that rowKind.sums runs.
 func (k rowKind) sumsSQL() string {
 	return "SELECT " + k.from + ", " + k.to + ", j, at FROM clock_jump WHERE " + k.from + " <= " + k.to
 }
