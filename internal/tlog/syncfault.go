@@ -35,8 +35,9 @@ func reportOf(opts []Option) func() {
 
 // reportSync calls report when err is a write-back error that loses data. The
 // error must match safefile.ErrSync or safefile.ErrDirSync. It must also match
-// EIO, ENOSPC, EDQUOT or EROFS. Any other error does not report. This includes
-// a refusal of the directory rule and a failed open or close of a directory.
+// EIO, ENOSPC, EDQUOT or EROFS. Any other error does not report. Thus a
+// refusal of the directory rule does not report. A failed open or close of a
+// directory reports only with one of these four errors.
 func reportSync(report func(), err error) {
 	if report == nil {
 		return
