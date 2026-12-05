@@ -34,8 +34,10 @@ var (
 var ErrMayBeRenamed = errors.New("safefile: write: new file may be in place")
 
 // ErrFsyncFailed is not a step. A *WriteError matches it when the fsync call
-// itself, or its test hook, failed. A directory open, a rule refusal and a
-// close do not match it. The cause can be any error.
+// itself, or its test hook, failed. It does not match when a directory does
+// not open, or when a rule refuses the directory. It does not match when a
+// file or a directory does not close. The cause can be any error. A cause that
+// matches it makes the error of any other step match too.
 var ErrFsyncFailed = errors.New("safefile: write: fsync call failed")
 
 // WriteError is the failure of one step of a write. Its text is the fixed text
@@ -48,7 +50,7 @@ type WriteError struct {
 	// After is true when the step ran after the rename or the link.
 	After bool
 
-	fsync bool // the fsync call failed: only runStep sets it
+	fsync bool // the fsync call failed: only stepFail sets it
 }
 
 // Error gives the fixed text of the step.
@@ -195,7 +197,9 @@ func dirRoot(root *os.Root, dir string, r Rule) (*os.Root, func() error, error) 
 // Each error other than seam.Crash is a *WriteError with the step ErrDirSync.
 // It holds the refusal of OpenRoot, the sync error or the close error as its
 // cause. Each such error matches ErrMayBeRenamed, also when no rename came
-// before the call. A nil root, or a rule that is not a rule for a directory,
+// before the call. A failed sync call of the directory, or its Step hook, also
+// matches ErrFsyncFailed. A refusal, or a directory that does not open or
+// close, does not. A nil root, or a rule that is not a rule for a directory,
 // gives ErrRule. A Step hook that gives seam.Crash makes SyncDir return that
 // error.
 func SyncDir(root *os.Root, dir string, r Rule) error {

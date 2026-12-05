@@ -156,6 +156,31 @@ func TestTS38_FsyncMarkRuleRefusal(t *testing.T) {
 	}
 }
 
+func TestTS38_FsyncMarkArgumentRefusal(t *testing.T) {
+	r, dir := root(t)
+	tree(t, dir)
+	tests := []struct {
+		name string
+		root *os.Root
+		rule Rule
+	}{
+		{"nil root", nil, dirRule},
+		{"zero rule", r, Rule{}},
+		{"file rule", r, base},
+	}
+	for _, tc := range tests {
+		for _, name := range []string{".", "a"} {
+			err := SyncDir(tc.root, name, tc.rule)
+			if !errors.Is(err, ErrDirSync) || !errors.Is(err, ErrRule) {
+				t.Errorf("%s %q: err = %v, want ErrDirSync and ErrRule", tc.name, name, err)
+			}
+			if errors.Is(err, ErrFsyncFailed) {
+				t.Errorf("%s %q: err = %v, want no mark", tc.name, name, err)
+			}
+		}
+	}
+}
+
 func TestTS38_FsyncMarkDirOpenEACCES(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores the mode")
@@ -176,7 +201,8 @@ func TestTS38_FsyncMarkDirOpenEACCES(t *testing.T) {
 func TestTS38_FsyncMarkDirOpenEMFILE(t *testing.T) {
 	const env = "SAFEFILE_EMFILE_CHILD"
 	if os.Getenv(env) != "1" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestTS38_FsyncMarkDirOpenEMFILE$")
+		cmd := exec.Command(os.Args[0], "-test.timeout=60s",
+			"-test.run=^TestTS38_FsyncMarkDirOpenEMFILE$")
 		cmd.Env = append(os.Environ(), env+"=1")
 		out, err := cmd.CombinedOutput()
 		if err != nil || !strings.Contains(string(out), "emfile-ok") {
@@ -195,8 +221,11 @@ func TestTS38_FsyncMarkDirOpenEMFILE(t *testing.T) {
 	}
 	for {
 		f, err := os.Open(os.DevNull)
-		if err != nil {
+		if errors.Is(err, syscall.EMFILE) {
 			break
+		}
+		if err != nil {
+			t.Fatalf("fill: %v", err)
 		}
 		defer f.Close()
 	}
