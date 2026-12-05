@@ -21,9 +21,11 @@ import (
 // seedTS is the ts of the first seeded row. The ts of rig.add is lower.
 const seedTS = 1_000_000
 
-// hangBound bounds a hang of a retention run in a test. It is not a run limit.
-// The longest whole test under CPU load took 124 s
-// (TestTI13RunWithAClockOf91DaysEndsUnderTheCap, 1 CPU with 5 busy loops).
+// hangBound ends a retention run in a test that does not end between its
+// chunks. It is not a run limit. It does not end a hang inside one step,
+// because a chunk does not use the context of the run. The go test timeout ends
+// such a hang. The bound is for each run. Under CPU load (1 CPU with 5 busy
+// loops) the longest test took 131 s. That test makes two runs.
 const hangBound = 4 * time.Minute
 
 // seedEvents inserts n request rows with ts = base + i*step. A wide row has a
@@ -122,13 +124,14 @@ func (r *rig) recordPragmas() *[]string {
 	return &s
 }
 
-// reply waits for the reply of a request that the test queued itself.
+// reply waits for the reply of a request that the test queued itself. The wait
+// is a hang bound, not a run limit, so a slow machine does not end it early.
 func (r *rig) reply(rq retentionRequest) error {
 	r.t.Helper()
 	select {
 	case err := <-rq.reply:
 		return err
-	case <-time.After(waitFor):
+	case <-time.After(hangBound):
 		r.t.Fatal("no reply to the retention request")
 		return nil
 	}

@@ -1025,6 +1025,9 @@ func faultRun(t *testing.T, r *rig, rel string, tamper func()) {
 	s.run = serveWithRun(r)
 	s.runOnce(context.Background())
 	s.runOnce(context.Background())
+	if n := s.EarlyEnds(); n != 0 {
+		t.Fatalf("%d early ends in 2 runs with a fault, want 0", n)
+	}
 	left := count(t, r.db, "SELECT count(*) FROM event WHERE kind = 'request'")
 	if log := out.String(); left != 3 || !r.w.Healthy() || strings.Count(log, "database file not measured") != 1 || strings.Contains(log, "events") {
 		t.Fatalf("%d request rows left, healthy %v, log %q; want 3, healthy and one fixed line", left, r.w.Healthy(), log)
@@ -1511,6 +1514,9 @@ func checkSlowRuns(t *testing.T, r *rig, s *Schedule, out *bytes.Buffer) {
 	for run := 1; run <= 2; run++ {
 		mustExec(t, r.db, "DELETE FROM meta WHERE key = 'retention_last'")
 		s.runOnce(context.Background())
+		if n := s.EarlyEnds(); n != 0 {
+			t.Fatalf("run %d: %d early ends, want 0", run, n)
+		}
 		left := count(t, r.db, "SELECT count(*) FROM event WHERE kind = 'callback'")
 		mark := count(t, r.db, "SELECT count(*) FROM meta WHERE key = 'retention_last'")
 		if got := s.CapUnmet(); left != 20 || mark != 1 || got != (CapUnmet{Slow: uint64(run)}) || !r.w.Healthy() ||
