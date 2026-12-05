@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/cybagard/cyba-phantom/internal/config"
@@ -73,7 +74,7 @@ func hookSteps(t *testing.T) *failSteps {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if f.fail != nil && f.fail(step, name) {
-			return errors.New("injected")
+			return syscall.EIO
 		}
 		return nil
 	}})
@@ -179,6 +180,9 @@ func TestTS38_BadFaultFileRefuses(t *testing.T) {
 		{"no newline", func(t *testing.T, r *faultRig) { writeFault(t, r, bootEarly) }},
 		{"two lines", func(t *testing.T, r *faultRig) { writeFault(t, r, bootEarly+"\n"+bootNow+"\n") }},
 		{"empty", func(t *testing.T, r *faultRig) { writeFault(t, r, "") }},
+		// Each text has 36 characters with the dashes in place.
+		{"upper case", func(t *testing.T, r *faultRig) { writeFault(t, r, strings.ToUpper(bootEarly)+"\n") }},
+		{"letter g", func(t *testing.T, r *faultRig) { writeFault(t, r, "gggggggg-bbbb-cccc-dddd-eeeeeeeeeeee\n") }},
 		{"too long", func(t *testing.T, r *faultRig) { writeFault(t, r, strings.Repeat("a", 4096)) }},
 		{"mode", func(t *testing.T, r *faultRig) {
 			writeFault(t, r, bootEarly+"\n")
@@ -205,8 +209,8 @@ func TestTS38_BadFaultFileRefuses(t *testing.T) {
 			r := newFaultRig(t)
 			c.make(t, r)
 			line := r.start(t, testParams(t, "events.db"), bootNow, r.o.deps())
-			if line != lineRestart || r.o.log != 0 || r.o.store != 0 {
-				t.Errorf("line %q, log opens %d, store opens %d; want %q, 0, 0", line, r.o.log, r.o.store, lineRestart)
+			if line != lineFault || r.o.log != 0 || r.o.store != 0 {
+				t.Errorf("line %q, log opens %d, store opens %d; want %q, 0, 0", line, r.o.log, r.o.store, lineFault)
 			}
 		})
 	}
@@ -233,8 +237,8 @@ func TestTS38_UnreadableBootIDRefuses(t *testing.T) {
 			d := r.o.deps()
 			d.bootID = boot
 			s, _ := launchLog(t, p, d, slog.New(slog.DiscardHandler))
-			if line := s.refusal(); line != lineRestart || r.o.log != 0 {
-				t.Errorf("line %q, log opens %d; want %q, 0", line, r.o.log, lineRestart)
+			if line := s.refusal(); line != lineBootID || r.o.log != 0 {
+				t.Errorf("line %q, log opens %d; want %q, 0", line, r.o.log, lineBootID)
 			}
 		})
 	}
@@ -244,11 +248,20 @@ func TestTS38_UnreadableBootIDRefuses(t *testing.T) {
 // open, refuses the start.
 func TestTS38_BadRuntimeDirectoryRefuses(t *testing.T) {
 	r := newFaultRig(t)
-	link := filepath.Join(t.TempDir(), "link")
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(tmp, "link")
 	if err := os.Symlink(r.runtime, link); err != nil {
 		t.Fatal(err)
 	}
+	// The link is in a parent part. The last part has the right owner and mode.
+	if err := os.Mkdir(filepath.Join(r.runtime, "leaf"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	for name, dir := range map[string]string{
+		"link in a parent":    filepath.Join(link, "leaf"),
 		"relative":            "run/phantom",
 		"relative below root": strings.TrimPrefix(r.runtime, "/"),
 		"two paths":           r.runtime + ":" + r.runtime,
@@ -273,8 +286,24 @@ func TestTS38_BadRuntimeDirectoryRefuses(t *testing.T) {
 	}
 }
 
-// T-S-38: with no runtime directory the start refuses with the fixed line.
-// The start opens no log and no store.
+// T-S-38: a runtime directory that another user owns refuses the start. The
+// test needs root to change the owner.
+func TestTS38_RuntimeDirectoryOfAnotherUserRefuses(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("the test needs root to change the owner of a directory")
+	}
+	r := newFaultRig(t)
+	if err := os.Chown(r.runtime, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	line := r.start(t, testParams(t, "events.db"), bootNow, r.o.deps())
+	if line != lineRuntime || r.o.log != 0 {
+		t.Errorf("line %q, log opens %d; want %q, 0", line, r.o.log, lineRuntime)
+	}
+}
+
+// T-S-38: with no runtime directory the start refuses with the fixed line that
+// names RUNTIME_DIRECTORY. The start opens no log and no store.
 func TestTS38_NoRuntimeDirectoryRefusesTheStart(t *testing.T) {
 	r := newFaultRig(t)
 	p := testParams(t, "events.db")
@@ -282,8 +311,8 @@ func TestTS38_NoRuntimeDirectoryRefusesTheStart(t *testing.T) {
 	d := r.o.deps()
 	d.bootID = func() (string, error) { return bootNow, nil }
 	s, _ := launchLog(t, p, d, slog.New(slog.NewTextHandler(r.log, nil)))
-	if line := s.refusal(); line != lineRuntime || r.o.log != 0 || r.o.store != 0 {
-		t.Fatalf("line %q, log opens %d, store opens %d; want %q, 0, 0", line, r.o.log, r.o.store, lineRuntime)
+	if line := s.refusal(); line != lineEnv || r.o.log != 0 || r.o.store != 0 {
+		t.Fatalf("line %q, log opens %d, store opens %d; want %q, 0, 0", line, r.o.log, r.o.store, lineEnv)
 	}
 }
 
@@ -329,8 +358,8 @@ func TestTS38_FaultFileThatCannotBeExaminedRefuses(t *testing.T) {
 		}
 	}})
 	line := r.start(t, testParams(t, "events.db"), bootNow, r.o.deps())
-	if line != lineRestart || r.o.log != 0 {
-		t.Errorf("line %q, log opens %d; want %q, 0", line, r.o.log, lineRestart)
+	if line != lineFault || r.o.log != 0 {
+		t.Errorf("line %q, log opens %d; want %q, 0", line, r.o.log, lineFault)
 	}
 }
 

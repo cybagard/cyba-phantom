@@ -24,8 +24,12 @@ const (
 	// runtimeEnv is the variable that systemd sets for RuntimeDirectory.
 	runtimeEnv = "RUNTIME_DIRECTORY"
 
-	// The fixed lines of a refused start. Neither one has a path.
+	// The fixed lines of a refused start. Each line names one cause. No line
+	// has a path or a value from the environment or from a file.
 	lineRestart = "phantom: the log had a sync error in this boot; restart the host"
+	lineFault   = "phantom: the sync fault file is not valid"
+	lineBootID  = "phantom: the boot id of the host cannot be read or is not valid"
+	lineEnv     = "phantom: RUNTIME_DIRECTORY is not set, is empty, or is set more than once"
 	lineRuntime = "phantom: the runtime directory is not valid"
 )
 
@@ -92,7 +96,7 @@ func (s *storePart) checkBoot(p startParams, d startDeps, lg *slog.Logger) {
 		return
 	}
 	if p.RuntimeDir == "" {
-		s.bootLine = lineRuntime
+		s.bootLine = lineEnv
 		return
 	}
 	dir, err := openRuntimeDir(p.RuntimeDir)
@@ -103,7 +107,7 @@ func (s *storePart) checkBoot(p startParams, d startDeps, lg *slog.Logger) {
 	boot, err := d.bootID()
 	if err != nil || !validBootID(boot) {
 		dir.Close()
-		s.bootLine = lineRestart
+		s.bootLine = lineBootID
 		return
 	}
 	if s.bootLine = clearFault(dir, boot, lg); s.bootLine != "" {
@@ -138,17 +142,21 @@ func openRuntimeDir(p string) (*os.Root, error) {
 }
 
 // clearFault reads the fault file of dir. It returns the refusal line, or "".
-// A file of an earlier boot is removed.
+// A file of this boot gives lineRestart. A file that is not valid, or that
+// cannot be examined, gives lineFault. A file of an earlier boot is removed.
 func clearFault(dir *os.Root, boot string, lg *slog.Logger) string {
 	b, err := safefile.ReadFile(dir, faultName, faultRule)
 	if errors.Is(err, safefile.ErrExamine) && errors.Is(err, fs.ErrNotExist) {
 		return ""
 	}
 	if err != nil {
-		return lineRestart
+		return lineFault
 	}
 	old, ok := strings.CutSuffix(string(b), "\n")
-	if !ok || !validBootID(old) || old == boot {
+	if !ok || !validBootID(old) {
+		return lineFault
+	}
+	if old == boot {
 		return lineRestart
 	}
 	if err := dir.Remove(faultName); err != nil {

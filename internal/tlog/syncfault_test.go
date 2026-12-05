@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -15,8 +16,10 @@ import (
 
 // injector fails the safefile steps that fail selects. A test sets fail after
 // its setup, so the setup runs with no failure.
+// The failure is err, or syscall.EIO when err is nil.
 type injector struct {
 	fail func(step, name string) bool
+	err  error
 }
 
 func inject(t *testing.T) *injector {
@@ -24,7 +27,10 @@ func inject(t *testing.T) *injector {
 	in := &injector{}
 	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
 		if in.fail != nil && in.fail(step, name) {
-			return errors.New("injected")
+			if in.err != nil {
+				return in.err
+			}
+			return syscall.EIO
 		}
 		return nil
 	}})
@@ -152,6 +158,47 @@ func TestTS38_SignerReportsAFailedSync(t *testing.T) {
 	}
 }
 
+// T-S-38: only an error that loses data reports. EIO, ENOSPC, EDQUOT and EROFS
+// report at the fsync of a key file and at the fsync of a key directory. Other
+// errors do not.
+func TestTS38_OnlyDataLossErrorsReport(t *testing.T) {
+	for _, step := range []struct {
+		name string
+		fail func(step, name string) bool
+	}{
+		{"sync", on("sync", named(keyFile+".tmp"))},
+		{"dirsync", on("dirsync", named(keysDir))},
+	} {
+		for _, c := range []struct {
+			name string
+			err  error
+			want int
+		}{
+			{"EIO", syscall.EIO, 1},
+			{"ENOSPC", syscall.ENOSPC, 1},
+			{"EDQUOT", syscall.EDQUOT, 1},
+			{"EROFS", syscall.EROFS, 1},
+			{"EMFILE", syscall.EMFILE, 0},
+			{"EACCES", syscall.EACCES, 0},
+			{"ENOMEM", syscall.ENOMEM, 0},
+			{"other", errors.New("other"), 0},
+		} {
+			t.Run(step.name+" "+c.name, func(t *testing.T) {
+				root, _ := newState(t)
+				report, reports := counter()
+				in := inject(t)
+				in.fail, in.err = step.fail, c.err
+				if _, err := LoadOrCreateSigner(root, nil, testOrigin, false, 0, WithSyncFault(report)); err == nil {
+					t.Fatal("the first start did not fail")
+				}
+				if *reports != c.want {
+					t.Errorf("%d reports, want %d", *reports, c.want)
+				}
+			})
+		}
+	}
+}
+
 // T-S-38: a missing public key file is written again.
 // A failed fsync of that write reports. The start goes on.
 func TestTS38_SignerReportsAFailedSyncOfTheRewrittenPublicKey(t *testing.T) {
@@ -161,7 +208,7 @@ func TestTS38_SignerReportsAFailedSyncOfTheRewrittenPublicKey(t *testing.T) {
 		want int
 	}{
 		{"file", on("sync", named(vkeyFile+".tmp")), 1},
-		{"directory", on("dirsync", anyName), 1}, // the only directory sync
+		{"directory", on("dirsync", named(".")), 1},
 		{"write", on("write", anyName), 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -191,7 +238,7 @@ func TestTS38_CheckpointerReportsAFailedSync(t *testing.T) {
 		want int
 	}{
 		{"file", on("sync", named(stateName+".tmp")), 1},
-		{"directory", on("dirsync", anyName), 1},
+		{"directory", on("dirsync", named(".")), 1},
 		{"write", on("write", anyName), 0},
 		{"rename", on("rename", anyName), 0},
 	} {

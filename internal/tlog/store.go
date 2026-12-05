@@ -227,6 +227,9 @@ type Store struct {
 // pass. If a check or one of these fsync calls fails, Open returns an error
 // and deletes no file. A delete can fail, or the fsync after the deletes can
 // fail. Then Open returns an error, and some files can be deleted.
+//
+// The options set optional parts. WithSyncFault gets each failed fsync of the
+// log directory, of a tile directory, of the tree head and of a tile.
 func Open(state *os.Root, dir string, opts ...Option) (*Store, error) {
 	report := reportOf(opts)
 	sub, err := state.OpenRoot(dir)
@@ -1373,8 +1376,8 @@ func syncDirs(r *os.Root, dir string, report func()) error {
 
 // syncOneDir calls fsync on dir only, with safefile.SyncDir. Each error
 // matches safefile.ErrMayBeRenamed. A refusal of a directory part has the name
-// of that part and the reason that syncRule knows. A failed fsync, not a
-// refusal of the directory rule, goes to report (SEC-44).
+// of that part and the reason that syncRule knows. An error of EIO, ENOSPC,
+// EDQUOT or EROFS goes to report. No other error does (SEC-44).
 func syncOneDir(r *os.Root, dir string, report func()) error {
 	err := safefile.SyncDir(r, dir, dirRule)
 	if err == nil {

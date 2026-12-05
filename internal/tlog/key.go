@@ -98,6 +98,9 @@ const VKeyName = vkeyName
 // The key text, its base64 form, and the seed never go to the log or to an
 // error. The function keeps only the signer value. It derives the public key
 // text from the key and logs it. It never logs the bytes of a file.
+//
+// The options set optional parts. WithSyncFault gets each failed fsync of a key
+// file, a key directory or the signer state.
 func LoadOrCreateSigner(root *os.Root, log *slog.Logger, origin string, signed bool, treeSize uint64, opts ...Option) (note.Signer, error) {
 	report := reportOf(opts)
 	if log == nil {

@@ -42,7 +42,7 @@ type startParams struct {
 
 	// BootCheck turns on the check for a sync fault of the same boot (SEC-44).
 	// RuntimeDir is the runtime directory. Empty means that the host gave none:
-	// start then writes one warning and does not check.
+	// the start then refuses.
 	BootCheck  bool
 	RuntimeDir string
 }
@@ -204,8 +204,9 @@ func start(p startParams, q *event.Queue, d startDeps, lg *slog.Logger) *storePa
 	var run func(context.Context) // the retention run, or nil
 	var err error
 	// The boot check runs before the first call of tlog. OpenLog calls fsync
-	// on the directories again. The check reads only the runtime directory. A
-	// refused start opens no state file, no log and no key.
+	// on the directories again. The check reads the runtime directory and the
+	// boot id of the host. A refused start opens no state file, no log and no
+	// key.
 	s.checkBoot(p, d, lg)
 	if s.bootLine != "" {
 		lg.Debug("start refused by the boot check")
