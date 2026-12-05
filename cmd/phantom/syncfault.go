@@ -32,9 +32,9 @@ const (
 	//     the rule refuses.
 	//   - The boot id cannot be read, or is not valid: lineBootID.
 	//   - The fault file has the boot id of this boot: lineRestart.
-	//   - The fault file is not valid (text, link, type, owner, link count):
-	//     lineFault. The same line is for a file that cannot be read, and for
-	//     an old file that cannot be removed.
+	//   - The fault file is not valid (text, size, mode, owner, link, type,
+	//     link count): lineFault. The same line is for a file that cannot be
+	//     read, and for an old file that cannot be removed.
 	lineRestart = "phantom: the log had a sync error in this boot; restart the host"
 	lineFault   = "phantom: the sync fault file is not valid, cannot be read, or cannot be removed"
 	lineBootID  = "phantom: the boot id of the host cannot be read or is not valid"

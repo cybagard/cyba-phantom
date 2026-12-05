@@ -311,8 +311,8 @@ func TestTS38_CheckpointerReportsAFailedSync(t *testing.T) {
 	}
 }
 
-// T-S-38: a refusal of the directory rule is not a failed fsync. A link, a
-// wrong mode, or a missing directory gives no report.
+// T-S-38: a refusal of the directory rule is not a failed fsync. A link or a
+// wrong mode of a directory gives no report.
 func TestTS38_RefusedDirectoryDoesNotReport(t *testing.T) {
 	t.Run("log directory is a link", func(t *testing.T) {
 		state, dir := newLogState(t)
