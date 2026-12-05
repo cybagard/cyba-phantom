@@ -21,11 +21,10 @@ import (
 // seedTS is the ts of the first seeded row. The ts of rig.add is lower.
 const seedTS = 1_000_000
 
-// hangBound ends a retention run in a test that does not end between its
-// chunks. It is not a run limit. It does not end a hang inside one step,
-// because a chunk does not use the context of the run. The go test timeout ends
-// such a hang. The bound is for each run. Under CPU load (1 CPU with 5 busy
-// loops) the longest test took 131 s. That test makes two runs.
+// hangBound is the deadline of the context of a retention run in a test. It is
+// also the longest wait for the reply to a run request. Under CPU load (1 CPU
+// with 5 busy loops), TestTI13RunWithAClockOf91DaysEndsUnderTheCap took at most
+// 131 s in five package passes. That test makes two runs.
 const hangBound = 4 * time.Minute
 
 // seedEvents inserts n request rows with ts = base + i*step. A wide row has a
@@ -124,8 +123,8 @@ func (r *rig) recordPragmas() *[]string {
 	return &s
 }
 
-// reply waits for the reply of a request that the test queued itself. The wait
-// is a hang bound, not a run limit, so a slow machine does not end it early.
+// reply waits for the reply of a request that the Run goroutine serves. The
+// wait ends at hangBound.
 func (r *rig) reply(rq retentionRequest) error {
 	r.t.Helper()
 	select {
@@ -133,6 +132,19 @@ func (r *rig) reply(rq retentionRequest) error {
 		return err
 	case <-time.After(hangBound):
 		r.t.Fatal("no reply to the retention request")
+		return nil
+	}
+}
+
+// sentReply returns the reply that serveRetention has already sent to rq. It
+// does not wait.
+func sentReply(t *testing.T, rq retentionRequest) error {
+	t.Helper()
+	select {
+	case err := <-rq.reply:
+		return err
+	default:
+		t.Fatal("no reply was sent to the retention request")
 		return nil
 	}
 }
@@ -469,7 +481,7 @@ func TestTU26RunOnStoppedWriterOrEndedContextIsRefused(t *testing.T) {
 				defer cancel()
 				rq := retentionRequest{reply: make(chan error, 1)}
 				r.w.serveRetention(ctx, nil, nil, rq)
-				wantRule(t, r.reply(rq), writerName, ruleRetention)
+				wantRule(t, sentReply(t, rq), writerName, ruleRetention)
 				if *calls != 0 || begins != 0 || len(*stmts) != 0 || r.events() != 10 {
 					t.Fatalf("%d steps, %d BEGIN, statements %v, %d rows", *calls, begins, *stmts, r.events())
 				}
@@ -574,7 +586,7 @@ func TestTU26RunRetentionRequestKnowsWhenTheCallerLeft(t *testing.T) {
 		t.Fatal("RunRetention did not return")
 	}
 	r.w.serveRetention(context.Background(), nil, nil, rq)
-	wantRule(t, r.reply(rq), writerName, ruleRetention)
+	wantRule(t, sentReply(t, rq), writerName, ruleRetention)
 	if *calls != 0 || len(*stmts) != 0 {
 		t.Fatalf("%d steps ran, statements %v", *calls, *stmts)
 	}
