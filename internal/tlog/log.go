@@ -56,9 +56,10 @@ type Log struct {
 // loaded tree head durable before it returns. It calls fsync on the log
 // directory, on its parents up to the state directory, and on the directories
 // of the tiles that it read. If an fsync fails, OpenLog returns an error and no
-// Log. It repairs nothing.
-func OpenLog(state *os.Root, dir string) (*Log, error) {
-	s, err := Open(state, dir)
+// Log. It repairs nothing. WithSyncFault gets each failed fsync of the Log and
+// of the checkpointer that uses it.
+func OpenLog(state *os.Root, dir string, opts ...Option) (*Log, error) {
+	s, err := Open(state, dir, opts...)
 	if err != nil {
 		return nil, err
 	}
