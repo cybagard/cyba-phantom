@@ -90,7 +90,7 @@ const VKeyName = vkeyName
 // A new key gets a signer state. An entry at checkpoint.state is an error: the
 // function makes no key and keeps the entry. The function writes the key file
 // and the public key file, and syncs the directories. Then it signs a checkpoint
-// of the empty tree (size 0) and writes it as checkpoint.state with the
+// of the empty tree (size 0). It writes that as checkpoint.state with the
 // crash-safe rule of the checkpointer. If that write fails, the function returns
 // an error and the key files stay. The next start then has a key with no signer state.
 // That is a fault for the checkpointer, and the operator decides.

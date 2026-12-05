@@ -159,8 +159,8 @@ func TestTS38_SignerReportsAFailedSync(t *testing.T) {
 }
 
 // T-S-38: only an error that loses data reports. EIO, ENOSPC, EDQUOT and EROFS
-// report at the fsync of a key file and at the fsync of a key directory. Other
-// errors do not.
+// report at the fsync of a key file and of a key directory. Other errors do
+// not.
 func TestTS38_OnlyDataLossErrorsReport(t *testing.T) {
 	for _, step := range []struct {
 		name string

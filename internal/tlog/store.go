@@ -228,8 +228,8 @@ type Store struct {
 // and deletes no file. A delete can fail, or the fsync after the deletes can
 // fail. Then Open returns an error, and some files can be deleted.
 //
-// The options set optional parts. WithSyncFault gets each failed fsync of the
-// log directory, of a tile directory, of the tree head and of a tile.
+// The options set optional parts. WithSyncFault gets each failed fsync of a
+// directory, of the tree head and of a tile.
 func Open(state *os.Root, dir string, opts ...Option) (*Store, error) {
 	report := reportOf(opts)
 	sub, err := state.OpenRoot(dir)
