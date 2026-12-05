@@ -171,7 +171,8 @@ func TestTS38_NoFileStarts(t *testing.T) {
 
 // T-S-38: a bad fault file refuses the start with lineFault. It can have text
 // that is not one boot id. It can have the wrong mode, owner or link count. It
-// can be a link or not a regular file. The start opens no log.
+// can be a link or not a regular file. An old file that cannot be removed
+// refuses too. The start opens no log.
 func TestTS38_BadFaultFileRefuses(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -210,6 +211,16 @@ func TestTS38_BadFaultFileRefuses(t *testing.T) {
 			if err := os.Link(r.file(), filepath.Join(r.runtime, "other")); err != nil {
 				t.Fatal(err)
 			}
+		}},
+		{"old file cannot be removed", func(t *testing.T, r *faultRig) {
+			if os.Geteuid() == 0 {
+				t.Skip("root can remove a file in a directory that has no write bit")
+			}
+			writeFault(t, r, bootEarly+"\n")
+			if err := os.Chmod(r.runtime, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(r.runtime, 0o700) })
 		}},
 		{"another owner", func(t *testing.T, r *faultRig) {
 			if os.Geteuid() != 0 {
@@ -373,24 +384,6 @@ func TestTS38_FaultFileThatCannotBeExaminedRefuses(t *testing.T) {
 			}
 		}
 	}})
-	line := r.start(t, testParams(t, "events.db"), bootNow, r.o.deps())
-	if line != lineFault || r.o.log != 0 {
-		t.Errorf("line %q, log opens %d; want %q, 0", line, r.o.log, lineFault)
-	}
-}
-
-// T-S-38: a fault file of an earlier boot that cannot be removed refuses the
-// start with lineFault. The runtime directory has no write bit.
-func TestTS38_FaultFileThatCannotBeRemovedRefuses(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root can remove a file in a directory that has no write bit")
-	}
-	r := newFaultRig(t)
-	writeFault(t, r, bootEarly+"\n")
-	if err := os.Chmod(r.runtime, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(r.runtime, 0o700) })
 	line := r.start(t, testParams(t, "events.db"), bootNow, r.o.deps())
 	if line != lineFault || r.o.log != 0 {
 		t.Errorf("line %q, log opens %d; want %q, 0", line, r.o.log, lineFault)
