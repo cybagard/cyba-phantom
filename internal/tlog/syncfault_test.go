@@ -158,44 +158,102 @@ func TestTS38_SignerReportsAFailedSync(t *testing.T) {
 	}
 }
 
-// T-S-38: only an error that loses data reports. EIO, ENOSPC, EDQUOT and EROFS
-// report at the fsync of a key file and of a key directory. Other errors do
-// not.
-func TestTS38_OnlyDataLossErrorsReport(t *testing.T) {
-	for _, step := range []struct {
-		name string
-		fail func(step, name string) bool
-	}{
-		{"sync", on("sync", named(keyFile+".tmp"))},
-		{"dirsync", on("dirsync", named(keysDir))},
-	} {
-		for _, c := range []struct {
-			name string
-			err  error
-			want int
-		}{
-			{"EIO", syscall.EIO, 1},
-			{"ENOSPC", syscall.ENOSPC, 1},
-			{"EDQUOT", syscall.EDQUOT, 1},
-			{"EROFS", syscall.EROFS, 1},
-			{"EMFILE", syscall.EMFILE, 0},
-			{"EACCES", syscall.EACCES, 0},
-			{"ENOMEM", syscall.ENOMEM, 0},
-			{"other", errors.New("other"), 0},
-		} {
-			t.Run(step.name+" "+c.name, func(t *testing.T) {
-				root, _ := newState(t)
-				report, reports := counter()
-				in := inject(t)
-				in.fail, in.err = step.fail, c.err
-				if _, err := LoadOrCreateSigner(root, nil, testOrigin, false, 0, WithSyncFault(report)); err == nil {
-					t.Fatal("the first start did not fail")
+// lowFiles lowers the soft limit of open files to the lowest free descriptor,
+// so that the next open fails with EMFILE. The test cannot run in parallel.
+func lowFiles(t *testing.T) {
+	t.Helper()
+	var old syscall.Rlimit
+	must(t, syscall.Getrlimit(syscall.RLIMIT_NOFILE, &old))
+	t.Cleanup(func() { syscall.Setrlimit(syscall.RLIMIT_NOFILE, &old) })
+	f, err := os.Open(os.DevNull)
+	must(t, err)
+	low := old
+	low.Cur = uint64(f.Fd())
+	must(t, f.Close())
+	must(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &low))
+}
+
+// T-S-38: a failed fsync call reports one time, for any error. A failed open
+// of a directory, a failed close, a rename and a write do not report. A failed
+// sync that comes with a failed removal of the temporary file reports too.
+func TestTS38_OnlyAFailedFsyncCallReports(t *testing.T) {
+	type failer func(t *testing.T) func(step, name string) bool
+	plain := func(f func(step, name string) bool) failer {
+		return func(*testing.T) func(string, string) bool { return f }
+	}
+	// afterLink acts at the removal of the temporary public key file after the
+	// link: the second removal. It fails the step when act gives true.
+	afterLink := func(act func(t *testing.T) bool, also func(step, name string) bool) failer {
+		return func(t *testing.T) func(string, string) bool {
+			n := 0
+			return func(step, name string) bool {
+				if step == "remove" && name == vkeyFile+".tmp" {
+					n++
+					return n == 2 && act(t)
 				}
-				if *reports != c.want {
-					t.Errorf("%d reports, want %d", *reports, c.want)
-				}
-			})
+				return also != nil && also(step, name)
+			}
 		}
+	}
+	type tc struct {
+		name string
+		mode string // "append", "create" (a key) or "rewrite" (the public key)
+		fail failer
+		err  error // the failure, or EIO
+		want int
+	}
+	var cases []tc
+	for _, e := range []error{syscall.ENODATA, syscall.EIO, syscall.ETIMEDOUT} {
+		cases = append(cases,
+			tc{"head file " + e.Error(), "append", plain(on("sync", named(headName+tmpSuffix))), e, 1},
+			tc{"tile file " + e.Error(), "append", plain(on("sync", func(n string) bool { return n != headName+tmpSuffix })), e, 1})
+	}
+	cases = append(cases,
+		tc{"directory sync of a log", "append", plain(on("dirsync", anyName)), syscall.ENODATA, 1},
+		tc{"directory sync of keys", "create", plain(on("dirsync", named(keysDir))), syscall.ENODATA, 1},
+		tc{"directory does not open", "create", afterLink(func(t *testing.T) bool { lowFiles(t); return false }, nil), nil, 0},
+		tc{"rename", "append", plain(on("rename", anyName)), syscall.EIO, 0},
+		tc{"write", "append", plain(on("write", anyName)), syscall.ENOSPC, 0},
+		tc{"close", "append", plain(on("close", anyName)), syscall.EIO, 0},
+		tc{"sync joined with a failed removal", "rewrite",
+			afterLink(func(*testing.T) bool { return true }, on("dirsync", named("."))), syscall.EIO, 1},
+		tc{"failed removal alone", "rewrite", afterLink(func(*testing.T) bool { return true }, nil), syscall.EIO, 0})
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			report, reports := counter()
+			in := inject(t)
+			var err error
+			switch c.mode {
+			case "append":
+				state, _ := newLogState(t)
+				l, e := OpenLog(state, "tlog", WithSyncFault(report))
+				must(t, e)
+				t.Cleanup(func() { l.Close() })
+				in.fail, in.err = c.fail(t), c.err
+				_, err = l.AppendBatch(batchOf(0, 3))
+			case "create":
+				root, _ := newState(t)
+				in.fail, in.err = c.fail(t), c.err
+				_, err = LoadOrCreateSigner(root, nil, testOrigin, false, 0, WithSyncFault(report))
+			case "rewrite":
+				root, dir := newState(t)
+				_, e := LoadOrCreateSigner(root, nil, testOrigin, false, 0)
+				must(t, e)
+				must(t, os.Remove(filepath.Join(dir, vkeyName)))
+				in.fail, in.err = c.fail(t), c.err
+				_, e = LoadOrCreateSigner(root, nil, testOrigin, true, 0, WithSyncFault(report))
+				must(t, e)
+			}
+			if c.mode != "rewrite" && err == nil {
+				t.Fatal("the call did not fail")
+			}
+			if c.name == "directory does not open" && !errors.Is(err, syscall.EMFILE) {
+				t.Fatalf("the call gave %v, want EMFILE at the open of a directory", err)
+			}
+			if *reports != c.want {
+				t.Errorf("%d reports, want %d", *reports, c.want)
+			}
+		})
 	}
 }
 
