@@ -203,7 +203,7 @@ func TestTS38_OnlyAFailedFsyncCallReports(t *testing.T) {
 			report, reports := counter()
 			in, n := inject(t), 0
 			in.err = c.err
-			// The second removal of the public key temporary file follows the link.
+			// The second removal of the temporary public key follows the link.
 			hook := func(step, name string) bool {
 				if step == "remove" && name == vkeyFile+".tmp" {
 					if n++; n == 2 && c.after != nil {
