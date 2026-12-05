@@ -368,7 +368,7 @@ func hundredDays(t *testing.T, db *sql.DB, st int64) string {
 func hundredRun(t *testing.T, r *rig, s *Schedule, st time.Time, withCap bool) string {
 	t.Helper()
 	capDatasetAt(t, r, st)
-	s.limit, s.run = capRunLimit, serveWithRun(r)
+	s.limit, s.run = hangBound, serveWithRun(r)
 	s.runOnce(context.Background())
 	if !withCap {
 		return hundredDays(t, r.db, st.UnixMilli())
