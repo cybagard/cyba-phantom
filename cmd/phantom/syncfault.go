@@ -26,14 +26,15 @@ const (
 
 	// The fixed lines of a refused start. No line has a path or a value from
 	// the environment or from a file. Each cause has one line:
-	//   - RUNTIME_DIRECTORY is not set, is empty, or is set more than one
-	//     time: lineEnv.
-	//   - The runtime path is not one clean absolute path, or "/" or a part of
-	//     the path does not open, or the rule refuses it: lineRuntime.
+	//   - RUNTIME_DIRECTORY is unset, empty or repeated: lineEnv.
+	//   - The runtime path is not one clean absolute path: lineRuntime. The
+	//     same line is for "/" or a part that does not open, or a path that
+	//     the rule refuses.
 	//   - The boot id cannot be read, or is not valid: lineBootID.
 	//   - The fault file has the boot id of this boot: lineRestart.
-	//   - The fault file is not valid (text, link, type, owner, link count),
-	//     cannot be read, or an old one cannot be removed: lineFault.
+	//   - The fault file is not valid (text, link, type, owner, link count):
+	//     lineFault. The same line is for a file that cannot be read, and for
+	//     an old file that cannot be removed.
 	lineRestart = "phantom: the log had a sync error in this boot; restart the host"
 	lineFault   = "phantom: the sync fault file is not valid, cannot be read, or cannot be removed"
 	lineBootID  = "phantom: the boot id of the host cannot be read or is not valid"

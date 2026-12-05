@@ -169,9 +169,9 @@ func TestTS38_NoFileStarts(t *testing.T) {
 	}
 }
 
-// T-S-38: a fault file that is not one boot id, that has the wrong mode, owner
-// or link count, or that is not a regular file refuses the start with
-// lineFault. The start opens no log.
+// T-S-38: a bad fault file refuses the start with lineFault. It can have text
+// that is not one boot id. It can have the wrong mode, owner or link count. It
+// can be a link or not a regular file. The start opens no log.
 func TestTS38_BadFaultFileRefuses(t *testing.T) {
 	for _, c := range []struct {
 		name string

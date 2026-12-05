@@ -34,8 +34,8 @@ func reportOf(opts []Option) func() {
 
 // reportSync calls report when err matches safefile.ErrFsyncFailed. The cause
 // can be any error. A joined error matches when one part of it matches. A
-// failed open or close of a directory, a failed close of a file, and a refusal
-// of the directory rule do not match. Thus they do not report.
+// failed open or close of a directory does not match. A failed close of a file
+// does not match. A refusal of the directory rule does not match.
 func reportSync(report func(), err error) {
 	if report != nil && errors.Is(err, safefile.ErrFsyncFailed) {
 		report()

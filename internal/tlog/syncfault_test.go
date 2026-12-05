@@ -158,8 +158,8 @@ func TestTS38_SignerReportsAFailedSync(t *testing.T) {
 	}
 }
 
-// lowFiles lowers the soft limit of open files to the lowest free descriptor,
-// so that the next open fails with EMFILE. The test cannot run in parallel.
+// lowFiles lowers the soft limit of open files to the lowest free descriptor.
+// The next open then fails with EMFILE. The test cannot run in parallel.
 func lowFiles(t *testing.T) {
 	t.Helper()
 	var old syscall.Rlimit
