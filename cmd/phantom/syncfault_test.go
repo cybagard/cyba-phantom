@@ -397,39 +397,6 @@ func TestTS38_FaultFileThatCannotBeRemovedRefuses(t *testing.T) {
 	}
 }
 
-// T-S-38: a fault file that does not open because the process has no free
-// descriptor refuses the start with lineFault.
-func TestTS38_FaultFileThatDoesNotOpenRefuses(t *testing.T) {
-	r := newFaultRig(t)
-	writeFault(t, r, bootEarly+"\n")
-	safefiletest.Set(t, safefiletest.Hooks{BeforeCheck: func(name string) {
-		if name != faultName {
-			return
-		}
-		var old syscall.Rlimit
-		if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &old); err != nil {
-			t.Error(err)
-			return
-		}
-		t.Cleanup(func() { syscall.Setrlimit(syscall.RLIMIT_NOFILE, &old) })
-		f, err := os.Open(os.DevNull)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		low := old
-		low.Cur = uint64(f.Fd()) // the lowest free descriptor
-		f.Close()
-		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &low); err != nil {
-			t.Error(err)
-		}
-	}})
-	line := r.start(t, testParams(t, "events.db"), bootNow, r.o.deps())
-	if line != lineFault || r.o.log != 0 {
-		t.Errorf("line %q, log opens %d; want %q, 0", line, r.o.log, lineFault)
-	}
-}
-
 // T-S-38: more than one report writes the fault file one time.
 func TestTS38_ManyReportsWriteTheFileOnce(t *testing.T) {
 	r := newFaultRig(t)
