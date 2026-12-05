@@ -24,13 +24,21 @@ const (
 	// runtimeEnv is the variable that systemd sets for RuntimeDirectory.
 	runtimeEnv = "RUNTIME_DIRECTORY"
 
-	// The fixed lines of a refused start. Each line names one cause. No line
-	// has a path or a value from the environment or from a file.
+	// The fixed lines of a refused start. No line has a path or a value from
+	// the environment or from a file. Each cause has one line:
+	//   - RUNTIME_DIRECTORY is not set, is empty, or is set more than one
+	//     time: lineEnv.
+	//   - The runtime path is not one clean absolute path, or "/" or a part of
+	//     the path does not open, or the rule refuses it: lineRuntime.
+	//   - The boot id cannot be read, or is not valid: lineBootID.
+	//   - The fault file has the boot id of this boot: lineRestart.
+	//   - The fault file is not valid (text, link, type, owner, link count),
+	//     cannot be read, or an old one cannot be removed: lineFault.
 	lineRestart = "phantom: the log had a sync error in this boot; restart the host"
-	lineFault   = "phantom: the sync fault file is not valid"
+	lineFault   = "phantom: the sync fault file is not valid, cannot be read, or cannot be removed"
 	lineBootID  = "phantom: the boot id of the host cannot be read or is not valid"
 	lineEnv     = "phantom: RUNTIME_DIRECTORY is not set, is empty, or is set more than once"
-	lineRuntime = "phantom: the runtime directory is not valid"
+	lineRuntime = "phantom: the runtime directory is not valid or does not open"
 )
 
 var (
@@ -41,7 +49,8 @@ var (
 	faultRule         = safefile.Rule{
 		Type: safefile.Regular, Owner: safefile.OwnerSelf, Exact: 0o600, OneLink: true, MaxSize: faultMax,
 	}
-	// The runtime directory is on tmpfs, so the write needs no directory sync.
+	// A systemd runtime directory is on tmpfs, so the write needs no directory
+	// sync.
 	faultWrite = safefile.WriteRule{Mode: 0o600, Temp: safefile.TempFixed, NoDirSync: true, Dir: runtimeRule}
 )
 
@@ -88,9 +97,9 @@ func (s *storePart) faultReport() func() {
 	return s.fault.report
 }
 
-// checkBoot runs the boot check before the first call of tlog. It sets
-// s.bootLine to the fixed line of a refused start. Else it sets s.fault. A
-// start with no runtime directory is refused.
+// checkBoot runs the boot check before the first call of tlog. With BootCheck
+// false it does nothing. Else it sets s.bootLine to the fixed line of a refused
+// start, or it sets s.fault. A start with no runtime directory is refused.
 func (s *storePart) checkBoot(p startParams, d startDeps, lg *slog.Logger) {
 	if !p.BootCheck {
 		return
@@ -143,7 +152,8 @@ func openRuntimeDir(p string) (*os.Root, error) {
 
 // clearFault reads the fault file of dir. It returns the refusal line, or "".
 // A file of this boot gives lineRestart. A file that is not valid, or that
-// cannot be examined, gives lineFault. A file of an earlier boot is removed.
+// cannot be read, gives lineFault. A file of an earlier boot is removed. If
+// the remove fails, the line is lineFault.
 func clearFault(dir *os.Root, boot string, lg *slog.Logger) string {
 	b, err := safefile.ReadFile(dir, faultName, faultRule)
 	if errors.Is(err, safefile.ErrExamine) && errors.Is(err, fs.ErrNotExist) {
@@ -160,7 +170,7 @@ func clearFault(dir *os.Root, boot string, lg *slog.Logger) string {
 		return lineRestart
 	}
 	if err := dir.Remove(faultName); err != nil {
-		return lineRuntime
+		return lineFault
 	}
 	lg.Info("sync fault file of an earlier boot removed")
 	return ""

@@ -1471,7 +1471,10 @@ func TestTI03_ColdStartBinary(t *testing.T) {
 	plainLn.Close()
 	der := seedCache(t, startParams{Root: stateDir, CacheDir: "certs"}, ca)
 	// The start needs a runtime directory of the user, with mode 0700.
-	runtimeDir := t.TempDir()
+	runtimeDir, rerr := filepath.EvalSymlinks(t.TempDir())
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
 	if err := os.Chmod(runtimeDir, 0o700); err != nil {
 		t.Fatal(err)
 	}

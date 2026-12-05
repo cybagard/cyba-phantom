@@ -169,8 +169,9 @@ func TestTS38_NoFileStarts(t *testing.T) {
 	}
 }
 
-// T-S-38: a fault file that is not one boot id, a link, or not a regular file
-// refuses the start. The start opens no log.
+// T-S-38: a fault file that is not one boot id, that has the wrong mode, owner
+// or link count, or that is not a regular file refuses the start with
+// lineFault. The start opens no log.
 func TestTS38_BadFaultFileRefuses(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -201,6 +202,21 @@ func TestTS38_BadFaultFileRefuses(t *testing.T) {
 		}},
 		{"directory", func(t *testing.T, r *faultRig) {
 			if err := os.Mkdir(r.file(), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"second hard link", func(t *testing.T, r *faultRig) {
+			writeFault(t, r, bootEarly+"\n")
+			if err := os.Link(r.file(), filepath.Join(r.runtime, "other")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"another owner", func(t *testing.T, r *faultRig) {
+			if os.Geteuid() != 0 {
+				t.Skip("the test needs root to change the owner of a file")
+			}
+			writeFault(t, r, bootEarly+"\n")
+			if err := os.Chown(r.file(), 65534, 65534); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -355,6 +371,57 @@ func TestTS38_FaultFileThatCannotBeExaminedRefuses(t *testing.T) {
 			if err := os.Chmod(r.runtime, 0o600); err != nil {
 				t.Error(err)
 			}
+		}
+	}})
+	line := r.start(t, testParams(t, "events.db"), bootNow, r.o.deps())
+	if line != lineFault || r.o.log != 0 {
+		t.Errorf("line %q, log opens %d; want %q, 0", line, r.o.log, lineFault)
+	}
+}
+
+// T-S-38: a fault file of an earlier boot that cannot be removed refuses the
+// start with lineFault. The runtime directory has no write bit.
+func TestTS38_FaultFileThatCannotBeRemovedRefuses(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can remove a file in a directory that has no write bit")
+	}
+	r := newFaultRig(t)
+	writeFault(t, r, bootEarly+"\n")
+	if err := os.Chmod(r.runtime, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(r.runtime, 0o700) })
+	line := r.start(t, testParams(t, "events.db"), bootNow, r.o.deps())
+	if line != lineFault || r.o.log != 0 {
+		t.Errorf("line %q, log opens %d; want %q, 0", line, r.o.log, lineFault)
+	}
+}
+
+// T-S-38: a fault file that does not open because the process has no free
+// descriptor refuses the start with lineFault.
+func TestTS38_FaultFileThatDoesNotOpenRefuses(t *testing.T) {
+	r := newFaultRig(t)
+	writeFault(t, r, bootEarly+"\n")
+	safefiletest.Set(t, safefiletest.Hooks{BeforeCheck: func(name string) {
+		if name != faultName {
+			return
+		}
+		var old syscall.Rlimit
+		if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &old); err != nil {
+			t.Error(err)
+			return
+		}
+		t.Cleanup(func() { syscall.Setrlimit(syscall.RLIMIT_NOFILE, &old) })
+		f, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		low := old
+		low.Cur = uint64(f.Fd()) // the lowest free descriptor
+		f.Close()
+		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &low); err != nil {
+			t.Error(err)
 		}
 	}})
 	line := r.start(t, testParams(t, "events.db"), bootNow, r.o.deps())
