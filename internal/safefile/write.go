@@ -33,6 +33,13 @@ var (
 // a temporary file matches it only when it comes after a link.
 var ErrMayBeRenamed = errors.New("safefile: write: new file may be in place")
 
+// ErrFsyncFailed is not a step. A *WriteError matches it when the fsync call
+// itself, or its test hook, failed. It does not match when a directory does
+// not open, or when a rule refuses the directory. It does not match when a
+// file or a directory does not close. The cause can be any error. A cause that
+// matches it makes the error of any other step match too.
+var ErrFsyncFailed = errors.New("safefile: write: fsync call failed")
+
 // WriteError is the failure of one step of a write. Its text is the fixed text
 // of the step and holds no path. A Cause that wraps an error keeps it as given.
 // Such a cause can come from the check callback and can hold a path.
@@ -42,6 +49,8 @@ type WriteError struct {
 
 	// After is true when the step ran after the rename or the link.
 	After bool
+
+	fsync bool // the fsync call failed: only stepFail sets it
 }
 
 // Error gives the fixed text of the step.
@@ -67,6 +76,9 @@ func (e *WriteError) Unwrap() []error {
 	}
 	if e.mayBeRenamed() {
 		errs = append(errs, ErrMayBeRenamed)
+	}
+	if e.fsync {
+		errs = append(errs, ErrFsyncFailed)
 	}
 	return errs
 }
@@ -115,13 +127,21 @@ func runStep(h *seam.Hooks, step, name string, after bool, fn func() error) erro
 			if errors.Is(err, seam.Crash) {
 				return seam.Crash
 			}
-			return writeFail(stepErrs[step], err, after)
+			return stepFail(step, err, after)
 		}
 	}
 	if err := fn(); err != nil {
-		return writeFail(stepErrs[step], err, after)
+		return stepFail(step, err, after)
 	}
 	return nil
+}
+
+// stepFail is writeFail for a failed step of runStep. It marks the failure of
+// the fsync steps, for any error.
+func stepFail(step string, cause error, after bool) error {
+	err := writeFail(stepErrs[step], cause, after).(*WriteError)
+	err.fsync = step == "sync" || step == "dirsync"
+	return err
 }
 
 // syncCloser is the part of *os.File that syncAndClose needs.
@@ -177,7 +197,9 @@ func dirRoot(root *os.Root, dir string, r Rule) (*os.Root, func() error, error) 
 // Each error other than seam.Crash is a *WriteError with the step ErrDirSync.
 // It holds the refusal of OpenRoot, the sync error or the close error as its
 // cause. Each such error matches ErrMayBeRenamed, also when no rename came
-// before the call. A nil root, or a rule that is not a rule for a directory,
+// before the call. A failed sync call of the directory, or its Step hook, also
+// matches ErrFsyncFailed. A refusal, or a directory that does not open or
+// close, does not. A nil root, or a rule that is not a rule for a directory,
 // gives ErrRule. A Step hook that gives seam.Crash makes SyncDir return that
 // error.
 func SyncDir(root *os.Root, dir string, r Rule) error {

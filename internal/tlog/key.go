@@ -83,9 +83,11 @@ const VKeyName = vkeyName
 // equal origin (tlog.origin).
 //
 // The function makes a new key only on the first start. That needs no key
-// file, no signed checkpoint (signed), and tree size 0. If the key is missing
-// and signed is true, the function returns an error. The same holds when the
-// tree has leaves. The function makes no key then (SEC-16).
+// file, no sign of an earlier key (signed), and tree size 0. A sign is a
+// signer state or a spool entry. It is also a checkpoint row. Or it is an
+// event row with a leaf index, or a store entry that did not open. If the key
+// is missing and signed is true, the function returns an error. The same holds
+// when the tree has leaves. The function makes no key then (SEC-16).
 //
 // A new key gets a signer state. An entry at checkpoint.state is an error: the
 // function makes no key and keeps the entry. The function writes the key file
@@ -126,7 +128,7 @@ func LoadOrCreateSigner(root *os.Root, log *slog.Logger, origin string, signed b
 		}
 	}
 	if signed || treeSize > 0 {
-		return nil, keyError(path, "is missing but the log has a signed checkpoint or leaves; no new key is made")
+		return nil, keyError(path, "is missing but the state directory may hold a signed checkpoint, evidence or leaves; no new key is made")
 	}
 	signer, err := createSigner(root, log, path, origin, report)
 	if err == nil {

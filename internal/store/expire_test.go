@@ -341,11 +341,12 @@ func TestTU11RunStepsDeletesOldIPCounterRows(t *testing.T) {
 }
 
 // runWith runs steps through the writer of r, which Run serves. The writer
-// has ended when it returns.
+// has ended when it returns. The run has a hang bound, not a run limit, so a
+// slow machine does not end it early.
 func runWith(t *testing.T, r *rig, steps []retentionStep) error {
 	t.Helper()
 	_, cancel := r.launchCancelable(context.Background())
-	ctx, cancelRun := context.WithTimeout(context.Background(), waitFor)
+	ctx, cancelRun := context.WithTimeout(context.Background(), hangBound)
 	defer cancelRun()
 	err := r.w.runSteps(ctx, steps)
 	r.stopRun(cancel)
@@ -464,11 +465,12 @@ func TestTU11EventTimeIsTDelForBadRawDays(t *testing.T) {
 func TestTU11RunStepsRefusesBadEventsDays(t *testing.T) {
 	for _, days := range []int{0, 91} {
 		t.Run(fmt.Sprint(days, " days"), func(t *testing.T) {
-			r := newRig(t, 100)
 			at := rollCutoff(90) - 10*rawDay
+			// The evidence row has a leaf in the log. So the writer passes its
+			// start check, and the run reaches the step.
+			r := evidenceRig(t, []string{"score_change"}, []int64{at})
 			expireCaseNamed("token").add(t, r.db, at)
 			expireCaseNamed("session").add(t, r.db, at)
-			addEventAt(t, r.db, "score_change", at)
 			if err := runWith(t, r, runSteps(rollTDel, rollTDel, rollTDel, 7, 30, days)); err == nil || r.w.Healthy() {
 				t.Fatalf("run error %v, healthy %v; want an error and a stopped writer", err, r.w.Healthy())
 			}

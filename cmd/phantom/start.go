@@ -286,17 +286,25 @@ func (s *storePart) openDB(p startParams, d startDeps) (*sql.DB, error) {
 	return db, nil
 }
 
-// hasSignedCheckpoint tells if the store has a checkpoint row or the spool has
-// an entry. Then an earlier key signed a checkpoint, even when the key files,
-// the signer state and the log are gone. The rows of a store that did not open
-// are unknown. So an entry at storePath counts as a signed checkpoint. A
-// storePath that cannot be examined gives an error. Without an entry at
-// storePath, only the spool counts.
-func (s *storePart) hasSignedCheckpoint(storePath string) (bool, error) {
+// hasKeyHistory tells if an earlier key signed, or could have signed. That is
+// true when the store has a checkpoint row or an event row with a leaf index.
+// It is also true when the spool has an entry. This holds even when the key
+// files, the signer state and the log are gone. A request, refused or beacon
+// row has no leaf index. It does not count. The rows of a store that did not
+// open are unknown. So an entry at storePath counts as a sign of an earlier
+// key. A storePath that cannot be examined gives an error. Without an entry
+// at storePath, only the spool counts.
+func (s *storePart) hasKeyHistory(storePath string) (bool, error) {
 	if s.db != nil {
-		var found bool
-		if err := s.db.QueryRow("SELECT EXISTS (SELECT 1 FROM checkpoint)").Scan(&found); err != nil || found {
-			return found, err
+		// The second query reads the partial index event_leaf only.
+		for _, q := range []string{
+			"SELECT EXISTS (SELECT 1 FROM checkpoint)",
+			"SELECT EXISTS (SELECT 1 FROM event WHERE leaf_index IS NOT NULL)",
+		} {
+			var found bool
+			if err := s.db.QueryRow(q).Scan(&found); err != nil || found {
+				return found, err
+			}
 		}
 	} else if _, err := s.root.Lstat(storePath); err == nil {
 		return true, nil
@@ -352,15 +360,16 @@ func sameKey(signer note.Signer, v note.Verifier) error {
 
 // startCheckpointer gives the checkpointer the checkpoint row sink over the
 // spool. The sink has the writer, or nil. startCheckpointer makes a new key
-// only on a first start (SEC-16). A checkpoint row, a spool entry, or an error
-// on a read of either gives no new key. A store that did not open but has an
-// entry at its path also gives no new key.
+// only on a first start (SEC-16). These give no new key: a checkpoint row, an
+// event row with a leaf index, or a spool entry. An error on a read of any of
+// them gives no new key. A store that did not open but has an entry at its
+// path also gives no new key.
 func (s *storePart) startCheckpointer(p startParams, d startDeps, lg *slog.Logger) error {
 	_, exists, err := tlog.SignerState(s.root)
 	if err != nil {
 		return err
 	}
-	signed, err := s.hasSignedCheckpoint(p.StorePath)
+	signed, err := s.hasKeyHistory(p.StorePath)
 	if err != nil {
 		return err
 	}
