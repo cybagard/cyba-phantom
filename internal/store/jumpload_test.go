@@ -140,13 +140,13 @@ const (
 	loadFactor = 5000
 	// loadSlack is the time that the runner can use between its last step
 	// call and the end of the chunk. In that time, the runner checks the
-	// budget and ends the chunk. This took at most 39 µs of real time in 200
-	// runs with -race. The test allows 5 ms of real time, written in test
+	// budget and ends the chunk. In 200 runs with -race, this took at most
+	// 17 µs of real time. The test allows 5 ms of real time, written in test
 	// clock time. The wide margin keeps a busy host from failing the test.
 	loadSlack = 5 * time.Millisecond * loadFactor
 	// loadCallMax is the bound on one step call, in real time, without -race.
-	// In 400 runs without -race, the longest call of a run took 2.3 to
-	// 10.4 ms. The bound is about 2.4 times the longest of these.
+	// In 400 runs without -race, the longest call of a run took 2.4 to
+	// 4.5 ms. The bound is more than 5 times the longest of these.
 	loadCallMax = 25 * time.Millisecond
 )
 
@@ -161,12 +161,12 @@ func (c *loadClock) now() time.Time {
 	return c.t0.Add((time.Since(c.t0) - time.Duration(c.paused.Load())) * loadFactor)
 }
 
-// Each probe column counts rows that only one corrected step can change with
-// this data. A call that lowers a column is a call of that step. The raw delete
-// removes the refused rows (60 d). The event delete removes the callbacks of
-// 120 d. The field clear clears the callbacks of 60 d. The 7-day step clears
-// the addresses of the sessions of 40 d. The session delete removes the
-// sessions of 120 d.
+// Each probe column is a count of rows. With this data, only one corrected
+// step can lower each count. A call that lowers a count is a call of that step.
+// The raw delete removes the refused rows (60 d). The event delete removes the
+// callbacks of 120 d. The field clear clears the fields of the callbacks of
+// 60 d. The 7-day step clears the addresses of the sessions of 40 d. The
+// session delete removes the sessions of 120 d.
 const loadProbeSQL = `SELECT
 	(SELECT count(*) FROM event WHERE kind = 'refused'),
 	(SELECT count(*) FROM event WHERE kind <> 'refused' AND ts < ?1),
@@ -194,11 +194,11 @@ type loadChunk struct {
 }
 
 // loadCheckAges checks the data of the chunk test with the oracle. The grace
-// rows move the time of a row by 15.8 d. A row of more than 90 d stays older
-// than 90 d. Each other row stays younger than 90 d. It also stays older than
-// the cutoff of its step. That is 30 d for events and 7 d for sessions.
-// So the refused rows, which are at 60 d, are older than 30 d and younger than
-// 90 d. Only the raw delete can remove them.
+// rows move the time of a row by at most 15.8 d. A row of more than 90 d
+// stays older than 90 d. Each other row stays younger than 90 d. It also stays
+// older than the cutoff of its step. That is 30 d for events and 7 d for
+// sessions. So the refused rows, which are at 60 d, are older than 30 d and
+// younger than 90 d. Only the raw delete can remove them.
 func loadCheckAges(t *testing.T, db *sql.DB, grace []graceRow) {
 	t.Helper()
 	old := rollCutoff(90)
@@ -233,7 +233,7 @@ func loadCheckAges(t *testing.T, db *sql.DB, grace []graceRow) {
 // budget plus its last step call plus loadSlack. Without -race, one step call
 // takes less than loadCallMax of real time. With -race, the test logs the
 // longest call. The probes find the step of a call by the rows that it
-// changes. Each probe column has rows that only one step can change. Each
+// changes. Only one step can lower the count of each probe column. Each
 // corrected step has work in 2 or more chunks.
 func TestTU27ChunksWith360GraceRowsEndInTheirBudget(t *testing.T) {
 	r := newRig(t, 8)
@@ -386,8 +386,8 @@ func hundredRun(t *testing.T, r *rig, s *Schedule, st time.Time, withCap bool) s
 // 4 min for each minute of boot clock. Each case runs with no cap and with the
 // cap of TestTU11CapRunOverAHundredDays. The result is that of the same run on
 // a writer with no sensor clock. A run on the wall clock differs. With the wall
-// clock 40 d back, it keeps 7 000 request rows, not 3 000. With the wall clock
-// 40 d ahead, it keeps none.
+// clock 40 d back and no cap, it keeps 7 000 request rows, not 3 000. With the
+// wall clock 40 d ahead, it keeps none.
 func TestTU11HundredDayRunUsesSensorTimeNotTheWallClock(t *testing.T) {
 	want := map[bool]string{}
 	for _, withCap := range []bool{false, true} {
