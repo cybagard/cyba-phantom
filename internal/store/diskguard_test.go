@@ -246,7 +246,7 @@ func TestTI16_RetentionRunsInAPause(t *testing.T) {
 	r.w.disk = func() (float64, error) { return 0.99, nil }
 	r.w.paused.Store(true)
 	pragmas := r.recordPragmas()
-	if err := r.retain(waitFor); err != nil {
+	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
 	if r.events() != 0 || len(*pragmas) != len(wantCheckpoint) || !r.w.Paused() || !r.w.Healthy() {

@@ -90,7 +90,7 @@ func TestTU11IPStepClearsOldRowsInChunks(t *testing.T) {
 	cut := ipCutoff(7)
 	addSessions(t, r.db, "old", 0, 2500, cut-1_000_000, 1, "192.0.2.1")
 	addSessions(t, r.db, "young", 0, 100, cut+1_000_000, 1, "192.0.2.2")
-	if err := r.retain(waitFor); err != nil {
+	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
 	var old, young int
@@ -130,7 +130,7 @@ func TestTU11IPStepBoundary(t *testing.T) {
 			if _, err := r.db.Exec(q, cut-1, ipTPriv.UnixMilli()); err != nil {
 				t.Fatal(err)
 			}
-			if err := r.retain(waitFor); err != nil {
+			if err := r.retain(); err != nil {
 				t.Fatal(err)
 			}
 			want := map[string]bool{"before0": true, "at0": false, "after0": false, "none0": true, "oldest0": true, "returning": true}
@@ -159,7 +159,7 @@ func TestTU11IPStepCoversRequestAndRefusedSessions(t *testing.T) {
 	if err := r.db.QueryRow("SELECT count(*) FROM session WHERE ip IS NOT NULL").Scan(&before); err != nil || before != 4 {
 		t.Fatalf("%d sessions with an ip before the run (want 4): %v", before, err)
 	}
-	if err := r.retain(waitFor); err != nil {
+	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
 	var left string
@@ -173,7 +173,7 @@ func TestTU11IPStepCoversRequestAndRefusedSessions(t *testing.T) {
 // writer is not healthy.
 func wantIPRunStops(t *testing.T, r *rig) {
 	t.Helper()
-	if err := r.retain(waitFor); err == nil || r.w.Healthy() {
+	if err := r.retain(); err == nil || r.w.Healthy() {
 		t.Fatalf("run error %v, healthy %v; want an error and a stopped writer", err, r.w.Healthy())
 	}
 }
@@ -421,7 +421,7 @@ func TestTS33NoAddressResidueAfterTheIPStep(t *testing.T) {
 	if n := found(); n[0] == 0 || n[1] == 0 {
 		t.Fatalf("copies of the markers before the run: %v", n)
 	}
-	if err := r.retain(waitFor); err != nil {
+	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
 	var left int

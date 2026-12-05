@@ -21,6 +21,12 @@ import (
 // seedTS is the ts of the first seeded row. The ts of rig.add is lower.
 const seedTS = 1_000_000
 
+// hangBound is the deadline of the context of a retention run in a test. It is
+// also the longest wait for the reply to a run request. Under CPU load (1 CPU
+// with 5 busy loops), TestTI13RunWithAClockOf91DaysEndsUnderTheCap took at most
+// 131 s in five package passes. That test makes two runs.
+const hangBound = 4 * time.Minute
+
 // seedEvents inserts n request rows with ts = base + i*step. A wide row has a
 // detail text of 300 characters. Only the benchmark asks for wide rows. The
 // seed turns the CHECK constraints off: under the race detector they cost most
@@ -87,11 +93,12 @@ func retentionRig(t *testing.T, rows int, steps ...retentionStep) *rig {
 	return r
 }
 
-// retain starts the writer, asks for one run and returns its result.
-func (r *rig) retain(limit time.Duration) error {
+// retain starts the writer, asks for one run and returns its result. The run
+// has a hang bound, not a run limit, so a slow machine does not end it early.
+func (r *rig) retain() error {
 	r.t.Helper()
 	r.launchCancelable(context.Background())
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	ctx, cancel := context.WithTimeout(context.Background(), hangBound)
 	defer cancel()
 	return r.w.RunRetention(ctx)
 }
@@ -116,14 +123,28 @@ func (r *rig) recordPragmas() *[]string {
 	return &s
 }
 
-// reply waits for the reply of a request that the test queued itself.
+// reply waits for the reply of a request that the Run goroutine serves. The
+// wait ends at hangBound.
 func (r *rig) reply(rq retentionRequest) error {
 	r.t.Helper()
 	select {
 	case err := <-rq.reply:
 		return err
-	case <-time.After(waitFor):
+	case <-time.After(hangBound):
 		r.t.Fatal("no reply to the retention request")
+		return nil
+	}
+}
+
+// sentReply returns the reply that serveRetention has already sent to rq. It
+// does not wait.
+func sentReply(t *testing.T, rq retentionRequest) error {
+	t.Helper()
+	select {
+	case err := <-rq.reply:
+		return err
+	default:
+		t.Fatal("no reply was sent to the retention request")
 		return nil
 	}
 }
@@ -159,7 +180,7 @@ func chunkLog(t *testing.T, rows int, steps ...retentionStep) (r *rig, limits, c
 // more than 1 000 rows.
 func TestTU26RunGivesChunksOfAtMost1000Rows(t *testing.T) {
 	r, _, chunks := chunkLog(t, 10_000, deleteRange(seedTS, math.MaxInt64))
-	if err := r.retain(waitFor); err != nil {
+	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
 	if len(*chunks) < 10 || slices.Max(*chunks) > 1000 || r.events() != 0 {
@@ -172,7 +193,7 @@ func TestTU26RunGivesChunksOfAtMost1000Rows(t *testing.T) {
 // its second statement gets the limit 400. The next chunk changes the rest.
 func TestTU26SecondStatementGetsTheRestOfTheLimit(t *testing.T) {
 	r, limits, chunks := chunkLog(t, 1200, deleteRange(seedTS, seedTS+600), deleteRange(seedTS+600, seedTS+1200))
-	if err := r.retain(waitFor); err != nil {
+	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(*limits, []int{1000, 400, 1000}) || !slices.Equal(*chunks, []int{1000, 200}) || r.events() != 0 {
@@ -187,7 +208,7 @@ func TestTU26EmptyStepListRunsOnlyTheCheckpoint(t *testing.T) {
 	begins := 0
 	r.w.beforeBegin = func() error { begins++; return nil }
 	stmts := r.recordPragmas()
-	if err := r.retain(waitFor); err != nil {
+	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
 	if begins != 0 || !slices.Equal(*stmts, wantCheckpoint) {
@@ -214,7 +235,7 @@ func TestTU26ChunkEndsAtTheTimeBudget(t *testing.T) {
 	r := retentionRig(t, 90, steps...)
 	r.w.clock = func() time.Time { return now }
 	r.w.beforeCommit = func(*sql.Tx) error { perChunk, calls = append(perChunk, calls), 0; return nil }
-	if err := r.retain(waitFor); err != nil {
+	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
 	if want := []int{3, 3, 3}; !slices.Equal(perChunk, want) || r.events() != 0 {
@@ -247,7 +268,7 @@ func TestTU26WaitingBatchCommitsBeforeNextChunk(t *testing.T) {
 				}
 			}))
 			r.w.onCommit = func(n int) { order = append(order, fmt.Sprint("batch ", n)) }
-			if err := r.retain(waitFor); err != nil || addErr != nil {
+			if err := r.retain(); err != nil || addErr != nil {
 				t.Fatal(err, addErr)
 			}
 			if got := strings.Join(order, ", "); got != c.want {
@@ -281,7 +302,7 @@ func TestTU26WaitingRowRequestAndTickAreServedBetweenChunks(t *testing.T) {
 		}
 	}))
 	r.w.tick = tick
-	if err := r.retain(waitFor); err != nil {
+	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
 	if rowsLeft != 0 || ticksLeft != 0 || stored != 1 {
@@ -327,7 +348,7 @@ func TestTU26ChunkErrorStopsTheWriter(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			r := retentionRig(t, 2500, c.steps...)
 			c.set(r.w)
-			err := r.retain(waitFor)
+			err := r.retain()
 			wantRule(t, err, writerName, ruleDatabase)
 			wantRule(t, r.w.Err(), writerName, ruleDatabase)
 			if _, merr := r.marker(); merr != nil || r.w.Healthy() || r.events() != 2500 {
@@ -460,7 +481,7 @@ func TestTU26RunOnStoppedWriterOrEndedContextIsRefused(t *testing.T) {
 				defer cancel()
 				rq := retentionRequest{reply: make(chan error, 1)}
 				r.w.serveRetention(ctx, nil, nil, rq)
-				wantRule(t, r.reply(rq), writerName, ruleRetention)
+				wantRule(t, sentReply(t, rq), writerName, ruleRetention)
 				if *calls != 0 || begins != 0 || len(*stmts) != 0 || r.events() != 10 {
 					t.Fatalf("%d steps, %d BEGIN, statements %v, %d rows", *calls, begins, *stmts, r.events())
 				}
@@ -565,7 +586,7 @@ func TestTU26RunRetentionRequestKnowsWhenTheCallerLeft(t *testing.T) {
 		t.Fatal("RunRetention did not return")
 	}
 	r.w.serveRetention(context.Background(), nil, nil, rq)
-	wantRule(t, r.reply(rq), writerName, ruleRetention)
+	wantRule(t, sentReply(t, rq), writerName, ruleRetention)
 	if *calls != 0 || len(*stmts) != 0 {
 		t.Fatalf("%d steps ran, statements %v", *calls, *stmts)
 	}
@@ -580,7 +601,7 @@ func TestTS33RunEndsWithTruncatedWAL(t *testing.T) {
 		t.Fatalf("WAL before the run: %v, %v", fi, err)
 	}
 	stmts := r.recordPragmas()
-	if err := r.retain(waitFor); err != nil {
+	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
 	var timeout int
@@ -616,7 +637,7 @@ func TestTS33ReaderMakesCheckpointBusyNotAnError(t *testing.T) {
 		t.Fatalf("reader sees %d rows: %v", n, err)
 	}
 	stmts := r.recordPragmas()
-	err = r.retain(10 * time.Second) // a bound for a failure, not a check
+	err = r.retain()
 	if err != nil || r.w.RetentionCheckpointBusy() != 1 || !r.w.Healthy() {
 		t.Fatalf("run: %v, busy %d, healthy %v", err, r.w.RetentionCheckpointBusy(), r.w.Healthy())
 	}
@@ -626,7 +647,9 @@ func TestTS33ReaderMakesCheckpointBusyNotAnError(t *testing.T) {
 	if _, err := conn.ExecContext(context.Background(), "COMMIT"); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), waitFor)
+	// The run has a hang bound, not a run limit, so a slow machine does not
+	// end it early.
+	ctx, cancel := context.WithTimeout(context.Background(), hangBound)
 	defer cancel()
 	if err := r.w.RunRetention(ctx); err != nil {
 		t.Fatal(err)
