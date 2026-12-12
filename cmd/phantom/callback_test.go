@@ -23,19 +23,6 @@ const (
 	cbRowWait = 250 * time.Millisecond
 )
 
-// memoryRoot makes a state directory on a memory filesystem (tmpfs). The test
-// cleanup removes it after the sensor stops.
-func memoryRoot(t *testing.T) string {
-	t.Helper()
-	requireTmpfs(t, "/dev/shm")
-	root, err := os.MkdirTemp("/dev/shm", "phantom-state-")
-	mustOK(t, err)
-	requireTmpfs(t, root)
-	t.Cleanup(func() { os.RemoveAll(root) })
-	mustOK(t, os.Chmod(root, 0o700))
-	return root
-}
-
 // callbackFiles are the files of a test bundle with a page and a callback
 // route. The page has four traps, each in its own slot. So it holds four
 // tokens.

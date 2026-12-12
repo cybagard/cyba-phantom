@@ -1303,7 +1303,9 @@ func TestTS13_KeyOnlyRestoreIsAFault(t *testing.T) {
 	}
 
 	p.Interval = 20 * time.Millisecond
-	s2, q2 := launch(t, p, realDeps)
+	// The second start has no schedule too, so the wait below counts only the
+	// callback row.
+	s2, q2 := launch(t, p, first)
 	if s2.cp == nil {
 		t.Fatal("no checkpointer; want one with the missing-state fault")
 	}

@@ -220,17 +220,6 @@ func serveCfg(t *testing.T, https, plain, ca string, extra ...string) *config.Co
 	return cfg
 }
 
-// diskRoot makes a state directory below the temporary directory of the test.
-// The test cleanup removes it.
-func diskRoot(t *testing.T) string {
-	t.Helper()
-	root := t.TempDir()
-	if err := os.Chmod(root, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return root
-}
-
 // tempState returns the start values of cfg with a temporary state directory.
 // stateRoot makes the directory. On Linux, it is on a memory filesystem. On
 // other systems, it is on the disk. The stop of serve syncs the log and
@@ -852,6 +841,84 @@ func TestTS17_FailedHandshakeLogsNothing(t *testing.T) {
 	}
 	if n := srv.ErrorLines(); n != lines+2 {
 		t.Errorf("error lines %d after two failed handshakes, want %d", n, lines+2)
+	}
+}
+
+// TestTS17_StdLogSetBeforeClient makes the certificate client write one line
+// with the standard log package when serve makes it. The test checks that the
+// writer is io.Discard at that call. It checks the same after the start, at
+// the client stop, and after serve returns. It checks the same at each of the
+// two calls that run after a listener returns. The earlier writer must get none
+// of the lines that the test writes at these points (SEC-22).
+func TestTS17_StdLogSetBeforeClient(t *testing.T) {
+	const line = "a line of the client before its start"
+	oldLog := log.Writer()
+	t.Cleanup(func() { log.SetOutput(oldLog) })
+	var captured syncBuf
+	log.SetOutput(&captured)
+	var made atomic.Int32
+	var discardAtMake atomic.Bool
+	seamsOf(t).newACME = func(ap listener.ACMEParams) (*listener.ACME, error) {
+		made.Add(1)
+		discardAtMake.Store(log.Writer() == io.Discard)
+		log.Print(line)
+		return seams{}.orDefault().newACME(ap)
+	}
+	var stops atomic.Int32
+	var discardAtStop atomic.Bool
+	seamsOf(t).stopACME = func(a *listener.ACME) {
+		stops.Add(1)
+		discardAtStop.Store(log.Writer() == io.Discard)
+		seams{}.orDefault().stopACME(a)
+	}
+	var servedCalls, servedNotDiscard atomic.Int32
+	seamsOf(t).served = func() {
+		servedCalls.Add(1)
+		if log.Writer() != io.Discard {
+			servedNotDiscard.Add(1)
+		}
+		log.Print("a line after a listener returned")
+		seams{}.orDefault().served()
+	}
+	https, plain, caAddr := openListeners(t)
+	cfg := serveCfg(t, https.Addr().String(), plain.Addr().String(), caAddr)
+	p := tempState(t, cfg)
+	ca, _ := cfg.Get("acme.ca")
+	seedCache(t, p, ca.Str)
+	r := launchServe(t, cfg, p, realDeps)
+	r.waitStarted(t)
+	if n := made.Load(); n != 1 {
+		t.Fatalf("newACME calls %d, want 1", n)
+	}
+	if !discardAtMake.Load() {
+		t.Error("the standard log writer was not io.Discard when serve made the client")
+	}
+	if log.Writer() != io.Discard {
+		t.Error("the standard log writer is not io.Discard after the start")
+	}
+	log.Print("a peer 192.0.2.7:4431 line after the start")
+	if captured.String() != "" {
+		t.Errorf("the earlier writer got %q, want nothing", captured.String())
+	}
+	r.cancel()
+	<-r.done
+	if n := stops.Load(); n != 1 {
+		t.Fatalf("stopACME calls %d, want 1", n)
+	}
+	if !discardAtStop.Load() {
+		t.Error("the standard log writer was not io.Discard when serve stopped the client")
+	}
+	if log.Writer() != io.Discard {
+		t.Error("the standard log writer is not io.Discard after serve returned")
+	}
+	if n := servedCalls.Load(); n != 2 {
+		t.Errorf("served calls %d, want 2", n)
+	}
+	if n := servedNotDiscard.Load(); n != 0 {
+		t.Errorf("the writer was not io.Discard at %d served calls", n)
+	}
+	if captured.String() != "" {
+		t.Errorf("the earlier writer got %q, want nothing", captured.String())
 	}
 }
 
