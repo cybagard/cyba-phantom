@@ -220,17 +220,6 @@ func serveCfg(t *testing.T, https, plain, ca string, extra ...string) *config.Co
 	return cfg
 }
 
-// diskRoot makes a state directory below the temporary directory of the test.
-// The test cleanup removes it.
-func diskRoot(t *testing.T) string {
-	t.Helper()
-	root := t.TempDir()
-	if err := os.Chmod(root, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return root
-}
-
 // tempState returns the start values of cfg with a temporary state directory.
 // stateRoot makes the directory. On Linux, it is on a memory filesystem. On
 // other systems, it is on the disk. The stop of serve syncs the log and
@@ -852,6 +841,37 @@ func TestTS17_FailedHandshakeLogsNothing(t *testing.T) {
 	}
 	if n := srv.ErrorLines(); n != lines+2 {
 		t.Errorf("error lines %d after two failed handshakes, want %d", n, lines+2)
+	}
+}
+
+// TestTS17_StdLogSetBeforeClient makes the certificate client write one line
+// with the standard log package when serve makes it. The line must reach
+// neither the earlier writer nor stderr. So serve sets the writer before the
+// client starts (SEC-22).
+func TestTS17_StdLogSetBeforeClient(t *testing.T) {
+	const line = "a line of the client before its start"
+	oldLog := log.Writer()
+	t.Cleanup(func() { log.SetOutput(oldLog) })
+	var captured syncBuf
+	log.SetOutput(&captured)
+	var made atomic.Int32
+	seamsOf(t).newACME = func(ap listener.ACMEParams) (*listener.ACME, error) {
+		made.Add(1)
+		log.Print(line)
+		return seams{}.orDefault().newACME(ap)
+	}
+	https, plain, caAddr := openListeners(t)
+	cfg := serveCfg(t, https.Addr().String(), plain.Addr().String(), caAddr)
+	p := tempState(t, cfg)
+	ca, _ := cfg.Get("acme.ca")
+	seedCache(t, p, ca.Str)
+	r := launchServe(t, cfg, p, realDeps)
+	r.waitStarted(t)
+	if n := made.Load(); n != 1 {
+		t.Fatalf("newACME calls %d, want 1", n)
+	}
+	if captured.String() != "" || strings.Contains(r.err.String(), line) {
+		t.Errorf("standard log %q; stderr %q; want the line in neither", captured.String(), r.err.String())
 	}
 }
 

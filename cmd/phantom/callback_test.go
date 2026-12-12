@@ -31,7 +31,11 @@ func memoryRoot(t *testing.T) string {
 	root, err := os.MkdirTemp("/dev/shm", "phantom-state-")
 	mustOK(t, err)
 	requireTmpfs(t, root)
-	t.Cleanup(func() { os.RemoveAll(root) })
+	t.Cleanup(func() {
+		if err := os.RemoveAll(root); err != nil {
+			t.Errorf("remove of the state directory %s: %v", root, err)
+		}
+	})
 	mustOK(t, os.Chmod(root, 0o700))
 	return root
 }
