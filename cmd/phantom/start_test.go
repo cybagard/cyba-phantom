@@ -1238,8 +1238,10 @@ func TestTS13_NoKeyAfterEvidenceWithoutCheckpoint(t *testing.T) {
 // TestTS13_KeyOnlyRestoreIsAFault runs a first start with no schedule. It
 // writes one callback event. After a stop, it removes every entry of the
 // state directory except keys/. The second start has the old key and no signer
-// state. It is not healthy. It makes no new key, no signer state, no spool
-// note and no checkpoint row (T-S-13, SEC-16).
+// state. Its checkpointer has the missing-state fault and its tlog is not
+// healthy. The second start gets one event and then many checkpointer ticks
+// of a short interval. After them, there is no new key, no signer state, no
+// spool note and no checkpoint row (T-S-13, SEC-16).
 func TestTS13_KeyOnlyRestoreIsAFault(t *testing.T) {
 	p := testParams(t, "events.db")
 	q, err := event.NewQueue(8, event.NewCounters())
@@ -1260,8 +1262,8 @@ func TestTS13_KeyOnlyRestoreIsAFault(t *testing.T) {
 	})
 	testutil.WaitFor(t, s.Healthy, 10*time.Second)
 	put(t, q, event.KindCallback, 1)
-	count := func(s *storePart, query string) (n int) {
-		if err := s.db.QueryRow(query).Scan(&n); err != nil {
+	count := func(sp *storePart, query string) (n int) {
+		if err := sp.db.QueryRow(query).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n
@@ -1271,10 +1273,8 @@ func TestTS13_KeyOnlyRestoreIsAFault(t *testing.T) {
 	}, 10*time.Second)
 	keyPath := filepath.Join(p.Root, "keys", "checkpoint.key")
 	statePath := filepath.Join(p.Root, "checkpoint.state")
-	for _, path := range []string{keyPath, statePath} {
-		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("%s: %v; want it made by the first start", path, err)
-		}
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("%s: %v; want it made by the first start", statePath, err)
 	}
 	key, err := os.ReadFile(keyPath)
 	if err != nil {
@@ -1302,7 +1302,8 @@ func TestTS13_KeyOnlyRestoreIsAFault(t *testing.T) {
 		t.Fatalf("state directory entries %v; want only keys", entries)
 	}
 
-	s2, _ := launch(t, p, realDeps)
+	p.Interval = 20 * time.Millisecond
+	s2, q2 := launch(t, p, realDeps)
 	if s2.cp == nil {
 		t.Fatal("no checkpointer; want one with the missing-state fault")
 	}
@@ -1312,11 +1313,18 @@ func TestTS13_KeyOnlyRestoreIsAFault(t *testing.T) {
 	if s2.TlogHealthy() {
 		t.Error("tlog healthy; want not healthy")
 	}
-	if _, err := os.Stat(statePath); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("checkpoint.state: %v; want it not made", err)
-	}
+	put(t, q2, event.KindCallback, 1)
+	testutil.WaitFor(t, func() bool {
+		return count(s2, "SELECT count(*) FROM event WHERE leaf_index IS NOT NULL") == 1
+	}, 10*time.Second)
+	// The checks below need that nothing happens. That needs many ticks of the
+	// checkpointer; the sleep is not a wait for a result.
+	time.Sleep(50 * p.Interval)
 	if got, err := os.ReadFile(keyPath); err != nil || !bytes.Equal(got, key) {
 		t.Errorf("key file read error %v, same bytes %v; want the old key", err, bytes.Equal(got, key))
+	}
+	if _, err := os.Stat(statePath); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("checkpoint.state: %v; want it not made", err)
 	}
 	if spool, err := os.ReadDir(filepath.Join(p.Root, tlog.SpoolDirName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		t.Error(err)
