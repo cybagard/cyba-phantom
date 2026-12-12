@@ -34,9 +34,9 @@ import (
 // The walk reads names. It does not see a flag value with no listed name.
 // Examples are OpenFile(name, 1, 0) and a constant of another name. It does
 // not see Mknod with S_IFREG, syscall.Exec or unix.Exec, or a call through
-// a template. It does not see a write by SQLite. It does not read the code
-// of dependencies or of another module in a go.work file. A pass does not
-// prove that each write is safe.
+// a template. It does not see a write by SQLite. It does not read
+// dependencies or a module outside the root, as in a go.work file. A pass
+// does not prove that each write is safe.
 
 // guardNames are the selector names that the walk reports.
 var guardNames = []string{
