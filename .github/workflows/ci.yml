@@ -186,6 +186,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: delay the go test step by 7 min
+        run: sleep 420
+
       - name: go test -race + coverage gate
         run: make coverage
 
