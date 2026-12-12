@@ -33,10 +33,10 @@ import (
 // a nested module below the root, and the tools directory.
 // The walk reads names. It does not see a flag value with no listed name.
 // Examples are OpenFile(name, 1, 0) and a constant of another name. It does
-// not see Mknod with S_IFREG, syscall.Exec or unix.Exec, or a call through
-// a template. It does not see a write by SQLite. It does not read
-// dependencies or a module outside the root, as in a go.work file. A pass
-// does not prove that each write is safe.
+// not see syscall.Exec or unix.Exec, or a call through a template. It does
+// not see a write by SQLite. It does not read dependencies or a module
+// outside the root, as in a go.work file. A pass does not prove that each
+// write is safe.
 
 // guardNames are the selector names that the walk reports.
 var guardNames = []string{
@@ -49,7 +49,7 @@ var guardNames = []string{
 	"SYS_SYNCFS", "SYS_MSYNC", "SyscallNoError", "RawSyscallNoError",
 	"Syscall9", "FcntlInt", "Exchangedata",
 	"O_WRONLY", "O_RDWR", "O_APPEND", "O_TRUNC", "O_CREATE", "O_CREAT",
-	"Create", "Creat", "WriteFile", "NewFile", "CopyFS",
+	"Create", "Creat", "WriteFile", "NewFile", "CopyFS", "Mknod", "Mknodat",
 	"Truncate", "Ftruncate", "Symlink", "Symlinkat",
 	"Clonefile", "Clonefileat", "Fclonefileat", "IoctlFileClone",
 	"IoctlFileCloneRange", "FICLONE", "FICLONERANGE",
@@ -426,7 +426,7 @@ func TestTS38WalkFindsEachListedName(t *testing.T) {
 		"SYS_SYNCFS", "SYS_MSYNC", "SyscallNoError", "RawSyscallNoError",
 		"Syscall9", "FcntlInt", "Exchangedata",
 		"O_WRONLY", "O_RDWR", "O_APPEND", "O_TRUNC", "O_CREATE", "O_CREAT",
-		"Create", "Creat", "WriteFile", "NewFile", "CopyFS",
+		"Create", "Creat", "WriteFile", "NewFile", "CopyFS", "Mknod", "Mknodat",
 		"Truncate", "Ftruncate", "Symlink", "Symlinkat",
 		"Clonefile", "Clonefileat", "Fclonefileat", "IoctlFileClone",
 		"IoctlFileCloneRange", "FICLONE", "FICLONERANGE",
@@ -527,6 +527,9 @@ func TestTS38WalkFindsWriteCallsWithTheirQualifier(t *testing.T) {
 		"\tos.StartProcess(n, a, p)\n}\n")
 	plant("clone_darwin.go", "//go:build darwin\n\nfunc cl() { unix.Clonefile(a, b, 0) }\n")
 	plant("clone_linux.go", "//go:build linux\n\nfunc cl() { unix.IoctlFileClone(1, 2) }\n")
+	plant("mknod.go", "func mk() { syscall.Mknod(n, syscall.S_IFREG|0o600, 0) }\n")
+	plant("mknodat_linux.go", "//go:build linux\n\n"+
+		"func mkat() { unix.Mknodat(d, n, unix.S_IFREG|0o600, 0) }\n")
 	want := []string{
 		"calls.go c f.Truncate",
 		"calls.go c os.StartProcess",
@@ -534,6 +537,8 @@ func TestTS38WalkFindsWriteCallsWithTheirQualifier(t *testing.T) {
 		"calls.go c r.Create",
 		"clone_darwin.go cl unix.Clonefile",
 		"clone_linux.go cl unix.IoctlFileClone",
+		"mknod.go mk syscall.Mknod",
+		"mknodat_linux.go mkat unix.Mknodat",
 		"open.go o os.O_TRUNC",
 		"open.go o os.O_WRONLY",
 	}
