@@ -72,7 +72,8 @@ func TestTS13OpenChecksModeOfLogDirectoryBeforeLinkRule(t *testing.T) {
 
 // Open lists a group directory of a few hundred names to the end. A directory
 // entry with a group bit gives the mode rule. This holds when the listing
-// reads the entry after its first batch. The entry need not be a tile.
+// reads the entry after its first batch. The entry does not have to be a
+// tile.
 func TestTS13OpenListsGroupDirectoryBeyondItsFirstBatch(t *testing.T) {
 	state, dir := newLogState(t)
 	openStore(t, state).Close()
