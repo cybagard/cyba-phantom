@@ -1235,6 +1235,99 @@ func TestTS13_NoKeyAfterEvidenceWithoutCheckpoint(t *testing.T) {
 	}
 }
 
+// TestTS13_KeyOnlyRestoreIsAFault runs a first start with no schedule. It
+// writes one callback event. After a stop, it removes every entry of the
+// state directory except keys/. The second start has the old key and no signer
+// state. It is not healthy. It makes no new key, no signer state, no spool
+// note and no checkpoint row (T-S-13, SEC-16).
+func TestTS13_KeyOnlyRestoreIsAFault(t *testing.T) {
+	p := testParams(t, "events.db")
+	q, err := event.NewQueue(8, event.NewCounters())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With no schedule, no retention run writes a second evidence row.
+	first := realDeps
+	first.schedule = func(*store.Writer, startParams, *slog.Logger) (func(context.Context), error) {
+		return nil, nil
+	}
+	s := start(p, q, first, slog.New(slog.DiscardHandler))
+	stopped := false
+	t.Cleanup(func() {
+		if !stopped {
+			s.Stop()
+		}
+	})
+	testutil.WaitFor(t, s.Healthy, 10*time.Second)
+	put(t, q, event.KindCallback, 1)
+	count := func(s *storePart, query string) (n int) {
+		if err := s.db.QueryRow(query).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	testutil.WaitFor(t, func() bool {
+		return count(s, "SELECT count(*) FROM event WHERE leaf_index IS NOT NULL") == 1
+	}, 10*time.Second)
+	keyPath := filepath.Join(p.Root, "keys", "checkpoint.key")
+	statePath := filepath.Join(p.Root, "checkpoint.state")
+	for _, path := range []string{keyPath, statePath} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("%s: %v; want it made by the first start", path, err)
+		}
+	}
+	key, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Stop()
+	stopped = true
+	entries, err := os.ReadDir(p.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() == "keys" {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(p.Root, e.Name())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err = os.ReadDir(p.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "keys" {
+		t.Fatalf("state directory entries %v; want only keys", entries)
+	}
+
+	s2, _ := launch(t, p, realDeps)
+	if s2.cp == nil {
+		t.Fatal("no checkpointer; want one with the missing-state fault")
+	}
+	if err := s2.cp.Err(); err == nil || !strings.Contains(err.Error(), "the signer state is missing") {
+		t.Errorf("checkpointer error %v; want the missing signer state", err)
+	}
+	if s2.TlogHealthy() {
+		t.Error("tlog healthy; want not healthy")
+	}
+	if _, err := os.Stat(statePath); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("checkpoint.state: %v; want it not made", err)
+	}
+	if got, err := os.ReadFile(keyPath); err != nil || !bytes.Equal(got, key) {
+		t.Errorf("key file read error %v, same bytes %v; want the old key", err, bytes.Equal(got, key))
+	}
+	if spool, err := os.ReadDir(filepath.Join(p.Root, tlog.SpoolDirName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Error(err)
+	} else if len(spool) != 0 {
+		t.Errorf("%d spool entries; want none", len(spool))
+	}
+	if n := count(s2, "SELECT count(*) FROM checkpoint"); n != 0 {
+		t.Errorf("%d checkpoint rows; want 0", n)
+	}
+}
+
 // TestParamsOf checks the values that start takes from the loaded config
 // (FR-07, FR-12). It has no spec test ID: it tests the mapping of the config
 // values, not the start.
