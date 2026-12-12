@@ -98,8 +98,8 @@ func lockedTree(t *testing.T, root string) string {
 	return root
 }
 
-// checkRemoveError checks for one Errorf call. It must have the directory path,
-// the path of the file that the remove fails on, and the error.
+// checkRemoveError checks for one Errorf call. It must have the error text
+// and the path of the file that the remove fails on. That file is below root.
 func checkRemoveError(t *testing.T, rec *errorRecorder, root string) {
 	t.Helper()
 	file := filepath.Join(root, "locked", "f")
