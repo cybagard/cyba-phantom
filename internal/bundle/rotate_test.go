@@ -824,7 +824,7 @@ func (e *env) wantNoLeftover(p *probe) {
 // T-S-38, T-S-20: a start removes a lone signature file at the next record
 // number. Then it syncs the directory, before any other write step. The next
 // load of the transition bundle that a record holds works. The start writes one
-// log line with the record number, and its one bundle_load event.
+// log line with the record number. It sends only its bundle_load event.
 func TestTS38StartRemovesLoneSignature(t *testing.T) {
 	e := running(t)
 	e.rotates(e.keys()[0], newKey(3, "k3"), ver(3))
