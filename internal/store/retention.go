@@ -23,6 +23,14 @@ const (
 	busyOff       = "PRAGMA busy_timeout=0"
 	busyPool      = "PRAGMA busy_timeout=" + busyTimeout
 
+	// A run turns the automatic checkpoint off, so no COMMIT copies WAL pages.
+	// Each end of the run sets it to the SQLite default again. The pass between
+	// two chunks copies the pages. It has no deadline, because an interrupted
+	// checkpoint keeps no progress.
+	autoCheckpointOff = "PRAGMA wal_autocheckpoint=0"
+	autoCheckpointOn  = "PRAGMA wal_autocheckpoint=1000"
+	passiveSQL        = "PRAGMA wal_checkpoint(PASSIVE)"
+
 	ruleRetention = "retention run ended early"
 )
 
@@ -201,37 +209,66 @@ func (w *Writer) serveRetention(ctx context.Context, tick <-chan time.Time, batc
 		rq.reply <- err
 		return batch
 	}
+	batch, err := w.runChunks(ctx, tick, batch, rq, steps)
+	rq.reply <- err
+	return batch
+}
+
+// runChunks is the body of serveRetention. It turns the automatic checkpoint
+// off. One deferred call sets it to 1 000 again at each end, before the reply.
+// A failed set is a database error. A failed set-back does not replace an
+// earlier error of the run. After the settle and after each chunk, the run
+// serves what waits, runs the pass and serves again. Then it checks the end
+// conditions. The pass comes before the check, so a caller that leaves in the
+// pass gets no next chunk.
+func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*event.Event, rq retentionRequest, steps []retentionStep) (_ []*event.Event, err error) {
+	if err := w.setAutoCheckpoint(autoCheckpointOff); err != nil {
+		w.stop(err)
+		return batch, err
+	}
+	defer func() {
+		if e := w.setAutoCheckpoint(autoCheckpointOn); e != nil {
+			w.stop(e)
+			if err == nil {
+				err = e
+			}
+		}
+	}()
+	ended := func() bool { return ctx.Err() != nil || rq.left() || w.q.Closed() || !w.Healthy() }
 	for cur := 0; cur < len(steps); {
 		if rq.run.settleDue(cur) {
 			rq.run.settled = true
 			if err := w.truncateWAL(false); err != nil {
 				w.stop(err)
-				rq.reply <- err
-				return batch
+				return batch, err
+			}
+			if ended() {
+				return batch, w.endRun(rq.run, fail(writerName, ruleRetention))
 			}
 		}
 		if _, err := w.chunkRun(steps, &cur, rq.run); err != nil {
 			w.stop(err)
-			rq.reply <- err
-			return batch
+			return batch, err
 		}
 		if cur == len(steps) {
 			break
 		}
 		batch = w.betweenChunks(tick, batch)
-		if ctx.Err() != nil || rq.left() || w.q.Closed() || !w.Healthy() {
-			rq.reply <- w.endRun(rq.run, fail(writerName, ruleRetention))
-			return batch
+		if err := w.passiveCheckpoint(); err != nil {
+			w.stop(err)
+			return batch, err
+		}
+		batch = w.betweenChunks(tick, batch)
+		if ended() {
+			return batch, w.endRun(rq.run, fail(writerName, ruleRetention))
 		}
 	}
-	err := w.checkpoint()
+	err = w.checkpoint()
 	if err != nil {
 		w.stop(err)
-	} else {
-		err = w.endRun(rq.run, nil)
+		return batch, err
 	}
-	rq.reply <- err
-	return batch
+	return batch, w.endRun(rq.run, nil)
 }
 
 // endRun writes the retention event of a run that has a run record. The caller
@@ -386,17 +423,58 @@ func (w *Writer) truncateWAL(count bool) (err error) {
 			err = fail(writerName, ruleDatabase)
 		}
 	}()
+	busy, err := w.walCheckpoint(ctx, conn, checkpointSQL)
+	if err != nil {
+		return err
+	}
+	if busy && count {
+		w.checkpointBusy.Add(1)
+	}
+	return nil
+}
+
+// walCheckpoint runs one checkpoint statement on conn. It calls beforePragma
+// first. It tells if the result was busy. A failed statement is a database
+// error.
+func (w *Writer) walCheckpoint(ctx context.Context, conn *sql.Conn, stmt string) (busy bool, err error) {
 	if w.beforePragma != nil {
-		if err := w.beforePragma(checkpointSQL); err != nil {
-			return fail(writerName, ruleDatabase)
+		if err := w.beforePragma(stmt); err != nil {
+			return false, fail(writerName, ruleDatabase)
 		}
 	}
-	var busy, logFrames, moved int
-	if err := conn.QueryRowContext(ctx, checkpointSQL).Scan(&busy, &logFrames, &moved); err != nil {
+	var b, logFrames, moved int
+	if err := conn.QueryRowContext(ctx, stmt).Scan(&b, &logFrames, &moved); err != nil {
+		return false, fail(writerName, ruleDatabase)
+	}
+	return b == 1, nil
+}
+
+// passiveCheckpoint is the pass between two chunks: one PASSIVE checkpoint on
+// the pool connection. It has no deadline and no busy_timeout change. A busy
+// result is not an error and is not in the busy count. A failed statement is
+// a database error.
+func (w *Writer) passiveCheckpoint() error {
+	ctx := context.Background()
+	conn, err := w.db.Conn(ctx)
+	if err != nil {
 		return fail(writerName, ruleDatabase)
 	}
-	if busy == 1 && count {
-		w.checkpointBusy.Add(1)
+	defer conn.Close()
+	_, err = w.walCheckpoint(ctx, conn, passiveSQL)
+	return err
+}
+
+// setAutoCheckpoint runs one wal_autocheckpoint statement on the pool
+// connection. A failed statement is a database error.
+func (w *Writer) setAutoCheckpoint(stmt string) error {
+	ctx := context.Background()
+	conn, err := w.db.Conn(ctx)
+	if err != nil {
+		return fail(writerName, ruleDatabase)
+	}
+	defer conn.Close()
+	if err := w.pragma(ctx, conn, stmt); err != nil {
+		return fail(writerName, ruleDatabase)
 	}
 	return nil
 }

@@ -116,6 +116,13 @@ func (r *rig) tryAdd(kind event.Kind, ts int64) error {
 // wantCheckpoint is the statement list of a checkpoint, as literal text.
 var wantCheckpoint = []string{"PRAGMA busy_timeout=0", "PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA busy_timeout=5000"}
 
+// wantRun is the statement list of a run that ends with the checkpoint. The run
+// has the given number of passes between its chunks.
+func wantRun(passes int) []string {
+	s := append([]string{"PRAGMA wal_autocheckpoint=0"}, slices.Repeat([]string{"PRAGMA wal_checkpoint(PASSIVE)"}, passes)...)
+	return append(append(s, wantCheckpoint...), "PRAGMA wal_autocheckpoint=1000")
+}
+
 // recordPragmas makes the writer note each PRAGMA statement that it runs.
 func (r *rig) recordPragmas() *[]string {
 	var s []string
@@ -211,8 +218,8 @@ func TestTU26EmptyStepListRunsOnlyTheCheckpoint(t *testing.T) {
 	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
-	if begins != 0 || !slices.Equal(*stmts, wantCheckpoint) {
-		t.Fatalf("%d BEGIN, statements %v, want %v", begins, *stmts, wantCheckpoint)
+	if begins != 0 || !slices.Equal(*stmts, wantRun(0)) {
+		t.Fatalf("%d BEGIN, statements %v, want %v", begins, *stmts, wantRun(0))
 	}
 }
 
@@ -244,16 +251,17 @@ func TestTU26ChunkEndsAtTheTimeBudget(t *testing.T) {
 }
 
 // T-U-26: an event batch that waits in the lanes commits before the next
-// chunk. The writer takes at most one batch between two chunks. Thus a flood
-// cannot hold the run. With 1 200 events: After each of the first two chunks,
-// the writer writes a batch of 500. With 1 event and no tick, the batch has 1
-// event.
+// chunk. The writer takes at most one batch before the pass and one after it.
+// Thus a flood cannot hold the run. With 1 200 events, the writer writes two
+// batches of 500 after the first chunk. One is on each side of the pass. After
+// the second chunk, it writes the last 200. With 1 event and no tick, the
+// batch has 1 event.
 func TestTU26WaitingBatchCommitsBeforeNextChunk(t *testing.T) {
 	cases := []struct {
 		events, rows int
 		want         string
 	}{
-		{1200, 2500, "chunk, batch 500, chunk, batch 500, chunk"},
+		{1200, 2500, "chunk, batch 500, batch 500, chunk, batch 200, chunk"},
 		{1, 1500, "chunk, batch 1, chunk"},
 	}
 	for _, c := range cases {
@@ -612,8 +620,8 @@ func TestTS33RunEndsWithTruncatedWAL(t *testing.T) {
 	if err != nil || fi.Size() != 0 || r.w.RetentionCheckpointBusy() != 0 || timeout != 5000 {
 		t.Fatalf("WAL %v (%v), busy %d, busy_timeout %d", fi, err, r.w.RetentionCheckpointBusy(), timeout)
 	}
-	if !slices.Equal(*stmts, wantCheckpoint) {
-		t.Fatalf("statements %v, want %v", *stmts, wantCheckpoint)
+	if !slices.Equal(*stmts, wantRun(3)) {
+		t.Fatalf("statements %v, want %v", *stmts, wantRun(3))
 	}
 }
 
@@ -641,8 +649,8 @@ func TestTS33ReaderMakesCheckpointBusyNotAnError(t *testing.T) {
 	if err != nil || r.w.RetentionCheckpointBusy() != 1 || !r.w.Healthy() {
 		t.Fatalf("run: %v, busy %d, healthy %v", err, r.w.RetentionCheckpointBusy(), r.w.Healthy())
 	}
-	if !slices.Equal(*stmts, wantCheckpoint) {
-		t.Fatalf("statements %v, want %v", *stmts, wantCheckpoint)
+	if !slices.Equal(*stmts, wantRun(3)) {
+		t.Fatalf("statements %v, want %v", *stmts, wantRun(3))
 	}
 	if _, err := conn.ExecContext(context.Background(), "COMMIT"); err != nil {
 		t.Fatal(err)

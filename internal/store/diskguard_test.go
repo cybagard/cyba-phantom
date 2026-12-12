@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -249,7 +250,7 @@ func TestTI16_RetentionRunsInAPause(t *testing.T) {
 	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
-	if r.events() != 0 || len(*pragmas) != len(wantCheckpoint) || !r.w.Paused() || !r.w.Healthy() {
+	if r.events() != 0 || !slices.Equal(*pragmas, wantRun(2)) || !r.w.Paused() || !r.w.Healthy() {
 		t.Fatalf("%d rows left, pragmas %v, paused %v, healthy %v", r.events(), *pragmas, r.w.Paused(), r.w.Healthy())
 	}
 }
