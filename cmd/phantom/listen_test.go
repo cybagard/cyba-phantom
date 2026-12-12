@@ -846,9 +846,10 @@ func TestTS17_FailedHandshakeLogsNothing(t *testing.T) {
 
 // TestTS17_StdLogSetBeforeClient makes the certificate client write one line
 // with the standard log package when serve makes it. The test checks that the
-// standard log writer is io.Discard at that call and after the start. It also
-// checks that the earlier writer gets no line. So serve sets the writer before
-// the client starts (SEC-22).
+// writer is io.Discard at that call, after the start, and at the client stop.
+// It also checks that the earlier writer gets no line and that the writer is
+// io.Discard after serve returns. So serve sets the writer before the client
+// starts and keeps it to the end (SEC-22).
 func TestTS17_StdLogSetBeforeClient(t *testing.T) {
 	const line = "a line of the client before its start"
 	oldLog := log.Writer()
@@ -862,6 +863,13 @@ func TestTS17_StdLogSetBeforeClient(t *testing.T) {
 		discardAtMake.Store(log.Writer() == io.Discard)
 		log.Print(line)
 		return seams{}.orDefault().newACME(ap)
+	}
+	var stops atomic.Int32
+	var discardAtStop atomic.Bool
+	seamsOf(t).stopACME = func(a *listener.ACME) {
+		stops.Add(1)
+		discardAtStop.Store(log.Writer() == io.Discard)
+		seams{}.orDefault().stopACME(a)
 	}
 	https, plain, caAddr := openListeners(t)
 	cfg := serveCfg(t, https.Addr().String(), plain.Addr().String(), caAddr)
@@ -882,6 +890,17 @@ func TestTS17_StdLogSetBeforeClient(t *testing.T) {
 	log.Print("a peer 192.0.2.7:4431 line after the start")
 	if captured.String() != "" {
 		t.Errorf("the earlier writer got %q, want nothing", captured.String())
+	}
+	r.cancel()
+	<-r.done
+	if n := stops.Load(); n != 1 {
+		t.Fatalf("stopACME calls %d, want 1", n)
+	}
+	if !discardAtStop.Load() {
+		t.Error("the standard log writer was not io.Discard when serve stopped the client")
+	}
+	if log.Writer() != io.Discard {
+		t.Error("the standard log writer is not io.Discard after serve returned")
 	}
 }
 
