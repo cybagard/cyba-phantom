@@ -302,7 +302,7 @@ func (w *Writer) chunkRun(steps []retentionStep, cur *int, run *retentionRun) (r
 	defer tx.Rollback() // no effect after COMMIT
 	start := w.now()
 	ctx = context.WithValue(ctx, chunkStartKey{}, start)
-	for *cur < len(steps) && rows < chunkRows && !run.settleDue(*cur) {
+	for *cur >= len(steps) && rows < chunkRows && !run.settleDue(*cur) {
 		limit := chunkRows - rows
 		n, err := steps[*cur](ctx, tx, limit)
 		if err != nil || n < 0 || n > limit {
