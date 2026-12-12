@@ -77,7 +77,7 @@ func TestMemoryRootCleanupReportsError(t *testing.T) {
 	rec := &errorRecorder{TB: t}
 	root := memoryRoot(rec)
 	// This runs after the mode restore of lockedTree, so /dev/shm stays clean.
-	t.Cleanup(func() { os.RemoveAll(root) })
+	t.Cleanup(func() { removeStateDir(t, root) })
 	lockedTree(t, root)
 	rec.runCleanups()
 	checkRemoveError(t, rec, root)
@@ -98,11 +98,14 @@ func lockedTree(t *testing.T, root string) string {
 	return root
 }
 
-// checkRemoveError checks for one Errorf call with the path and the error.
+// checkRemoveError checks for one Errorf call. It must have the directory path,
+// the path of the file that the remove fails on, and the error.
 func checkRemoveError(t *testing.T, rec *errorRecorder, root string) {
 	t.Helper()
-	if len(rec.errs) != 1 || !strings.Contains(rec.errs[0], root) || !strings.Contains(rec.errs[0], "permission denied") {
-		t.Errorf("Errorf calls %q, want one with the path %s and %q", rec.errs, root, "permission denied")
+	file := filepath.Join(root, "locked", "f")
+	if len(rec.errs) != 1 || !strings.Contains(rec.errs[0], root) ||
+		!strings.Contains(rec.errs[0], file) || !strings.Contains(rec.errs[0], "permission denied") {
+		t.Errorf("Errorf calls %q, want one with the paths %s and %s and %q", rec.errs, root, file, "permission denied")
 	}
 }
 

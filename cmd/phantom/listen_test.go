@@ -846,10 +846,10 @@ func TestTS17_FailedHandshakeLogsNothing(t *testing.T) {
 
 // TestTS17_StdLogSetBeforeClient makes the certificate client write one line
 // with the standard log package when serve makes it. The test checks that the
-// writer is io.Discard at that call, after the start, and at the client stop.
-// It also checks that the earlier writer gets no line and that the writer is
-// io.Discard after serve returns. So serve sets the writer before the client
-// starts and keeps it to the end (SEC-22).
+// writer is io.Discard at that call. It checks the same after the start, at
+// the client stop, and after serve returns. It checks the same at each of the
+// two calls that run after a listener returns. The earlier writer must get none
+// of the lines that the test writes at these points (SEC-22).
 func TestTS17_StdLogSetBeforeClient(t *testing.T) {
 	const line = "a line of the client before its start"
 	oldLog := log.Writer()
@@ -870,6 +870,15 @@ func TestTS17_StdLogSetBeforeClient(t *testing.T) {
 		stops.Add(1)
 		discardAtStop.Store(log.Writer() == io.Discard)
 		seams{}.orDefault().stopACME(a)
+	}
+	var servedCalls, servedNotDiscard atomic.Int32
+	seamsOf(t).served = func() {
+		servedCalls.Add(1)
+		if log.Writer() != io.Discard {
+			servedNotDiscard.Add(1)
+		}
+		log.Print("a line after a listener returned")
+		seams{}.orDefault().served()
 	}
 	https, plain, caAddr := openListeners(t)
 	cfg := serveCfg(t, https.Addr().String(), plain.Addr().String(), caAddr)
@@ -901,6 +910,15 @@ func TestTS17_StdLogSetBeforeClient(t *testing.T) {
 	}
 	if log.Writer() != io.Discard {
 		t.Error("the standard log writer is not io.Discard after serve returned")
+	}
+	if n := servedCalls.Load(); n != 2 {
+		t.Errorf("served calls %d, want 2", n)
+	}
+	if n := servedNotDiscard.Load(); n != 0 {
+		t.Errorf("the writer was not io.Discard at %d served calls", n)
+	}
+	if captured.String() != "" {
+		t.Errorf("the earlier writer got %q, want nothing", captured.String())
 	}
 }
 
