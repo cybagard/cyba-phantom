@@ -196,24 +196,26 @@ func present(root *os.Root, name string) bool {
 // After the removal, it syncs the bundle directory. Each other lone file or gap
 // stays for readChain, which gives ErrStateFault. So does a lone signature
 // file at record maxRotations+1, because writeRecord never writes that record.
-// removeLoneSig returns the error of the removal or of the sync. After an
-// error, the file can stay. The next start tries again. Only a start load
-// calls removeLoneSig, before readChain.
-func removeLoneSig(root *os.Root) error {
+// removeLoneSig returns the record number n of the file that it removed, or 0
+// when it removed no file. It returns the error of the removal or of the sync.
+// After a failed removal, n is 0 and the file stays. After a failed sync, n is
+// not 0, because the removal worked. The next start tries again. Only a start
+// load calls removeLoneSig, before readChain.
+func removeLoneSig(root *os.Root) (int, error) {
 	n := 1
 	for n <= maxRotations && present(root, recordName(n, "cbnd")) && present(root, recordName(n, "sig")) {
 		n++
 	}
 	if n > maxRotations || present(root, recordName(n, "cbnd")) || !present(root, recordName(n, "sig")) {
-		return nil
+		return 0, nil
 	}
 	for m := n + 1; m <= maxRotations+1; m++ {
 		if present(root, recordName(m, "cbnd")) || present(root, recordName(m, "sig")) {
-			return nil
+			return 0, nil
 		}
 	}
 	if err := root.Remove(recordName(n, "sig")); err != nil {
-		return err
+		return 0, err
 	}
-	return safefile.SyncDir(root, ".", dirRule)
+	return n, safefile.SyncDir(root, ".", dirRule)
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -779,9 +780,51 @@ func TestTS38RemovedRecordIsSynced(t *testing.T) {
 	}
 }
 
+// leftoverLines returns the log lines of a removed leftover. It checks that no
+// line of the probe has a file name or a path of the test.
+func (e *env) leftoverLines(p *probe) []map[string]string {
+	e.t.Helper()
+	s := p.buf.String()
+	if strings.Contains(s, "rotation-") || strings.Contains(s, e.state) {
+		e.t.Errorf("a log line has a file name or a path: %q", s)
+	}
+	var out []map[string]string
+	for _, m := range logLines(e.t, s) {
+		if m["msg"] == "bundle record leftover removed" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// wantLeftover checks that the probe has one leftover line, with these members
+// and no other one. It also checks the number of events on the queue.
+func (e *env) wantLeftover(p *probe, record string, events int) {
+	e.t.Helper()
+	want := map[string]string{"level": "WARN", "msg": "bundle record leftover removed", "source": "start", "record": record}
+	if got := e.leftoverLines(p); len(got) != 1 || !maps.Equal(got[0], want) {
+		e.t.Errorf("leftover lines %v; want one line %v", got, want)
+	}
+	if evs, _ := p.take(e.t); len(evs) != events {
+		e.t.Errorf("%d events; want %d", len(evs), events)
+	}
+}
+
+// wantNoLeftover checks that the probe has no leftover line and no event.
+func (e *env) wantNoLeftover(p *probe) {
+	e.t.Helper()
+	if got := e.leftoverLines(p); len(got) != 0 {
+		e.t.Errorf("leftover lines %v; want none", got)
+	}
+	if evs, _ := p.take(e.t); len(evs) != 0 {
+		e.t.Errorf("%d events; want none", len(evs))
+	}
+}
+
 // T-S-38, T-S-20: a start removes a lone signature file at the next record
 // number. Then it syncs the directory, before any other write step. The next
-// load of the transition bundle that a record holds works.
+// load of the transition bundle that a record holds works. The start writes one
+// log line with the record number. It sends only its bundle_load event.
 func TestTS38StartRemovesLoneSignature(t *testing.T) {
 	e := running(t)
 	e.rotates(e.keys()[0], newKey(3, "k3"), ver(3))
@@ -792,9 +835,11 @@ func TestTS38StartRemovesLoneSignature(t *testing.T) {
 		return nil
 	})
 	l := e.loader("bundle/current.cbnd")
+	p := e.observe(l)
 	if _, err := l.Load(true); err != nil || !l.Healthy() {
 		t.Fatalf("start: %v", err)
 	}
+	e.wantLeftover(p, "2", 1)
 	if len(trace) == 0 || trace[0] != "dirsync . sig=false" {
 		t.Errorf("steps %q; want the directory sync first, with the file removed", trace)
 	}
@@ -824,9 +869,11 @@ func TestTS38StartRemovesLoneSignatureOfLastRecord(t *testing.T) {
 		return nil
 	})
 	l := e.loader("bundle/current.cbnd")
+	p := e.observe(l)
 	if _, err := l.Load(true); err != nil || !l.Healthy() {
 		t.Fatalf("start: %v", err)
 	}
+	e.wantLeftover(p, "8", 1)
 	if !synced {
 		t.Error("no directory sync after the removal")
 	}
@@ -846,7 +893,10 @@ func TestTS38LoneSignatureWithRecordNineAbove(t *testing.T) {
 			e.rotates(e.keys()[0], newKey(3, "k3"), ver(3))
 			e.copyRecordSig(2)
 			e.write("bundle/"+recordName(9, ext), []byte("x"))
-			e.fault(e.loader("bundle/current.cbnd"), true)
+			l := e.loader("bundle/current.cbnd")
+			p := e.observe(l)
+			e.fault(l, true)
+			e.wantNoLeftover(p)
 			if !e.has("rotation-2.sig") || !e.has(recordName(9, ext)) {
 				t.Error("the start removed a file")
 			}
@@ -869,7 +919,10 @@ func TestTS38StartRemovesLoneSignatureOfFirstRecord(t *testing.T) {
 				e.putBy(k3, ver(4))
 			}
 			must(t, os.Remove(filepath.Join(e.state, "bundle", "rotation-1.cbnd")))
-			_, err := e.loader("bundle/current.cbnd").Load(true)
+			l := e.loader("bundle/current.cbnd")
+			p := e.observe(l)
+			_, err := l.Load(true)
+			e.wantLeftover(p, "1", 1)
 			if name == "transition bundle" {
 				if err != nil || e.chainSums() != 1 {
 					t.Errorf("got %v, or the record is not whole", err)
@@ -891,13 +944,18 @@ func TestTS38StartRemovalFails(t *testing.T) {
 		// A directory that is not empty at the name cannot be removed.
 		must(t, os.MkdirAll(filepath.Join(e.state, "bundle", "rotation-2.sig", "x"), 0o700))
 		l := e.loader("bundle/current.cbnd")
+		p := e.observe(l)
 		e.fault(l, true)
+		if got := e.leftoverLines(p); len(got) != 0 {
+			t.Errorf("leftover lines %v after a failed removal", got)
+		}
 		must(t, os.RemoveAll(filepath.Join(e.state, "bundle", "rotation-2.sig")))
 		e.copyRecordSig(2)
 		if _, err := l.Load(true); err != nil || !l.Healthy() {
 			t.Errorf("next start: %v", err)
 		}
 		e.absent(2)
+		e.wantLeftover(p, "2", 1)
 	})
 	t.Run("directory sync", func(t *testing.T) {
 		e := running(t)
@@ -905,13 +963,21 @@ func TestTS38StartRemovalFails(t *testing.T) {
 		e.copyRecordSig(2)
 		failStep(t, "dirsync", ".", errInjected)
 		l := e.loader("bundle/current.cbnd")
+		p := e.observe(l)
 		if _, err := l.Load(true); err != ErrStateFault || l.Healthy() {
 			t.Fatalf("got %v, or healthy", err)
+		}
+		// The removal worked, so the failed sync still gives the line.
+		if got := e.leftoverLines(p); len(got) != 1 || got[0]["record"] != "2" {
+			t.Errorf("leftover lines %v after a failed sync; want one for record 2", got)
 		}
 		stepFn = nil
 		if _, err := l.Load(true); err != nil || !l.Healthy() {
 			t.Errorf("next start: %v", err)
 		}
+		// The file is gone, so the next start gives no second line. Only its
+		// bundle_load event is on the queue.
+		e.wantLeftover(p, "2", 1)
 	})
 }
 
@@ -975,7 +1041,10 @@ func TestTS38LoneFilesStayFaults(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			e := running(t)
 			c.do(e)
-			e.fault(e.loader("bundle/current.cbnd"), true)
+			l := e.loader("bundle/current.cbnd")
+			p := e.observe(l)
+			e.fault(l, true)
+			e.wantNoLeftover(p)
 		})
 	}
 }
@@ -1008,9 +1077,30 @@ func TestTS38FirstLoadWithoutStartRemovesNothing(t *testing.T) {
 	e := running(t)
 	e.rotates(e.keys()[0], newKey(3, "k3"), ver(3))
 	e.copyRecordSig(2)
-	e.fault(e.loader("bundle/current.cbnd"), false)
+	l := e.loader("bundle/current.cbnd")
+	p := e.observe(l)
+	e.fault(l, false)
 	if !e.has("rotation-2.sig") {
 		t.Error("the load removed the file")
+	}
+	e.wantNoLeftover(p)
+}
+
+// T-S-38: a start with no leftover writes no leftover line. Its one event is
+// the bundle_load event of the load.
+func TestTS38StartWithNoLeftoverLogsNothing(t *testing.T) {
+	e := running(t)
+	e.rotates(e.keys()[0], newKey(3, "k3"), ver(3))
+	l := e.loader("bundle/current.cbnd")
+	p := e.observe(l)
+	if _, err := l.Load(true); err != nil || !l.Healthy() {
+		t.Fatalf("start: %v", err)
+	}
+	if got := e.leftoverLines(p); len(got) != 0 {
+		t.Errorf("leftover lines %v; want none", got)
+	}
+	if evs, _ := p.take(t); len(evs) != 1 {
+		t.Errorf("%d events; want 1", len(evs))
 	}
 }
 

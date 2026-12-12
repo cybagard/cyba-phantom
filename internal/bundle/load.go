@@ -12,6 +12,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -474,7 +475,8 @@ func (l *Loader) load(start bool, rd *digest) (*Bundle, error) {
 
 // prepare runs the checks that come before any read of a bundle file. They are
 // the directory part, the state-file name and the chain check. A start load
-// first calls removeLoneSig, before the chain check. It gives the
+// first calls removeLoneSig, before the chain check. When that removes a file,
+// prepare writes one log line with the record number. It gives the
 // open directory, the name of the bundle without ".cbnd", and the chain. The
 // caller calls closeDir. On an error, prepare has closed the directory.
 func (l *Loader) prepare(start bool) (dir *os.Root, name string, c chain, closeDir func(), err error) {
@@ -489,8 +491,18 @@ func (l *Loader) prepare(start bool) (dir *os.Root, name string, c chain, closeD
 	}
 	if start || (l.chain == nil && l.chainErr == nil) {
 		// A failed removal or sync of the lone signature file of a crash gives
-		// ErrStateFault for this load. The next start load tries it again.
-		if start && removeLoneSig(dir) != nil {
+		// ErrStateFault for this load. The next start load tries it again. A
+		// removal that worked gives one log line, also when the sync failed.
+		var rmErr error
+		if start {
+			var n int
+			n, rmErr = removeLoneSig(dir)
+			if n != 0 {
+				l.logMembers(slog.LevelWarn, "bundle record leftover removed",
+					[]member{{"source", SourceStart.String()}, {"record", strconv.Itoa(n)}})
+			}
+		}
+		if rmErr != nil {
 			l.chain, l.chainErr = nil, ErrStateFault
 		} else {
 			_ = l.check(dir)
