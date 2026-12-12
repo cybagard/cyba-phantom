@@ -31,9 +31,12 @@ import (
 // start with "_" or ".". It skips the .go, .s, .S and .syso files of the
 // top-level internal/safefile directory, but not a symlink there. It reads
 // a nested module below the root, and the tools directory.
-// The walk reads names. It does not see a literal flag value, for example
-// OpenFile(name, 1, 0). It does not see a write by SQLite. It does not read
-// the code of dependencies. A pass does not prove that each write is safe.
+// The walk reads names. It does not see a flag value with no listed name.
+// Examples are OpenFile(name, 1, 0) and a constant of another name. It does
+// not see Mknod with S_IFREG, syscall.Exec or unix.Exec, or a call through
+// a template. It does not see a write by SQLite. It does not read the code
+// of dependencies or of another module in a go.work file. A pass does not
+// prove that each write is safe.
 
 // guardNames are the selector names that the walk reports.
 var guardNames = []string{
