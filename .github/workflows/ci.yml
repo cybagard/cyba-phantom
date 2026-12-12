@@ -168,9 +168,14 @@ jobs:
 
   test:
     runs-on: ubuntu-24.04
-    # internal/tlog and internal/store take 1.8x longer on some runners
-    # (tlog 210 s or 375 s, store 390 s or 575 s on the same code).
-    timeout-minutes: 30
+    # The job limit must come after the go test panic, so that a hung test
+    # fails the job and does not cancel it. The go test timeout of the
+    # coverage run is 20 min (tools/coverage.sh). On a slow runner the
+    # internal/store test binary starts up to 5.6 min after the job starts.
+    # A store test that hangs then makes go test panic at about 26 min.
+    # The panic prints a goroutine dump that names the test. The store
+    # binary takes 341 s to 663 s, depending on the runner.
+    timeout-minutes: 35
     env:
       # The reader oracle needs GNU tar 1.35 and Python 3.13, which the
       # runner image does not have. The oracle job runs it.
