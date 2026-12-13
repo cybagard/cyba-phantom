@@ -252,8 +252,9 @@ func interruptRig(t *testing.T) (*rig, *holdTrace, *interrupt) {
 }
 
 // T-U-26: the driver interrupts a pool read inside its statement. The pool then
-// opens a new connection in the run. It has wal_autocheckpoint 0. No chunk COMMIT and no batch COMMIT moves nBackfill.
-// This includes the batch right after the new connection.
+// opens a new connection in the run. It has wal_autocheckpoint 0. No chunk
+// COMMIT and no batch COMMIT moves nBackfill. This includes the batch right
+// after the new connection.
 func TestTU26ReconnectAfterAnInterruptedReadKeepsTheCheckpointOff(t *testing.T) {
 	r, tr, in := interruptRig(t)
 	if err := r.retain(); err != nil || in.addErr != nil {
