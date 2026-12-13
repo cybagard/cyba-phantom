@@ -20,13 +20,23 @@ import (
 // T-S-38 (SEC-44): the walk reads the non-test .go files of this module.
 // It reports the names of .s, .S and .syso files, and does not read them.
 // A .syso file is an object file. The walk reports each selector with a
-// listed name. It also reports an import of unsafe, reflect, C, libc, or a
-// testdata, "_" or "." path. It reports a go:linkname comment and a symlink.
+// listed name. These names rename, link, sync or make a temporary file.
+// They also open a file for writing, make or clone a file, and change a
+// size. They also make a symlink or start a process.
+// The walk also reports an import of unsafe, reflect, C, libc, os/exec,
+// golang.org/x/sys/execabs or plugin. It reports an import of a testdata,
+// "_" or "." path. It reports a go:linkname comment and a symlink.
 // guardModSites reports each replace line of go.mod. Each site needs an
 // allow entry. The walk skips test files, testdata, and directories that
 // start with "_" or ".". It skips the .go, .s, .S and .syso files of the
 // top-level internal/safefile directory, but not a symlink there. It reads
-// a nested module below the root. It does not read the code of dependencies.
+// a nested module below the root, and the tools directory.
+// The walk reads names. It does not see a flag value with no listed name.
+// Examples are OpenFile(name, 1, 0) and a constant of another name. It does
+// not see syscall.Exec or unix.Exec, or a call through a template. It does
+// not see a write by SQLite. It does not read dependencies or a module
+// outside the root, as in a go.work file. A pass does not prove that each
+// write is safe.
 
 // guardNames are the selector names that the walk reports.
 var guardNames = []string{
@@ -38,6 +48,12 @@ var guardNames = []string{
 	"Syscall", "Syscall6", "RawSyscall", "RawSyscall6", "Syncfs", "Msync",
 	"SYS_SYNCFS", "SYS_MSYNC", "SyscallNoError", "RawSyscallNoError",
 	"Syscall9", "FcntlInt", "Exchangedata",
+	"O_WRONLY", "O_RDWR", "O_APPEND", "O_TRUNC", "O_CREATE", "O_CREAT",
+	"Create", "Creat", "WriteFile", "NewFile", "CopyFS", "Mknod", "Mknodat",
+	"Truncate", "Ftruncate", "Symlink", "Symlinkat",
+	"Clonefile", "Clonefileat", "Fclonefileat", "IoctlFileClone",
+	"IoctlFileCloneRange", "FICLONE", "FICLONERANGE",
+	"StartProcess", "ForkExec",
 }
 
 // guardTop is the directory whose own non-test files the walk skips. The
@@ -94,6 +110,20 @@ var guardAllow = map[guardKey]guardEntry{
 		"getter of the callback link field; no file link"},
 	{"internal/store/token.go", "(*tokenWriter).one", "Link", "c.e"}: {1,
 		"getter of the callback link field; no file link"},
+	{"internal/store/marker.go", "makeMarker", "O_WRONLY", "os"}: {1,
+		"makes an empty marker file; a safefile sync follows it"},
+	{"internal/store/marker.go", "makeMarker", "O_CREATE", "os"}: {1,
+		"makes an empty marker file; a safefile sync follows it"},
+	{"internal/store/open.go", "open", "O_WRONLY", "os"}: {1,
+		"temporary database file of the create; newDatabase syncs and renames it"},
+	{"internal/store/open.go", "open", "O_CREATE", "os"}: {1,
+		"temporary database file of the create; newDatabase syncs and renames it"},
+	{"tools/dco/main.go", guardFileFn, "import os/exec", ""}: {1,
+		"dev tool; runs git"},
+	{"tools/mutatepkg/main.go", guardFileFn, "import os/exec", ""}: {1,
+		"dev tool; runs go"},
+	{"tools/stelint/main.go", guardFileFn, "import os/exec", ""}: {1,
+		"dev tool; runs git"},
 }
 
 // guardFunc gives the key of the declaration d.
@@ -131,7 +161,8 @@ func guardFunc(d ast.Decl) string {
 // guardHidden says if an import of path p hides a call from the name list.
 // An import of a testdata, "_" or "." path hides code, not a call.
 func guardHidden(p string) bool {
-	return p == "unsafe" || p == "reflect" || p == "C" ||
+	return p == "unsafe" || p == "reflect" || p == "C" || p == "plugin" ||
+		p == "os/exec" || p == "golang.org/x/sys/execabs" ||
 		p == "modernc.org/libc" || strings.HasPrefix(p, "modernc.org/libc/") ||
 		slices.ContainsFunc(strings.Split(p, "/"), guardSkipped)
 }
@@ -394,6 +425,12 @@ func TestTS38WalkFindsEachListedName(t *testing.T) {
 		"Syscall", "Syscall6", "RawSyscall", "RawSyscall6", "Syncfs", "Msync",
 		"SYS_SYNCFS", "SYS_MSYNC", "SyscallNoError", "RawSyscallNoError",
 		"Syscall9", "FcntlInt", "Exchangedata",
+		"O_WRONLY", "O_RDWR", "O_APPEND", "O_TRUNC", "O_CREATE", "O_CREAT",
+		"Create", "Creat", "WriteFile", "NewFile", "CopyFS", "Mknod", "Mknodat",
+		"Truncate", "Ftruncate", "Symlink", "Symlinkat",
+		"Clonefile", "Clonefileat", "Fclonefileat", "IoctlFileClone",
+		"IoctlFileCloneRange", "FICLONE", "FICLONERANGE",
+		"StartProcess", "ForkExec",
 	}
 	var want []string
 	for _, n := range pinned {
@@ -460,6 +497,53 @@ func TestTS38WalkFindsFormsThatHideAName(t *testing.T) {
 		if s.line == 0 != (s.fn == guardFileFn && !strings.HasPrefix(s.name, "import")) {
 			t.Errorf("site %v has line %d", s.guardKey, s.line)
 		}
+	}
+}
+
+func TestTS38WalkFindsImportsOfProcessAndPlugin(t *testing.T) {
+	dir := t.TempDir()
+	plant := guardPlanter(t, dir)
+	plant("exec.go", "import \"os/exec\"\n")
+	plant("alias.go", "import ex \"os/exec\"\n")
+	plant("group.go", "import (\n\t\"golang.org/x/sys/execabs\"\n\t\"plugin\"\n)\n")
+	plant("near.go", "import (\n\t\"os/execx\"\n\t\"pluginx\"\n\t\"x/plugin\"\n"+
+		"\t\"golang.org/x/sys/execabsx\"\n\t\"golang.org/x/sys/unix\"\n)\n")
+	want := []string{
+		"alias.go <file> import os/exec",
+		"exec.go <file> import os/exec",
+		"group.go <file> import golang.org/x/sys/execabs",
+		"group.go <file> import plugin",
+	}
+	if got := guardFound(t, dir); !slices.Equal(got, want) {
+		t.Errorf("found %q, want %q", got, want)
+	}
+}
+
+func TestTS38WalkFindsWriteCallsWithTheirQualifier(t *testing.T) {
+	dir := t.TempDir()
+	plant := guardPlanter(t, dir)
+	plant("open.go", "func o() { root.OpenFile(n, os.O_WRONLY|os.O_TRUNC, 0) }\n")
+	plant("calls.go", "func c() {\n\tos.WriteFile(n, b, 0)\n\tr.Create(n)\n\tf.Truncate(0)\n"+
+		"\tos.StartProcess(n, a, p)\n}\n")
+	plant("clone_darwin.go", "//go:build darwin\n\nfunc cl() { unix.Clonefile(a, b, 0) }\n")
+	plant("clone_linux.go", "//go:build linux\n\nfunc cl() { unix.IoctlFileClone(1, 2) }\n")
+	plant("mknod.go", "func mk() { syscall.Mknod(n, syscall.S_IFREG|0o600, 0) }\n")
+	plant("mknodat_linux.go", "//go:build linux\n\n"+
+		"func mkat() { unix.Mknodat(d, n, unix.S_IFREG|0o600, 0) }\n")
+	want := []string{
+		"calls.go c f.Truncate",
+		"calls.go c os.StartProcess",
+		"calls.go c os.WriteFile",
+		"calls.go c r.Create",
+		"clone_darwin.go cl unix.Clonefile",
+		"clone_linux.go cl unix.IoctlFileClone",
+		"mknod.go mk syscall.Mknod",
+		"mknodat_linux.go mkat unix.Mknodat",
+		"open.go o os.O_TRUNC",
+		"open.go o os.O_WRONLY",
+	}
+	if got := guardFound(t, dir); !slices.Equal(got, want) {
+		t.Errorf("found %q, want %q", got, want)
 	}
 }
 

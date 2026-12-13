@@ -2,7 +2,21 @@
 
 package main
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
+
+// diskRoot makes a state directory below the temporary directory of the test.
+// The test cleanup removes it.
+func diskRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
 
 // stateRoot makes the state directory of tempState on the disk. Only Linux has
 // the memory filesystem that memoryRoot needs.
