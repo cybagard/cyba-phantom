@@ -405,6 +405,36 @@ func TestTU26PassRunsOnlyAtTheFrameLine(t *testing.T) {
 	}
 }
 
+// T-U-26: the frame count starts at 0 after the settle before the cap step. The
+// frames of the chunks before the settle are not in the count. The first check
+// after the settle is below the line, so no pass runs. Both chunks together are
+// at the line or above it, so a count that is not reset would run a pass.
+func TestTU26FrameCountStartsAtZeroAfterTheSettle(t *testing.T) {
+	var checks []int
+	passes := 0
+	r := retentionRig(t, 2000, heavy(deleteRange(seedTS, seedTS+500), 2400),
+		heavy(deleteRange(seedTS+500, math.MaxInt64), 2400))
+	r.w.beforePragma = func(s string) error {
+		if s == passiveSQL {
+			passes++
+		}
+		return nil
+	}
+	r.w.frameCheck = func(n int) error { checks = append(checks, n); return nil }
+	r.launchCancelable(context.Background())
+	ctx, stop := context.WithTimeout(withRun(context.Background(), &retentionRun{capAt: 2}), hangBound)
+	defer stop()
+	if err := r.w.RunRetention(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(checks) != 2 || checks[0] >= 1000 || checks[1] >= 1000 || checks[0]+checks[1] < 1000 {
+		t.Fatalf("checks %v: want 2, each below 1 000, with a sum of 1 000 or more", checks)
+	}
+	if passes != 0 {
+		t.Fatalf("%d passes, want 0; checks %v", passes, checks)
+	}
+}
+
 // T-U-26: a failed read of the frame count is a database error. It stops the
 // writer, and wal_autocheckpoint is 1 000 after it.
 func TestTU26FailedFrameCountStopsTheWriter(t *testing.T) {
