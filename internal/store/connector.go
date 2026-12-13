@@ -23,6 +23,11 @@ var beforeDriverOpen func()
 // it to run right after the driver opens a connection without an error.
 var afterDriverOpen func()
 
+// beforeRunPragma is a test hook. Production code leaves it nil. A test sets it
+// to run before the pragma of a new connection in a run. An error from it is a
+// failed pragma.
+var beforeRunPragma func() error
+
 // connector opens each connection of the pool. Each new connection is checked.
 // The checks run before the driver opens it, except for the first connection,
 // which Open has just checked. They run again on the new connection, with the
@@ -38,7 +43,21 @@ type connector struct {
 
 	// checked is true until the first Connect: Open has just run the checks.
 	checked atomic.Bool
+
+	// inRun is true while a retention run is on. A new connection then gets
+	// wal_autocheckpoint 0, as the connection that the run set.
+	inRun atomic.Bool
 }
+
+// poolDriver is the driver of the pool. It gives the writer the connector of
+// its *sql.DB, because database/sql has no other way to reach it.
+type poolDriver struct {
+	driver.Driver
+	c *connector
+}
+
+// Driver returns the driver of the pool, with the connector inside.
+func (c *connector) Driver() driver.Driver { return poolDriver{c.Connector.Driver(), c} }
 
 func newConnector(root *os.Root, rel, path, dsn string, held *os.File, id safefile.FileID) (*connector, error) {
 	base, err := sqlite.NewConnector(dsn)
@@ -107,8 +126,10 @@ func (c *connector) check() error {
 	return nil
 }
 
-// Connect opens one connection. A failed check closes it and gives a fixed
-// error: no driver text and no connection string.
+// Connect opens one connection. While a retention run is on, it also sets
+// wal_autocheckpoint to 0 on the connection, after the checks. A failed check
+// or a failed pragma closes it and gives a fixed error: no driver text and no
+// connection string.
 func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if onConnect != nil {
 		onConnect()
@@ -132,11 +153,30 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err == nil {
 		err = c.check()
 	}
+	if err == nil && c.inRun.Load() {
+		err = c.runPragma(ctx, conn)
+	}
 	if err != nil {
 		conn.Close()
 		return nil, err
 	}
 	return conn, nil
+}
+
+// runPragma sets wal_autocheckpoint to 0 on the new connection of a run. A
+// failed statement is a database error.
+func (c *connector) runPragma(ctx context.Context, conn driver.Conn) error {
+	if beforeRunPragma != nil && beforeRunPragma() != nil {
+		return fail(c.rel, ruleDatabase)
+	}
+	e, ok := conn.(driver.ExecerContext)
+	if !ok {
+		return fail(c.rel, ruleDatabase)
+	}
+	if _, err := e.ExecContext(ctx, autoCheckpointOff, nil); err != nil {
+		return fail(c.rel, ruleDatabase)
+	}
+	return nil
 }
 
 // location checks, on the new connection itself, that the file which SQLite
