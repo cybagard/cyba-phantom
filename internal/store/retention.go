@@ -33,9 +33,9 @@ const (
 	autoCheckpointOn  = "PRAGMA wal_autocheckpoint=1000"
 	passiveSQL        = "PRAGMA wal_checkpoint(PASSIVE)"
 
-	// passFrames is the line of the pass. Between two chunks, the writer runs the
-	// pass only when the WAL has this many frames or more since the last pass.
-	// A pass after each chunk made too many checkpoints in a long run.
+	// passFrames is the line of the pass. Between two chunks, the writer runs
+	// the pass only at this many WAL frames since the last pass, or more. A
+	// pass after each chunk made too many checkpoints in a long run.
 	passFrames = 1000
 
 	ruleRetention = "retention run ended early"

@@ -167,7 +167,8 @@ func TestTU26FailedPragmaOfARunStopsTheWriter(t *testing.T) {
 
 // T-U-26: a reader on a second connection holds a snapshot for 101 chunks. The
 // run ends and the writer is healthy. After the reader ends, the next run moves
-// the held-back frames in a pass or in the end checkpoint, not in a COMMIT.
+// the held-back frames in a pass or in the end checkpoint. No COMMIT moves
+// them.
 func TestTU26ReaderHoldsBackFramesAndAPassMovesThem(t *testing.T) {
 	var hi atomic.Int64
 	hi.Store(seedTS + 100_500)
@@ -209,8 +210,8 @@ func TestTU26ReaderHoldsBackFramesAndAPassMovesThem(t *testing.T) {
 		t.Fatal(err)
 	}
 	tr.finish()
-	// The backlog moves in a pass or in the end TRUNCATE checkpoint: the WAL
-	// file has 0 bytes after the run.
+	// The backlog moves in a pass or in the end TRUNCATE checkpoint. So the
+	// WAL file has 0 bytes after the run.
 	fi, err := os.Stat(filepath.Join(r.state, "events.db-wal"))
 	if got := tr.pages; got[kindChunk].moved != 0 || got[kindBatch].moved != 0 || backlog < 1000 || err != nil || fi.Size() != 0 {
 		t.Fatalf("backlog %d pages; chunk COMMITs %+v, batch COMMITs %+v, WAL %v (%v)", backlog, got[kindChunk], got[kindBatch], fi, err)
@@ -261,8 +262,8 @@ func TestTU26BusyPassIsNotAnErrorAndNotCounted(t *testing.T) {
 			done <- err
 		}()
 		// The probe gets no write lock while the TRUNCATE checkpoint waits. The
-		// wait has a bound. A probe that gets the lock, or a blocker that
-		// ends, means that the pass would not find the lock taken.
+		// wait has a bound. If a probe gets the lock, or the blocker ends, the
+		// pass does not find the lock taken.
 		locked := false
 		for stop := time.Now().Add(waitFor); !locked && time.Now().Before(stop); time.Sleep(10 * time.Millisecond) {
 			if _, err := probe.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
@@ -358,8 +359,8 @@ func TestTU26RunEndsAfterAPassThatEndedTheContext(t *testing.T) {
 // has 1 000 frames or more since the last pass. No reader holds a snapshot, so
 // a pass copies the frames since the last pass. No statement of the writer
 // runs between the read of the count and the pass. So the pages of a pass equal
-// the count at its check. The run has at least 3 passes and 3 checks below the
-// line. The WAL starts empty, and the run writes no sensor time key.
+// the count at its check. The run has 3 passes or more, and 3 checks or more
+// below the line. The WAL starts empty. The run writes no sensor time key.
 func TestTU26PassRunsOnlyAtTheFrameLine(t *testing.T) {
 	type check struct {
 		frames int
@@ -415,8 +416,8 @@ func TestTU26FailedFrameCountStopsTheWriter(t *testing.T) {
 	}
 }
 
-// T-P-13: the host gate is on when the fsync p99 is over 50 ms, or when a
-// COMMIT with no page took more than 250 ms. It is off at the line itself.
+// T-P-13: the host gate is on when the fsync p99 is over 50 ms. It is also on
+// when a COMMIT with no page took more than 250 ms. It is off at the line.
 func TestTP13HostGateAndP999(t *testing.T) {
 	cases := []struct {
 		p99    time.Duration

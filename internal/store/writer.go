@@ -116,9 +116,9 @@ type Writer struct {
 	// beforeBegin runs before BEGIN in transact and in a retention chunk. An
 	// error from it is a failed BEGIN. A test sets it; nil in production.
 	beforeBegin func() error
-	// frameCheck runs in a retention run after the writer reads the frame count
-	// between two chunks. It gets the count. An error from it is a failed read of
-	// the count. A test sets it; nil in production.
+	// frameCheck runs in a retention run after the frame count read between two
+	// chunks. It gets the count. An error from it is a failed read of the
+	// count. A test sets it; nil in production.
 	frameCheck func(frames int) error
 
 	// beforeRowCommit runs on the transaction of a checkpoint row before COMMIT.

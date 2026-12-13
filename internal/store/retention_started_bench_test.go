@@ -71,23 +71,23 @@ var (
 // file system. A chunk hold must not hold a pass. A chunk hold ends at the
 // start of a pass, and the pass is its own hold. A pass goes from its PASSIVE
 // statement to the next hook. The TRUNCATE checkpoints of the run (the settle
-// and the end) end the chunk hold in the same way, and they are not passes.
+// and the end) end the chunk hold in the same way. They are not passes.
 // The child prints, for each kind (chunk COMMIT, batch COMMIT, pass and
 // TRUNCATE), the count, the total and the most pages. The pages are the change
 // of nBackfill. It prints a line for each COMMIT with a page. It prints the
 // longest COMMIT, the longest pass and the largest WAL. It prints the p99.9
-// and the longest time of the chunk holds, and of the passes, as separate
-// values. The p99.9 is the upper end of its bucket of 1 ms (a histogram of
-// fixed size). Before the run, the child makes 200 writes of 4 KiB with fsync
-// in the state directory, and prints their p50, p99 and longest time. It
+// and the longest time of the chunk holds and of the passes, as separate
+// values. The p99.9 is the upper end of its bucket of 1 ms. The histogram has
+// a fixed size. Before the run, the child makes 200 writes of 4 KiB with fsync
+// in the state directory. It prints their p50, p99 and longest time. It
 // prints one ret-host-stall line for each COMMIT with no page that took more
 // than 250 ms. A chunk COMMIT goes from the COMMIT call to the next hook of the
 // writer, BEGIN or PRAGMA. A batch COMMIT has the time of the timing hook. The
-// host gate is on when the fsync p99 is over 50 ms, or when such a COMMIT
-// exists. The child ends with one PASS or FAIL line for each rule. The rules on
-// the p99.9 of holds and of passes always count. The rules on the longest hold
-// and the longest pass give SKIP(host) when the gate is on. Run it with
-// -benchtime=1x:
+// host gate is on when the fsync p99 is over 50 ms. It is also on when such a
+// COMMIT exists. The child ends with one PASS or FAIL line for each rule. The
+// rules on the p99.9 of holds and of passes always count. The rules on the
+// longest hold and the longest pass give SKIP(host) when the gate is on. Run
+// it with -benchtime=1x:
 //
 //	PHANTOM_RETENTION_ROWS=30000000 go test -run '^$' \
 //	  -bench '^BenchmarkRetention$' -benchtime=1x ./internal/store
@@ -416,8 +416,8 @@ func BenchmarkRetentionChild(b *testing.B) {
 const fsyncP99Line = 50 * time.Millisecond
 
 // hostGate tells if the host gate is on, and gives its line. The gate is on
-// when the fsync p99 is over fsyncP99Line, or when a COMMIT with no page took
-// more than 250 ms (stalls).
+// when the fsync p99 is over fsyncP99Line. It is also on when stalls is not 0:
+// that is the count of COMMITs with no page over 250 ms.
 func hostGate(fsyncP99 time.Duration, stalls int) (on bool, line string) {
 	on = fsyncP99 > fsyncP99Line || stalls > 0
 	return on, fmt.Sprintf("ret-gate fsync-p99=%.1fms host-stalls=%d state=%s", ms(fsyncP99), stalls, map[bool]string{true: "on", false: "off"}[on])

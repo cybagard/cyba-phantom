@@ -81,13 +81,13 @@ func onCall(step retentionStep, f func(i int, tx *sql.Tx)) retentionStep {
 	}
 }
 
-// frameKiB is a blob size that gives a chunk about 1 250 frames of 4 KiB, more
+// frameKiB is a blob size that gives a chunk about 1 250 frames. That is more
 // than the line of the pass.
 const frameKiB = 5000
 
-// heavy wraps step: before it, the chunk writes a blob of kib KiB to a scratch
-// table, so the chunk adds about kib/4 frames to the WAL. The count of rows that
-// the step returns does not change.
+// heavy wraps step. Before the step, the chunk writes a blob of kib KiB to a
+// scratch table. So the chunk adds about kib/4 frames to the WAL. The count of
+// rows that the step returns does not change.
 func heavy(step retentionStep, kib int) retentionStep {
 	return func(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
 		for _, q := range []string{"CREATE TABLE IF NOT EXISTS scratch (b BLOB)", "DELETE FROM scratch"} {
@@ -273,8 +273,8 @@ func TestTU26ChunkEndsAtTheTimeBudget(t *testing.T) {
 
 // T-U-26: an event batch that waits in the lanes commits before the next
 // chunk. The writer takes at most one batch before the pass and one after it.
-// Thus a flood cannot hold the run. With 1 200 events and a pass after each
-// chunk, the writer writes two batches of 500 after the first chunk. One is on
+// Thus a flood cannot hold the run. Take 1 200 events and a pass after each
+// chunk. The writer writes two batches of 500 after the first chunk, one on
 // each side of the pass. After the second chunk, it writes the last 200. With
 // no pass, the writer takes one batch after each chunk. With 1 event and no
 // tick, the batch has 1 event.
