@@ -78,9 +78,9 @@ var (
 // prints the longest COMMIT, the longest pass and the largest WAL. It prints
 // the p99.9 and the longest time of the chunk holds and of the passes, as
 // separate values. The p99.9 is the upper end of its bucket of 1 ms. The
-// histogram has a fixed size. Before the run, the child makes 200 writes of 4 KiB with fsync
-// in the state directory. It prints their p50, p99 and longest time. It
-// prints one ret-host-stall line for each COMMIT with no page that took more
+// histogram has a fixed size. Before the run, the child makes 200 writes of
+// 4 KiB with fsync in the state directory. It prints their p50, p99 and
+// longest time. It prints one ret-host-stall line for each COMMIT with no page that took more
 // than 250 ms. A chunk COMMIT goes from the COMMIT call to the next hook of the
 // writer, BEGIN or PRAGMA. A batch COMMIT has the time of the timing hook. The
 // host gate is on when the fsync p99 is over 50 ms. It is also on when such a
