@@ -435,6 +435,35 @@ func TestTU26FrameCountStartsAtZeroAfterTheSettle(t *testing.T) {
 	}
 }
 
+// T-U-26: a check with exactly 1 000 frames runs the pass. The blob of the step
+// gives this count with the 4 KiB pages of the store. The step changes no row.
+// It returns its limit once, so one check follows the chunk.
+func TestTU26PassRunsAtExactlyTheFrameLine(t *testing.T) {
+	var checks []int
+	passes, calls := 0, 0
+	step := func(_ context.Context, _ *sql.Tx, limit int) (int, error) {
+		calls++
+		if calls == 1 {
+			return limit, nil
+		}
+		return 0, nil
+	}
+	r := retentionRig(t, 100, heavy(step, 3980))
+	r.w.beforePragma = func(s string) error {
+		if s == passiveSQL {
+			passes++
+		}
+		return nil
+	}
+	r.w.frameCheck = func(n int) error { checks = append(checks, n); return nil }
+	if err := r.retain(); err != nil {
+		t.Fatal(err)
+	}
+	if len(checks) != 1 || checks[0] != 1000 || passes != 1 {
+		t.Fatalf("checks %v, %d passes, want one check of 1 000 and 1 pass", checks, passes)
+	}
+}
+
 // T-U-26: a failed read of the frame count is a database error. It stops the
 // writer, and wal_autocheckpoint is 1 000 after it.
 func TestTU26FailedFrameCountStopsTheWriter(t *testing.T) {
