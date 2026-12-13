@@ -69,8 +69,8 @@ func runDB(t *testing.T, f *fixture) *sql.DB {
 	return db
 }
 
-// T-U-26: a failed pragma on a new connection in a run gives the open error to
-// the caller that opens it. A reader does not get the write error.
+// T-U-26: a failed pragma on a new connection in a run gives the open error.
+// The caller that opens the connection gets it. A reader gets no write error.
 func TestTU26FailedPragmaGivesTheOpenErrorToAReader(t *testing.T) {
 	db := runDB(t, newFixture(t))
 	hits := 0
