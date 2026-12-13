@@ -550,9 +550,9 @@ func TestTU26SpilledChunkCountsMoreWritesThanFrames(t *testing.T) {
 }
 
 // T-U-26: a failed status call is a database error at each of its four places.
-// The places are the restart at the start of the run, the read between two
-// chunks, the restart after a pass and the restart after the settle. The writer
-// stops, and wal_autocheckpoint is 1 000 after the run.
+// The places are the restart at the start of the run and the read between two
+// chunks. They are also the restart after a pass and the restart after the
+// settle. The writer stops, and wal_autocheckpoint is 1 000 after the run.
 func TestTU26FailedStatusCallStopsTheWriter(t *testing.T) {
 	cases := []struct {
 		name string
