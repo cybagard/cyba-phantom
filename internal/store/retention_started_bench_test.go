@@ -80,14 +80,14 @@ var (
 // separate values. The p99.9 is the upper end of its bucket of 1 ms. The
 // histogram has a fixed size. Before the run, the child makes 200 writes of
 // 4 KiB with fsync in the state directory. It prints their p50, p99 and
-// longest time. It prints one ret-host-stall line for each COMMIT with no page that took more
-// than 250 ms. A chunk COMMIT goes from the COMMIT call to the next hook of the
-// writer, BEGIN or PRAGMA. A batch COMMIT has the time of the timing hook. The
-// host gate is on when the fsync p99 is over 50 ms. It is also on when such a
-// COMMIT exists. The child ends with one PASS or FAIL line for each rule. The
-// rules on the p99.9 of holds and of passes always count. The rules on the
-// longest hold and the longest pass give SKIP(host) when the gate is on. Run
-// it with -benchtime=1x:
+// longest time. It prints one ret-host-stall line for each COMMIT with no
+// page that took more than 250 ms. A chunk COMMIT goes from the COMMIT call to
+// the next hook of the writer, BEGIN or PRAGMA. A batch COMMIT has the time of
+// the timing hook. The host gate is on when the fsync p99 is over 50 ms. It is
+// also on when such a COMMIT exists. The child ends with one PASS or FAIL line
+// for each rule. The rules on the p99.9 of holds and of passes always count.
+// The rules on the longest hold and the longest pass give SKIP(host) when the
+// gate is on. Run it with -benchtime=1x:
 //
 //	PHANTOM_RETENTION_ROWS=30000000 go test -run '^$' \
 //	  -bench '^BenchmarkRetention$' -benchtime=1x ./internal/store
