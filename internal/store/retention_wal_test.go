@@ -408,7 +408,7 @@ func TestTU26PassRunsOnlyAtTheFrameLine(t *testing.T) {
 // T-U-26: the frame count starts at 0 after the settle before the cap step. The
 // frames of the chunks before the settle are not in the count. The first check
 // after the settle is below the line, so no pass runs. Both chunks together are
-// at the line or above it, so a count that is not reset would run a pass.
+// at the line or above it. A count that is not reset would run a pass.
 func TestTU26FrameCountStartsAtZeroAfterTheSettle(t *testing.T) {
 	var checks []int
 	passes := 0
