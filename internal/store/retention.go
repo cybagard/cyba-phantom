@@ -491,8 +491,8 @@ func (w *Writer) passiveCheckpoint() error {
 	return err
 }
 
-// passDue tells if the WAL has passFrames frames or more since the last pass.
-// A failed read of the count is a database error.
+// passDue tells if the count of page writes since the last pass is passFrames
+// or more. A failed read of the count is a database error.
 func (w *Writer) passDue() (bool, error) {
 	conn, err := w.db.Conn(context.Background())
 	if err != nil {
