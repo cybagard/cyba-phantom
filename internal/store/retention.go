@@ -3,9 +3,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/cybagard/cyba-phantom/internal/event"
+	"modernc.org/sqlite"
 )
 
 const (
@@ -30,6 +32,11 @@ const (
 	autoCheckpointOff = "PRAGMA wal_autocheckpoint=0"
 	autoCheckpointOn  = "PRAGMA wal_autocheckpoint=1000"
 	passiveSQL        = "PRAGMA wal_checkpoint(PASSIVE)"
+
+	// passFrames is the line of the pass. Between two chunks, the writer runs the
+	// pass only when the WAL has this many frames or more since the last pass.
+	// A pass after each chunk made too many checkpoints in a long run.
+	passFrames = 1000
 
 	ruleRetention = "retention run ended early"
 )
@@ -217,10 +224,12 @@ func (w *Writer) serveRetention(ctx context.Context, tick <-chan time.Time, batc
 // runChunks is the body of serveRetention. It turns the automatic checkpoint
 // off. One deferred call sets it to 1 000 again at each end, before the reply.
 // A failed set is a database error. A failed set-back does not replace an
-// earlier error of the run. After the settle and after each chunk, the run
-// serves what waits, runs the pass and serves again. Then it checks the end
-// conditions. The pass comes before the check, so a caller that leaves in the
-// pass gets no next chunk.
+// earlier error of the run. After each chunk, the run serves what waits and
+// reads the frame count. At passFrames or more, it runs the pass and serves
+// again. Then it checks the end conditions. The pass comes before the check, so
+// a caller that leaves in the pass gets no next chunk. The count restarts at
+// the start of the run, after each pass and after the settle. A failed read or
+// restart of the count is a database error.
 func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*event.Event, rq retentionRequest, steps []retentionStep) (_ []*event.Event, err error) {
 	if err := w.setAutoCheckpoint(autoCheckpointOff); err != nil {
 		w.stop(err)
@@ -234,11 +243,19 @@ func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*
 			}
 		}
 	}()
+	if err := w.resetFrames(); err != nil {
+		w.stop(err)
+		return batch, err
+	}
 	ended := func() bool { return ctx.Err() != nil || rq.left() || w.q.Closed() || !w.Healthy() }
 	for cur := 0; cur < len(steps); {
 		if rq.run.settleDue(cur) {
 			rq.run.settled = true
-			if err := w.truncateWAL(false); err != nil {
+			err := w.truncateWAL(false)
+			if err == nil {
+				err = w.resetFrames()
+			}
+			if err != nil {
 				w.stop(err)
 				return batch, err
 			}
@@ -254,11 +271,17 @@ func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*
 			break
 		}
 		batch = w.betweenChunks(tick, batch)
-		if err := w.passiveCheckpoint(); err != nil {
+		due, err := w.passDue()
+		if err == nil && due {
+			err = w.passiveCheckpoint()
+		}
+		if err != nil {
 			w.stop(err)
 			return batch, err
 		}
-		batch = w.betweenChunks(tick, batch)
+		if due {
+			batch = w.betweenChunks(tick, batch)
+		}
 		if ended() {
 			return batch, w.endRun(rq.run, fail(writerName, ruleRetention))
 		}
@@ -451,8 +474,8 @@ func (w *Writer) walCheckpoint(ctx context.Context, conn *sql.Conn, stmt string)
 
 // passiveCheckpoint is the pass between two chunks: one PASSIVE checkpoint on
 // the pool connection. It has no deadline and no busy_timeout change. A busy
-// result is not an error and is not in the busy count. A failed statement is
-// a database error.
+// result is not an error and is not in the busy count. After the pass, the
+// frame count restarts. A failed statement is a database error.
 func (w *Writer) passiveCheckpoint() error {
 	ctx := context.Background()
 	conn, err := w.db.Conn(ctx)
@@ -460,8 +483,61 @@ func (w *Writer) passiveCheckpoint() error {
 		return fail(writerName, ruleDatabase)
 	}
 	defer conn.Close()
-	_, err = w.walCheckpoint(ctx, conn, passiveSQL)
+	if _, err := w.walCheckpoint(ctx, conn, passiveSQL); err != nil {
+		return err
+	}
+	_, err = frames(conn, true)
 	return err
+}
+
+// passDue tells if the WAL has passFrames frames or more since the last pass.
+// A failed read of the count is a database error.
+func (w *Writer) passDue() (bool, error) {
+	conn, err := w.db.Conn(context.Background())
+	if err != nil {
+		return false, fail(writerName, ruleDatabase)
+	}
+	defer conn.Close()
+	n, err := frames(conn, false)
+	if err == nil && w.frameCheck != nil && w.frameCheck(n) != nil {
+		err = fail(writerName, ruleDatabase)
+	}
+	return n >= passFrames, err
+}
+
+// resetFrames sets the frame count of the pool connection to 0. A failed reset
+// is a database error.
+func (w *Writer) resetFrames() error {
+	conn, err := w.db.Conn(context.Background())
+	if err != nil {
+		return fail(writerName, ruleDatabase)
+	}
+	defer conn.Close()
+	_, err = frames(conn, true)
+	return err
+}
+
+// frames returns the page writes of conn since the last reset. In a WAL
+// database, each page write is one frame, and a checkpoint writes no page of
+// the cache. With reset, the count goes back to 0. The driver gives the call
+// on its connection, so the call needs no read of the -shm file. A failed
+// call is a database error.
+func frames(conn *sql.Conn, reset bool) (n int, err error) {
+	err = conn.Raw(func(dc any) error {
+		s, ok := dc.(interface {
+			Status(sqlite.DBStatusOp, bool) (int, int, error)
+		})
+		if !ok {
+			return errors.New("the driver has no status call")
+		}
+		var e error
+		n, _, e = s.Status(sqlite.DBStatusCacheWrite, reset)
+		return e
+	})
+	if err != nil {
+		return 0, fail(writerName, ruleDatabase)
+	}
+	return n, nil
 }
 
 // setAutoCheckpoint runs one wal_autocheckpoint statement on the pool

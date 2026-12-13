@@ -81,6 +81,27 @@ func onCall(step retentionStep, f func(i int, tx *sql.Tx)) retentionStep {
 	}
 }
 
+// frameKiB is a blob size that gives a chunk about 1 250 frames of 4 KiB, more
+// than the line of the pass.
+const frameKiB = 5000
+
+// heavy wraps step: before it, the chunk writes a blob of kib KiB to a scratch
+// table, so the chunk adds about kib/4 frames to the WAL. The count of rows that
+// the step returns does not change.
+func heavy(step retentionStep, kib int) retentionStep {
+	return func(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
+		for _, q := range []string{"CREATE TABLE IF NOT EXISTS scratch (b BLOB)", "DELETE FROM scratch"} {
+			if _, err := tx.ExecContext(ctx, q); err != nil {
+				return 0, err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO scratch VALUES (zeroblob(?))", kib*1024); err != nil {
+			return 0, err
+		}
+		return step(ctx, tx, limit)
+	}
+}
+
 // retentionRig makes a rig with rows seeded rows and the given steps. The clock
 // of the writer is fixed, so a slow runner cannot end a chunk at the time
 // budget. A test of the budget sets its own clock after the rig.
@@ -252,29 +273,36 @@ func TestTU26ChunkEndsAtTheTimeBudget(t *testing.T) {
 
 // T-U-26: an event batch that waits in the lanes commits before the next
 // chunk. The writer takes at most one batch before the pass and one after it.
-// Thus a flood cannot hold the run. With 1 200 events, the writer writes two
-// batches of 500 after the first chunk. One is on each side of the pass. After
-// the second chunk, it writes the last 200. With 1 event and no tick, the
-// batch has 1 event.
+// Thus a flood cannot hold the run. With 1 200 events and a pass after each
+// chunk, the writer writes two batches of 500 after the first chunk. One is on
+// each side of the pass. After the second chunk, it writes the last 200. With
+// no pass, the writer takes one batch after each chunk. With 1 event and no
+// tick, the batch has 1 event.
 func TestTU26WaitingBatchCommitsBeforeNextChunk(t *testing.T) {
 	cases := []struct {
 		events, rows int
+		pass         bool // each chunk has frames for a pass
 		want         string
 	}{
-		{1200, 2500, "chunk, batch 500, batch 500, chunk, batch 200, chunk"},
-		{1, 1500, "chunk, batch 1, chunk"},
+		{1200, 2500, true, "chunk, batch 500, batch 500, chunk, batch 200, chunk"},
+		{1200, 2500, false, "chunk, batch 500, chunk, batch 500, chunk"},
+		{1, 1500, false, "chunk, batch 1, chunk"},
 	}
 	for _, c := range cases {
-		t.Run(fmt.Sprint(c.events, " events"), func(t *testing.T) {
+		t.Run(fmt.Sprint(c.events, " events, pass ", c.pass), func(t *testing.T) {
 			var r *rig
 			var addErr error
 			var order []string // each chunk statement notes "chunk"
-			r = retentionRig(t, c.rows, onCall(deleteRange(seedTS, math.MaxInt64), func(i int, _ *sql.Tx) {
+			step := onCall(deleteRange(seedTS, math.MaxInt64), func(i int, _ *sql.Tx) {
 				order = append(order, "chunk")
 				for j := 0; i == 0 && j < c.events && addErr == nil; j++ {
 					addErr = r.tryAdd(event.KindRequest, int64(j))
 				}
-			}))
+			})
+			if c.pass {
+				step = heavy(step, frameKiB)
+			}
+			r = retentionRig(t, c.rows, step)
 			r.w.onCommit = func(n int) { order = append(order, fmt.Sprint("batch ", n)) }
 			if err := r.retain(); err != nil || addErr != nil {
 				t.Fatal(err, addErr)
@@ -603,7 +631,7 @@ func TestTU26RunRetentionRequestKnowsWhenTheCallerLeft(t *testing.T) {
 // T-S-33: after a run with no reader the WAL file has 0 bytes. The checkpoint
 // runs with busy_timeout 0. The pool value comes back after it.
 func TestTS33RunEndsWithTruncatedWAL(t *testing.T) {
-	r := retentionRig(t, 3000, deleteRange(seedTS, math.MaxInt64))
+	r := retentionRig(t, 3000, heavy(deleteRange(seedTS, math.MaxInt64), frameKiB))
 	wal := filepath.Join(r.state, "events.db-wal")
 	if fi, err := os.Stat(wal); err != nil || fi.Size() == 0 {
 		t.Fatalf("WAL before the run: %v, %v", fi, err)
@@ -629,7 +657,7 @@ func TestTS33RunEndsWithTruncatedWAL(t *testing.T) {
 // so it does not wait for the reader. The busy count adds 1 and the writer
 // stays healthy. After the reader ends, the next run truncates the WAL.
 func TestTS33ReaderMakesCheckpointBusyNotAnError(t *testing.T) {
-	r := retentionRig(t, 3000, deleteRange(seedTS, math.MaxInt64))
+	r := retentionRig(t, 3000, heavy(deleteRange(seedTS, math.MaxInt64), frameKiB))
 	rdb := mustOpen(t, r.root, "events.db")
 	defer rdb.Close()
 	conn, err := rdb.Conn(context.Background())
