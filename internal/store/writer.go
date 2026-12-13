@@ -120,6 +120,10 @@ type Writer struct {
 	// chunks. It gets the count. An error from it is a failed read of the
 	// count. A test sets it; nil in production.
 	frameCheck func(frames int) error
+	// statusFault runs inside the status call of the frame count, on each read
+	// and each restart. It gets the restart flag. An error from it is a failed
+	// call. A test sets it; nil in production.
+	statusFault func(reset bool) error
 
 	// beforeRowCommit runs on the transaction of a checkpoint row before COMMIT.
 	// An error from it is a failed COMMIT. A test sets it; nil in production.

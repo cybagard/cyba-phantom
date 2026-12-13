@@ -435,32 +435,160 @@ func TestTU26FrameCountStartsAtZeroAfterTheSettle(t *testing.T) {
 	}
 }
 
-// T-U-26: a check with exactly 1 000 frames runs the pass. The blob of the step
-// gives this count with the 4 KiB pages of the store. The step changes no row.
-// It returns its limit once, so one check follows the chunk.
+// T-U-26: a check with exactly 1 000 frames runs the pass. A check with 999
+// frames runs no pass. The blob of the step gives each count with the 4 KiB
+// pages of the store. The step changes no row. It returns its limit once, so
+// one check follows the chunk.
 func TestTU26PassRunsAtExactlyTheFrameLine(t *testing.T) {
-	var checks []int
-	passes, calls := 0, 0
-	step := func(_ context.Context, _ *sql.Tx, limit int) (int, error) {
-		calls++
-		if calls == 1 {
-			return limit, nil
-		}
-		return 0, nil
+	cases := []struct {
+		kib, frames, passes int
+	}{
+		{3976, 999, 0},
+		{3980, 1000, 1},
 	}
-	r := retentionRig(t, 100, heavy(step, 3980))
+	for _, c := range cases {
+		t.Run(fmt.Sprint(c.frames), func(t *testing.T) {
+			var checks []int
+			passes, calls := 0, 0
+			step := func(_ context.Context, _ *sql.Tx, limit int) (int, error) {
+				calls++
+				if calls == 1 {
+					return limit, nil
+				}
+				return 0, nil
+			}
+			r := retentionRig(t, 100, heavy(step, c.kib))
+			r.w.beforePragma = func(s string) error {
+				if s == passiveSQL {
+					passes++
+				}
+				return nil
+			}
+			r.w.frameCheck = func(n int) error { checks = append(checks, n); return nil }
+			if err := r.retain(); err != nil {
+				t.Fatal(err)
+			}
+			if len(checks) != 1 || checks[0] != c.frames || passes != c.passes {
+				t.Fatalf("checks %v, %d passes, want one check of %d and %d passes", checks, passes, c.frames, c.passes)
+			}
+		})
+	}
+}
+
+// spillStep wraps step. Before the step, the chunk writes rows rows of 3 000
+// bytes to a scratch table and writes them again. With many rows, this spills
+// the page cache, and SQLite writes some pages to the WAL again.
+func spillStep(step retentionStep, rows int) retentionStep {
+	return func(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
+		for _, q := range []string{"CREATE TABLE IF NOT EXISTS scratch (b BLOB)", "DELETE FROM scratch"} {
+			if _, err := tx.ExecContext(ctx, q); err != nil {
+				return 0, err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < ?)
+			INSERT INTO scratch SELECT zeroblob(3000) FROM c`, rows); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE scratch SET b = zeroblob(3000)"); err != nil {
+			return 0, err
+		}
+		return step(ctx, tx, limit)
+	}
+}
+
+// spillRows is the rows of a chunk that spill the cache of the pool connection.
+const spillRows = 2600
+
+// T-U-26: a chunk that spills the page cache writes some pages to the WAL
+// again. The count of page writes is then above the frames. No COMMIT moves
+// nBackfill. Each pass copies at most the count at its check. At least one pass
+// copies fewer pages than its count, so the spill happened.
+func TestTU26SpilledChunkCountsMoreWritesThanFrames(t *testing.T) {
+	type check struct {
+		writes int
+		passed bool
+	}
+	var checks []check
+	var pages []int64
+	r, tr := tracedRig(t, 3000, spillStep(deleteRange(seedTS, math.MaxInt64), spillRows))
+	if _, err := r.db.Exec(checkpointSQL); err != nil {
+		t.Fatal(err)
+	}
+	inner := r.w.beforePragma
 	r.w.beforePragma = func(s string) error {
-		if s == passiveSQL {
-			passes++
+		if s == passiveSQL && len(checks) > 0 {
+			checks[len(checks)-1].passed = true
 		}
-		return nil
+		return inner(s)
 	}
-	r.w.frameCheck = func(n int) error { checks = append(checks, n); return nil }
+	r.w.frameCheck = func(n int) error { checks = append(checks, check{writes: n}); return nil }
+	tr.passPages = func(n int64) { pages = append(pages, n) }
 	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
-	if len(checks) != 1 || checks[0] != 1000 || passes != 1 {
-		t.Fatalf("checks %v, %d passes, want one check of 1 000 and 1 pass", checks, passes)
+	tr.finish()
+	chunk, batch := tr.pages[kindChunk], tr.pages[kindBatch]
+	if chunk.moved != 0 || batch.moved != 0 {
+		t.Fatalf("chunk COMMITs %+v, batch COMMITs %+v: a COMMIT moved pages", chunk, batch)
+	}
+	var passed, fewer int
+	for _, c := range checks {
+		if !c.passed {
+			continue
+		}
+		if passed >= len(pages) || pages[passed] > int64(c.writes) {
+			t.Fatalf("pass %d: pages %v, count %d; checks %+v", passed, pages, c.writes, checks)
+		}
+		if pages[passed] < int64(c.writes) {
+			fewer++
+		}
+		passed++
+	}
+	if passed < 2 || passed != len(pages) || fewer < 1 {
+		t.Fatalf("%d passes, %d pass records, %d with fewer pages than the count; pages %v, checks %+v", passed, len(pages), fewer, pages, checks)
+	}
+}
+
+// T-U-26: a failed status call is a database error at each of its four places.
+// The places are the restart at the start of the run, the read between two
+// chunks, the restart after a pass and the restart after the settle. The writer
+// stops, and wal_autocheckpoint is 1 000 after the run.
+func TestTU26FailedStatusCallStopsTheWriter(t *testing.T) {
+	cases := []struct {
+		name string
+		hit  func(reset, passed, settled bool) bool
+	}{
+		{"restart at the start", func(reset, passed, settled bool) bool { return reset && !passed && !settled }},
+		{"read between chunks", func(reset, _, _ bool) bool { return !reset }},
+		{"restart after a pass", func(reset, passed, _ bool) bool { return reset && passed }},
+		{"restart after the settle", func(reset, _, settled bool) bool { return reset && settled }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := retentionRig(t, 3000, heavy(deleteRange(seedTS, seedTS+500), frameKiB),
+				heavy(deleteRange(seedTS+500, math.MaxInt64), frameKiB))
+			var passed, settled, fired bool
+			r.w.beforePragma = func(s string) error {
+				passed = passed || s == passiveSQL
+				settled = settled || s == checkpointSQL
+				return nil
+			}
+			r.w.statusFault = func(reset bool) error {
+				if fired || !c.hit(reset, passed, settled) {
+					return nil
+				}
+				fired = true
+				return errors.New("refused")
+			}
+			r.launchCancelable(context.Background())
+			ctx, stop := context.WithTimeout(withRun(context.Background(), &retentionRun{capAt: 2}), hangBound)
+			defer stop()
+			wantRule(t, r.w.RunRetention(ctx), writerName, ruleDatabase)
+			wantRule(t, r.w.Err(), writerName, ruleDatabase)
+			if !fired || r.autoCheckpoint() != 1000 {
+				t.Fatalf("fault fired %v, wal_autocheckpoint %d, want true and 1000", fired, r.autoCheckpoint())
+			}
+		})
 	}
 }
 
@@ -518,6 +646,15 @@ func TestTP13HostGateAndP999(t *testing.T) {
 	h.add(40 * time.Millisecond)
 	if got := h.p999(); got != 2*time.Millisecond || h.max != 40*time.Millisecond {
 		t.Errorf("p99.9 %v, max %v; want 2ms, 40ms", got, h.max)
+	}
+	// All times are 7.4 ms. The bucket ends at 8 ms, but the p99.9 is not above
+	// the largest time.
+	var g hist
+	for range 1000 {
+		g.add(7*time.Millisecond + 400*time.Microsecond)
+	}
+	if got := g.p999(); got != 7400*time.Microsecond {
+		t.Errorf("p99.9 %v, want 7.4ms, the largest time", got)
 	}
 }
 

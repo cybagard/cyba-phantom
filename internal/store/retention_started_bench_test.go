@@ -606,8 +606,9 @@ func (h *hist) add(d time.Duration) {
 	h.max = max(h.max, d)
 }
 
-// p999 returns the upper end of the bucket that holds the 99.9th percentile.
-// The overflow bucket gives the largest time.
+// p999 returns the upper end of the bucket that holds the 99.9th percentile,
+// and never more than the largest time. The overflow bucket gives the largest
+// time.
 func (h *hist) p999() time.Duration {
 	var seen int64
 	for i, c := range h.counts {
@@ -615,7 +616,7 @@ func (h *hist) p999() time.Duration {
 			if i == histBuckets-1 {
 				return h.max
 			}
-			return time.Duration(i+1) * time.Millisecond
+			return min(time.Duration(i+1)*time.Millisecond, h.max)
 		}
 	}
 	return 0
