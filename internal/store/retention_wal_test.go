@@ -297,9 +297,12 @@ func TestTU26FailedPragmaOnANewConnectionStopsTheWriter(t *testing.T) {
 	err := r.retain()
 	wantRule(t, err, writerName, ruleDatabase)
 	wantRule(t, r.w.Err(), writerName, ruleDatabase)
-	inRun := hits
-	if r.w.Healthy() || in.reads == 0 || in.err == nil || r.autoCheckpoint() != 1000 || hits != inRun {
-		t.Fatalf("healthy %v, %d reads, read error %v, wal_autocheckpoint %d, %d pragma calls (%d after the run)", r.w.Healthy(), in.reads, in.err, r.autoCheckpoint(), hits, inRun)
+	inRun, opened := hits, in.connects.Load()
+	r.reconnect()
+	v := r.autoCheckpoint()
+	if r.w.Healthy() || in.reads == 0 || in.err == nil || v != 1000 || in.connects.Load() == opened || hits != inRun {
+		t.Fatalf("healthy %v, %d reads, read error %v, wal_autocheckpoint %d, %d pragma calls (%d in the run), %d connections opened after the run",
+			r.w.Healthy(), in.reads, in.err, v, hits, inRun, in.connects.Load()-opened)
 	}
 }
 
@@ -339,6 +342,95 @@ func TestTU26PlainPoolHasNoFlag(t *testing.T) {
 	w := &Writer{db: db}
 	w.setInRun(true)
 	w.setInRun(false)
+	if w.newConn() {
+		t.Fatal("a pool with no connector has a count of connections")
+	}
+}
+
+// reconnectStats is the result of a run with a second idle connection open.
+type reconnectStats struct {
+	chunks, reconnects, passes int
+	maxWAL                     int64
+	chunkMoved, batchMoved     int
+}
+
+// reconnectRun makes a run of 20 chunks or more, of about 300 frames each. A
+// second idle connection is open. With reconnect, the pool drops its connection
+// before each batch. It samples the WAL file size at each batch and each pass.
+func reconnectRun(t *testing.T, reconnect bool) reconnectStats {
+	t.Helper()
+	var r *rig
+	var st reconnectStats
+	var addErr error
+	step := onCall(deleteRange(seedTS, math.MaxInt64), func(i int, _ *sql.Tx) {
+		st.chunks++
+		if addErr == nil {
+			addErr = r.tryAdd(event.KindRequest, int64(i))
+		}
+	})
+	r, tr := tracedRig(t, 30_000, heavy(step, 1200))
+	wal := func() {
+		if fi, err := os.Stat(filepath.Join(r.state, "events.db-wal")); err == nil && fi.Size() > st.maxWAL {
+			st.maxWAL = fi.Size()
+		}
+	}
+	trace := r.w.beforePragma
+	r.w.beforePragma = func(s string) error {
+		if s == passiveSQL {
+			wal()
+		}
+		return trace(s)
+	}
+	other, err := sql.Open("sqlite", filepath.Join(r.state, "events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := other.QueryRow("SELECT count(*) FROM meta").Scan(new(int)); err != nil {
+		t.Fatal(err)
+	}
+	r.w.disk = func() (float64, error) {
+		wal()
+		if reconnect {
+			st.reconnects++
+			r.reconnect()
+		}
+		return 0, nil
+	}
+	if err := r.retain(); err != nil || addErr != nil {
+		t.Fatal(err, addErr)
+	}
+	tr.finish()
+	st.passes = tr.pages[kindPass].n
+	st.chunkMoved, st.batchMoved = tr.pages[kindChunk].moved, tr.pages[kindBatch].moved
+	return st
+}
+
+// T-U-26: the page write count belongs to one connection, so a new connection
+// restarts it at 0. A run that reconnects before each batch, with a second idle
+// connection open, still runs a pass after each reconnect. No chunk COMMIT and
+// no batch COMMIT moves nBackfill. The WAL stays below 2 passFrames frames plus
+// one chunk. A run with no reconnect runs a pass only at the frame line.
+func TestTU26ReconnectInEachChunkStillRunsThePass(t *testing.T) {
+	const frame = 4096 + 24
+	const chunk = 1300 * 1024
+	limit := int64(2*passFrames*frame + chunk)
+	t.Run("reconnect before each batch", func(t *testing.T) {
+		st := reconnectRun(t, true)
+		t.Logf("%+v, limit %d", st, limit)
+		if st.chunks < 20 || st.reconnects < 20 || st.passes < st.reconnects {
+			t.Fatalf("%+v: want at least 20 chunks and 1 pass after each reconnect", st)
+		}
+		if st.chunkMoved != 0 || st.batchMoved != 0 || st.maxWAL >= limit {
+			t.Fatalf("%+v: want no page moved in a COMMIT and a WAL below %d bytes", st, limit)
+		}
+	})
+	t.Run("no reconnect", func(t *testing.T) {
+		st := reconnectRun(t, false)
+		if st.chunks < 20 || st.passes == 0 || st.passes >= st.chunks/2 {
+			t.Fatalf("%+v: want a pass only at the frame line", st)
+		}
+	})
 }
 
 // T-U-26: a reader on a second connection holds a snapshot for 101 chunks. The

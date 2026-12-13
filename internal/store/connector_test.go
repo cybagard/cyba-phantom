@@ -58,6 +58,44 @@ func TestTS15CancelledQueryReconnects(t *testing.T) {
 	}
 }
 
+// runDB opens the fixture database and sets the flag of a run. It drops the
+// connection of the pool, so the next use opens a new one in the run.
+func runDB(t *testing.T, f *fixture) *sql.DB {
+	t.Helper()
+	db := mustOpen(t, f.root, "events.db")
+	t.Cleanup(func() { db.Close() })
+	cancelQuery(t, db)
+	db.Driver().(poolDriver).c.inRun.Store(true)
+	return db
+}
+
+// T-U-26: a failed pragma on a new connection in a run gives the open error to
+// the caller that opens it. A reader gets it, and not the write error.
+func TestTU26FailedPragmaGivesTheOpenErrorToAReader(t *testing.T) {
+	db := runDB(t, newFixture(t))
+	hits := 0
+	setHook(t, &beforeRunPragma, func() error { hits++; return errors.New("refused") })
+	wantRule(t, db.QueryRow("SELECT 1").Scan(new(int)), "events.db", ruleOpen)
+	if hits != 1 {
+		t.Fatalf("%d pragma calls, want 1", hits)
+	}
+}
+
+// T-U-26: the pragma runs after the location check and the file checks. A
+// file check that fails on a new connection in a run gives its own error, and
+// the pragma does not run.
+func TestTU26PragmaRunsAfterTheChecks(t *testing.T) {
+	f := newFixture(t)
+	db := runDB(t, f)
+	hits := 0
+	setHook(t, &beforeRunPragma, func() error { hits++; return nil })
+	setHook(t, &beforeDriverOpen, func() { replaceFile(t, filepath.Join(f.state, "events.db")) })
+	wantRule(t, db.QueryRow("SELECT 1").Scan(new(int)), "events.db", ruleChanged)
+	if hits != 0 {
+		t.Fatalf("%d pragma calls after a failed file check, want 0", hits)
+	}
+}
+
 // noHooks turns the test hooks off, so that a helper can call Open inside a
 // hook. The returned function sets them again.
 func noHooks() func() {

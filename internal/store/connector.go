@@ -45,8 +45,17 @@ type connector struct {
 	checked atomic.Bool
 
 	// inRun is true while a retention run is on. A new connection then gets
-	// wal_autocheckpoint 0, as the connection that the run set.
+	// wal_autocheckpoint 0, the same value that the run set on its connection.
 	inRun atomic.Bool
+
+	// opened counts the connections that Connect gave to the pool. The page
+	// write count of a connection restarts at 0, so the run reads this count
+	// to find a new connection (see passDue).
+	opened atomic.Int64
+
+	// recorded is the value of opened at the last restart of the frame count.
+	// Only the writer goroutine sets it.
+	recorded atomic.Int64
 }
 
 // poolDriver is the driver of the pool. It gives the writer the connector of
@@ -160,21 +169,24 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 		conn.Close()
 		return nil, err
 	}
+	c.opened.Add(1)
 	return conn, nil
 }
 
 // runPragma sets wal_autocheckpoint to 0 on the new connection of a run. A
-// failed statement is a database error.
+// failed statement is an open error, as for the other statements of Connect.
+// The statement uses the ctx of the caller. A reader that has a deadline is
+// not held past it by this statement.
 func (c *connector) runPragma(ctx context.Context, conn driver.Conn) error {
 	if beforeRunPragma != nil && beforeRunPragma() != nil {
-		return fail(c.rel, ruleDatabase)
+		return fail(c.rel, ruleOpen)
 	}
 	e, ok := conn.(driver.ExecerContext)
 	if !ok {
-		return fail(c.rel, ruleDatabase)
+		return fail(c.rel, ruleOpen)
 	}
 	if _, err := e.ExecContext(ctx, autoCheckpointOff, nil); err != nil {
-		return fail(c.rel, ruleDatabase)
+		return fail(c.rel, ruleOpen)
 	}
 	return nil
 }
