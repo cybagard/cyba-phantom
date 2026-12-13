@@ -74,8 +74,8 @@ var (
 // and the end) end the chunk hold in the same way. They are not passes.
 // The child prints the count, the total and the most pages for each kind. The
 // kinds are chunk COMMIT, batch COMMIT, pass and TRUNCATE. The pages are the
-// change of nBackfill. It prints a line for each COMMIT with a page. It prints the
-// longest COMMIT, the longest pass and the largest WAL. It prints the p99.9
+// change of nBackfill. It prints a line for each COMMIT with a page. It
+// prints the longest COMMIT, the longest pass and the largest WAL. It prints the p99.9
 // and the longest time of the chunk holds and of the passes, as separate
 // values. The p99.9 is the upper end of its bucket of 1 ms. The histogram has
 // a fixed size. Before the run, the child makes 200 writes of 4 KiB with fsync
