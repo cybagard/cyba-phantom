@@ -242,8 +242,9 @@ func (w *Writer) setInRun(on bool) {
 // frames). At passFrames or more, or after a new pool connection, it runs the
 // pass and serves again. Then it checks the end conditions. The pass comes
 // before the check, so a caller that leaves in the pass gets no next chunk.
-// Both counts restart at the start of the run, after each pass and after the
-// settle. A failed read or restart is a database error.
+// The frame count restarts at the start of the run, after each pass and after
+// the settle. Each restart also records the connection count. A failed read or
+// restart is a database error.
 func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*event.Event, rq retentionRequest, steps []retentionStep) (_ []*event.Event, err error) {
 	w.setInRun(true)
 	if err := w.setAutoCheckpoint(autoCheckpointOff); err != nil {
