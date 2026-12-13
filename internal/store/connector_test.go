@@ -70,7 +70,7 @@ func runDB(t *testing.T, f *fixture) *sql.DB {
 }
 
 // T-U-26: a failed pragma on a new connection in a run gives the open error to
-// the caller that opens it. A reader gets it, and not the write error.
+// the caller that opens it. A reader does not get the write error.
 func TestTU26FailedPragmaGivesTheOpenErrorToAReader(t *testing.T) {
 	db := runDB(t, newFixture(t))
 	hits := 0
@@ -82,8 +82,8 @@ func TestTU26FailedPragmaGivesTheOpenErrorToAReader(t *testing.T) {
 }
 
 // T-U-26: the pragma runs after the location check and the file checks. A
-// file check that fails on a new connection in a run gives its own error, and
-// the pragma does not run.
+// failed file check on a new connection in a run gives its own error. The
+// pragma does not run.
 func TestTU26PragmaRunsAfterTheChecks(t *testing.T) {
 	f := newFixture(t)
 	db := runDB(t, f)

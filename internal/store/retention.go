@@ -241,9 +241,9 @@ func (w *Writer) setInRun(on bool) {
 // each chunk, the run serves what waits and reads the count of page writes (see
 // frames). At passFrames or more, or after a new pool connection, it runs the
 // pass and serves again. Then it checks the end conditions. The pass comes
-// before the check, so a caller that leaves in the pass gets no next chunk. The
-// count and the count of connections restart at the start of the run, after
-// each pass and after the settle. A failed read or restart is a database error.
+// before the check, so a caller that leaves in the pass gets no next chunk. Both
+// counts restart at the start of the run, after each pass and after the settle.
+// A failed read or restart is a database error.
 func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*event.Event, rq retentionRequest, steps []retentionStep) (_ []*event.Event, err error) {
 	w.setInRun(true)
 	if err := w.setAutoCheckpoint(autoCheckpointOff); err != nil {
@@ -525,8 +525,8 @@ func (w *Writer) restartFrames(conn *sql.Conn) error {
 
 // passDue tells if a pass is due. It is due when the count of page writes since
 // the last pass is passFrames or more. It is also due when the pool opened a
-// connection since then, because a new connection counts from 0 and the count
-// of the old one is lost. A failed read of the count is a database error.
+// connection since then. A new connection counts from 0, so the count of the old
+// one is lost. A failed read of the count is a database error.
 func (w *Writer) passDue() (bool, error) {
 	conn, err := w.db.Conn(context.Background())
 	if err != nil {

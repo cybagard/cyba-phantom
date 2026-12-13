@@ -48,9 +48,9 @@ type connector struct {
 	// wal_autocheckpoint 0, the same value that the run set on its connection.
 	inRun atomic.Bool
 
-	// opened counts the connections that Connect gave to the pool. The page
-	// write count of a connection restarts at 0, so the run reads this count
-	// to find a new connection (see passDue).
+	// opened counts the connections that Connect gave to the pool. A new
+	// connection counts page writes from 0. The run reads this count to find a
+	// new connection (see passDue).
 	opened atomic.Int64
 
 	// recorded is the value of opened at the last restart of the frame count.
