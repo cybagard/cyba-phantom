@@ -128,7 +128,7 @@ func (c *connector) check() error {
 
 // Connect opens one connection. While a retention run is on, it also sets
 // wal_autocheckpoint to 0 on the connection, after the checks. A failed check
-// or a failed pragma closes it and gives a fixed error: no driver text and no
+// or a failed pragma closes it. The error is fixed: no driver text and no
 // connection string.
 func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if onConnect != nil {

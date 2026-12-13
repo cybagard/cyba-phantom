@@ -235,12 +235,12 @@ func (w *Writer) setInRun(on bool) {
 // then turns the automatic checkpoint off. So a new connection in the run gets
 // 0 too. One deferred call clears the flag, then sets 1 000 again, at each end,
 // before the reply. A failed set is a database error. A failed set-back does
-// not replace an earlier error of the run. After each chunk, the run serves what waits and
-// reads the count of page writes (see frames). At passFrames or more, it runs
-// the pass and serves again. Then it checks the end conditions. The pass comes
-// before the check, so a caller that leaves in the pass gets no next chunk. The
-// count restarts at the start of the run, after each pass and after the settle.
-// A failed read or restart of the count is a database error.
+// not replace an earlier error of the run. After each chunk, the run serves
+// what waits and reads the count of page writes (see frames). At passFrames or
+// more, it runs the pass and serves again. Then it checks the end conditions.
+// The pass comes before the check, so a caller that leaves in the pass gets no
+// next chunk. The count restarts at the start of the run, after each pass and
+// after the settle. A failed read or restart of the count is a database error.
 func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*event.Event, rq retentionRequest, steps []retentionStep) (_ []*event.Event, err error) {
 	w.setInRun(true)
 	if err := w.setAutoCheckpoint(autoCheckpointOff); err != nil {

@@ -125,8 +125,8 @@ func TestTU26EachEndOfARunSetsTheAutoCheckpointBack(t *testing.T) {
 			if v := r.autoCheckpoint(); v != 1000 {
 				t.Fatalf("wal_autocheckpoint is %d after the end, want 1000", v)
 			}
-			// A new connection after the end gets the default, so the flag of the
-			// run is clear.
+			// A new connection after the end gets the default. So the flag of
+			// the run is clear.
 			n := connects.Load()
 			r.reconnect()
 			if v := r.autoCheckpoint(); v != 1000 || connects.Load() == n {
@@ -253,8 +253,8 @@ func interruptRig(t *testing.T) (*rig, *holdTrace, *interrupt) {
 
 // T-U-26: a pool read that the driver interrupts inside its statement makes the
 // pool open a new connection in the run. The new connection has
-// wal_autocheckpoint 0. No chunk COMMIT and no batch COMMIT moves nBackfill,
-// also not the batch right after the new connection.
+// wal_autocheckpoint 0. No chunk COMMIT and no batch COMMIT moves nBackfill.
+// This includes the batch right after the new connection.
 func TestTU26ReconnectAfterAnInterruptedReadKeepsTheCheckpointOff(t *testing.T) {
 	r, tr, in := interruptRig(t)
 	if err := r.retain(); err != nil || in.addErr != nil {
