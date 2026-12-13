@@ -355,12 +355,13 @@ func TestTU26RunEndsAfterAPassThatEndedTheContext(t *testing.T) {
 	}
 }
 
-// T-U-26: at each check between two chunks, a pass runs only when the WAL has
-// 1 000 frames or more since the last pass. Then it always runs. No reader
+// T-U-26: a pass runs only when the WAL has 1 000 frames or more since the
+// last pass. At each check between two chunks, it then always runs. No reader
 // holds a snapshot, so a pass copies the frames since the last pass. No
 // statement of the writer runs between the read of the count and the pass.
 // So the pages of a pass equal the count at its check. The run has 3 passes
-// or more, and 3 checks or more below the line. The WAL starts empty. The run writes no sensor time key.
+// or more, and 3 checks or more below the line. The WAL starts empty. The run
+// writes no sensor time key.
 func TestTU26PassRunsOnlyAtTheFrameLine(t *testing.T) {
 	type check struct {
 		frames int
