@@ -72,9 +72,9 @@ var (
 // start of a pass, and the pass is its own hold. A pass goes from its PASSIVE
 // statement to the next hook. The TRUNCATE checkpoints of the run (the settle
 // and the end) end the chunk hold in the same way. They are not passes.
-// The child prints, for each kind (chunk COMMIT, batch COMMIT, pass and
-// TRUNCATE), the count, the total and the most pages. The pages are the change
-// of nBackfill. It prints a line for each COMMIT with a page. It prints the
+// The child prints the count, the total and the most pages for each kind. The
+// kinds are chunk COMMIT, batch COMMIT, pass and TRUNCATE. The pages are the
+// change of nBackfill. It prints a line for each COMMIT with a page. It prints the
 // longest COMMIT, the longest pass and the largest WAL. It prints the p99.9
 // and the longest time of the chunk holds and of the passes, as separate
 // values. The p99.9 is the upper end of its bucket of 1 ms. The histogram has
@@ -416,8 +416,8 @@ func BenchmarkRetentionChild(b *testing.B) {
 const fsyncP99Line = 50 * time.Millisecond
 
 // hostGate tells if the host gate is on, and gives its line. The gate is on
-// when the fsync p99 is over fsyncP99Line. It is also on when stalls is not 0:
-// that is the count of COMMITs with no page over 250 ms.
+// when the fsync p99 is over fsyncP99Line. It is also on when stalls is not 0.
+// Stalls counts the COMMITs with no page over 250 ms.
 func hostGate(fsyncP99 time.Duration, stalls int) (on bool, line string) {
 	on = fsyncP99 > fsyncP99Line || stalls > 0
 	return on, fmt.Sprintf("ret-gate fsync-p99=%.1fms host-stalls=%d state=%s", ms(fsyncP99), stalls, map[bool]string{true: "on", false: "off"}[on])
