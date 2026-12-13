@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -242,14 +243,14 @@ func TestTI16_PausedWriterDropsBothLanes(t *testing.T) {
 // T-I-16: a retention run, and its checkpoint, run as before while the writer
 // pauses.
 func TestTI16_RetentionRunsInAPause(t *testing.T) {
-	r := retentionRig(t, 2500, deleteRange(seedTS, math.MaxInt64))
+	r := retentionRig(t, 2500, heavy(deleteRange(seedTS, math.MaxInt64), frameKiB))
 	r.w.disk = func() (float64, error) { return 0.99, nil }
 	r.w.paused.Store(true)
 	pragmas := r.recordPragmas()
 	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
-	if r.events() != 0 || len(*pragmas) != len(wantCheckpoint) || !r.w.Paused() || !r.w.Healthy() {
+	if r.events() != 0 || !slices.Equal(*pragmas, wantRun(2)) || !r.w.Paused() || !r.w.Healthy() {
 		t.Fatalf("%d rows left, pragmas %v, paused %v, healthy %v", r.events(), *pragmas, r.w.Paused(), r.w.Healthy())
 	}
 }

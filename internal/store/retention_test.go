@@ -81,6 +81,27 @@ func onCall(step retentionStep, f func(i int, tx *sql.Tx)) retentionStep {
 	}
 }
 
+// frameKiB is a blob size that gives a chunk about 1 250 frames. That is more
+// than the line of the pass.
+const frameKiB = 5000
+
+// heavy wraps step. Before the step, the chunk writes a blob of kib KiB to a
+// scratch table. So the chunk adds about kib/4 frames to the WAL. The count of
+// rows that the step returns does not change.
+func heavy(step retentionStep, kib int) retentionStep {
+	return func(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
+		for _, q := range []string{"CREATE TABLE IF NOT EXISTS scratch (b BLOB)", "DELETE FROM scratch"} {
+			if _, err := tx.ExecContext(ctx, q); err != nil {
+				return 0, err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO scratch VALUES (zeroblob(?))", kib*1024); err != nil {
+			return 0, err
+		}
+		return step(ctx, tx, limit)
+	}
+}
+
 // retentionRig makes a rig with rows seeded rows and the given steps. The clock
 // of the writer is fixed, so a slow runner cannot end a chunk at the time
 // budget. A test of the budget sets its own clock after the rig.
@@ -115,6 +136,13 @@ func (r *rig) tryAdd(kind event.Kind, ts int64) error {
 
 // wantCheckpoint is the statement list of a checkpoint, as literal text.
 var wantCheckpoint = []string{"PRAGMA busy_timeout=0", "PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA busy_timeout=5000"}
+
+// wantRun is the statement list of a run that ends with the checkpoint. The run
+// has the given number of passes between its chunks.
+func wantRun(passes int) []string {
+	s := append([]string{"PRAGMA wal_autocheckpoint=0"}, slices.Repeat([]string{"PRAGMA wal_checkpoint(PASSIVE)"}, passes)...)
+	return append(append(s, wantCheckpoint...), "PRAGMA wal_autocheckpoint=1000")
+}
 
 // recordPragmas makes the writer note each PRAGMA statement that it runs.
 func (r *rig) recordPragmas() *[]string {
@@ -211,8 +239,8 @@ func TestTU26EmptyStepListRunsOnlyTheCheckpoint(t *testing.T) {
 	if err := r.retain(); err != nil {
 		t.Fatal(err)
 	}
-	if begins != 0 || !slices.Equal(*stmts, wantCheckpoint) {
-		t.Fatalf("%d BEGIN, statements %v, want %v", begins, *stmts, wantCheckpoint)
+	if begins != 0 || !slices.Equal(*stmts, wantRun(0)) {
+		t.Fatalf("%d BEGIN, statements %v, want %v", begins, *stmts, wantRun(0))
 	}
 }
 
@@ -244,29 +272,37 @@ func TestTU26ChunkEndsAtTheTimeBudget(t *testing.T) {
 }
 
 // T-U-26: an event batch that waits in the lanes commits before the next
-// chunk. The writer takes at most one batch between two chunks. Thus a flood
-// cannot hold the run. With 1 200 events: After each of the first two chunks,
-// the writer writes a batch of 500. With 1 event and no tick, the batch has 1
-// event.
+// chunk. The writer takes at most one batch before the pass and one after it.
+// Thus a flood cannot hold the run. Take 1 200 events and a pass after each
+// chunk. The writer writes two batches of 500 after the first chunk, one on
+// each side of the pass. After the second chunk, it writes the last 200. With
+// no pass, the writer takes one batch after each chunk. With 1 event and no
+// tick, the batch has 1 event.
 func TestTU26WaitingBatchCommitsBeforeNextChunk(t *testing.T) {
 	cases := []struct {
 		events, rows int
+		pass         bool // each chunk has frames for a pass
 		want         string
 	}{
-		{1200, 2500, "chunk, batch 500, chunk, batch 500, chunk"},
-		{1, 1500, "chunk, batch 1, chunk"},
+		{1200, 2500, true, "chunk, batch 500, batch 500, chunk, batch 200, chunk"},
+		{1200, 2500, false, "chunk, batch 500, chunk, batch 500, chunk"},
+		{1, 1500, false, "chunk, batch 1, chunk"},
 	}
 	for _, c := range cases {
-		t.Run(fmt.Sprint(c.events, " events"), func(t *testing.T) {
+		t.Run(fmt.Sprint(c.events, " events, pass ", c.pass), func(t *testing.T) {
 			var r *rig
 			var addErr error
 			var order []string // each chunk statement notes "chunk"
-			r = retentionRig(t, c.rows, onCall(deleteRange(seedTS, math.MaxInt64), func(i int, _ *sql.Tx) {
+			step := onCall(deleteRange(seedTS, math.MaxInt64), func(i int, _ *sql.Tx) {
 				order = append(order, "chunk")
 				for j := 0; i == 0 && j < c.events && addErr == nil; j++ {
 					addErr = r.tryAdd(event.KindRequest, int64(j))
 				}
-			}))
+			})
+			if c.pass {
+				step = heavy(step, frameKiB)
+			}
+			r = retentionRig(t, c.rows, step)
 			r.w.onCommit = func(n int) { order = append(order, fmt.Sprint("batch ", n)) }
 			if err := r.retain(); err != nil || addErr != nil {
 				t.Fatal(err, addErr)
@@ -595,7 +631,7 @@ func TestTU26RunRetentionRequestKnowsWhenTheCallerLeft(t *testing.T) {
 // T-S-33: after a run with no reader the WAL file has 0 bytes. The checkpoint
 // runs with busy_timeout 0. The pool value comes back after it.
 func TestTS33RunEndsWithTruncatedWAL(t *testing.T) {
-	r := retentionRig(t, 3000, deleteRange(seedTS, math.MaxInt64))
+	r := retentionRig(t, 3000, heavy(deleteRange(seedTS, math.MaxInt64), frameKiB))
 	wal := filepath.Join(r.state, "events.db-wal")
 	if fi, err := os.Stat(wal); err != nil || fi.Size() == 0 {
 		t.Fatalf("WAL before the run: %v, %v", fi, err)
@@ -612,8 +648,8 @@ func TestTS33RunEndsWithTruncatedWAL(t *testing.T) {
 	if err != nil || fi.Size() != 0 || r.w.RetentionCheckpointBusy() != 0 || timeout != 5000 {
 		t.Fatalf("WAL %v (%v), busy %d, busy_timeout %d", fi, err, r.w.RetentionCheckpointBusy(), timeout)
 	}
-	if !slices.Equal(*stmts, wantCheckpoint) {
-		t.Fatalf("statements %v, want %v", *stmts, wantCheckpoint)
+	if !slices.Equal(*stmts, wantRun(3)) {
+		t.Fatalf("statements %v, want %v", *stmts, wantRun(3))
 	}
 }
 
@@ -621,7 +657,7 @@ func TestTS33RunEndsWithTruncatedWAL(t *testing.T) {
 // so it does not wait for the reader. The busy count adds 1 and the writer
 // stays healthy. After the reader ends, the next run truncates the WAL.
 func TestTS33ReaderMakesCheckpointBusyNotAnError(t *testing.T) {
-	r := retentionRig(t, 3000, deleteRange(seedTS, math.MaxInt64))
+	r := retentionRig(t, 3000, heavy(deleteRange(seedTS, math.MaxInt64), frameKiB))
 	rdb := mustOpen(t, r.root, "events.db")
 	defer rdb.Close()
 	conn, err := rdb.Conn(context.Background())
@@ -641,8 +677,8 @@ func TestTS33ReaderMakesCheckpointBusyNotAnError(t *testing.T) {
 	if err != nil || r.w.RetentionCheckpointBusy() != 1 || !r.w.Healthy() {
 		t.Fatalf("run: %v, busy %d, healthy %v", err, r.w.RetentionCheckpointBusy(), r.w.Healthy())
 	}
-	if !slices.Equal(*stmts, wantCheckpoint) {
-		t.Fatalf("statements %v, want %v", *stmts, wantCheckpoint)
+	if !slices.Equal(*stmts, wantRun(3)) {
+		t.Fatalf("statements %v, want %v", *stmts, wantRun(3))
 	}
 	if _, err := conn.ExecContext(context.Background(), "COMMIT"); err != nil {
 		t.Fatal(err)

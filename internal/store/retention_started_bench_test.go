@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime/metrics"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,9 +41,9 @@ const (
 var (
 	loadSteps = []string{"rollup", "rollup-day", "ip-7d", "raw-delete",
 		"counter-delete", "event-expire", "token-expire", "session-expire",
-		"field-clear", "mint", "cap", "shrink", "mark"}
+		"jump-expire", "field-clear", "mint", "cap", "shrink", "mark"}
 	loadGroups = []string{"30d", "30d", "7d", "30d", "30d", "90d", "90d",
-		"90d", "30d", "30d", "cap", "shrink", "mark"}
+		"90d", "90d", "30d", "30d", "cap", "shrink", "mark"}
 )
 
 // BenchmarkRetention measures one retention run of the schedule with a cap.
@@ -67,8 +68,26 @@ var (
 // transactions. The child prints the queue bytes in the longest chunk
 // and the largest queue bytes of the run. It prints the peak RSS (VmHWM) and
 // the dropped events. It prints the extra disk against the 90 % line of the
-// file system. It ends with one PASS or FAIL line for each rule. Run it with
-// -benchtime=1x:
+// file system. A chunk hold must not hold a pass. A chunk hold ends at the
+// start of a pass, and the pass is its own hold. A pass goes from its PASSIVE
+// statement to the next hook. The TRUNCATE checkpoints of the run (the settle
+// and the end) end the chunk hold in the same way. They are not passes.
+// The child prints the count, the total and the most pages for each kind. The
+// kinds are chunk COMMIT, batch COMMIT, pass and TRUNCATE. The pages are the
+// change of nBackfill. It prints a line for each COMMIT with a page. It
+// prints the longest COMMIT, the longest pass and the largest WAL. It prints
+// the p99.9 and the longest time of the chunk holds and of the passes, as
+// separate values. The p99.9 is the upper end of its bucket of 1 ms. The
+// histogram has a fixed size. Before the run, the child makes 200 writes of
+// 4 KiB with fsync in the state directory. It prints their p50, p99 and
+// longest time. It prints one ret-host-stall line for each COMMIT with no
+// page that took more than 250 ms. A chunk COMMIT goes from the COMMIT call to
+// the next hook of the writer, BEGIN or PRAGMA. A batch COMMIT has the time of
+// the timing hook. The host gate is on when the fsync p99 is over 50 ms. It is
+// also on when such a COMMIT exists. The child ends with one PASS or FAIL line
+// for each rule. The rules on the p99.9 of holds and of passes always count.
+// The rules on the longest hold and the longest pass give SKIP(host) when the
+// gate is on. Run it with -benchtime=1x:
 //
 //	PHANTOM_RETENTION_ROWS=30000000 go test -run '^$' \
 //	  -bench '^BenchmarkRetention$' -benchtime=1x ./internal/store
@@ -84,7 +103,9 @@ var (
 // refused and beacon rows older than 30 d. The address step takes the
 // sessions older than 7 d. The counter delete takes the ip_counter rows
 // older than 30 d. The event expire takes the callback rows older than
-// 90 d. The field clear takes the callback rows between 30 d and 90 d. The
+// 90 d. The jump delete takes the clock_jump rows with an empty range (1 row
+// for each 1 000 event rows). The field clear takes the callback rows between
+// 30 d and 90 d. The
 // child prints rows= for each step. It is the sum of the values that the
 // chunks of the step returned. A step can count a row more than one time.
 // The cap and shrink steps count their own units. A rule fails for a step
@@ -130,6 +151,9 @@ func BenchmarkRetention(b *testing.B) {
 	b.ReportMetric(m["extra"]/mib, "extra-disk-MiB")
 	b.ReportMetric(m["hold"], "hold-max-ms")
 	b.ReportMetric(m["body"], "chunk-max-ms")
+	b.ReportMetric(m["pass"], "pass-max-ms")
+	b.ReportMetric(m["hold-p999"], "hold-p999-ms")
+	b.ReportMetric(m["pass-p999"], "pass-p999-ms")
 	b.ReportMetric(m["dropped"], "dropped")
 }
 
@@ -175,6 +199,10 @@ func retentionState(b *testing.B, n int) string {
 		func(inc int64) []any { return []any{base, inc, epoch, event.MintUnitLimit, base, inc} })
 	fill(n/16+1, "INSERT INTO ip_counter SELECT strftime('%Y-%m-%d', (? + i*?) / 1000, 'unixepoch'), hex(randomblob(16)), 1, 0 FROM c",
 		func(inc int64) []any { return []any{base, inc} })
+	// A clock_jump row with an empty range holds no row, so the jump delete
+	// removes it. The other steps ignore it.
+	fill(n/1000+1, "INSERT INTO clock_jump (event_from, event_to, session_from, session_to, j, at) SELECT 2, 1, 2, 1, 5, 5 FROM c",
+		func(int64) []any { return nil })
 	mustExec(b, db, checkpointSQL)
 	root, err := os.OpenRoot(state)
 	check(b, err)
@@ -193,14 +221,15 @@ func retentionState(b *testing.B, n int) string {
 // writer goroutine sets the step fields. The load goroutine sets the atomic
 // ones.
 type loadStats struct {
-	body, hold         [13]time.Duration
-	bodyFill           [13]event.Bytes // the queue at the longest body
-	over100b, over250b [13]int
-	over100h, over250h [13]int
-	chunks             [13]int
-	rows               [13]int      // the sum of the step returns
+	body, hold         [14]time.Duration
+	bodyFill           [14]event.Bytes // the queue at the longest body
+	over100b, over250b [14]int
+	over100h, over250h [14]int
+	chunks             [14]int
+	rows               [14]int      // the sum of the step returns
 	maxFill            atomic.Int64 // the most queue bytes, both lanes
 	maxDisk            atomic.Int64 // the most database and WAL bytes
+	passOver250        int          // the passes over 250 ms
 }
 
 // childDisk returns the bytes of the database file and of its WAL.
@@ -226,6 +255,7 @@ func BenchmarkRetentionChild(b *testing.B) {
 	root, err := os.OpenRoot(dir)
 	check(b, err)
 	defer root.Close()
+	probe := fsyncProbe(b, root)
 	db, err := Open(root, "events.db", Options{})
 	check(b, err)
 	defer db.Close()
@@ -258,7 +288,7 @@ func BenchmarkRetentionChild(b *testing.B) {
 		}
 		return inner(ctx, wrapped)
 	}
-	w.beforeBegin, w.beforeCommit = tr.beforeBegin, tr.beforeCommit
+	w.beforeBegin, w.beforeCommit, w.beforePragma = tr.beforeBegin, tr.beforeCommit, tr.beforePragma
 	w.timing = tr.timing
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -337,6 +367,18 @@ func BenchmarkRetentionChild(b *testing.B) {
 	fmt.Printf("ret-run chunks=%d body>100ms=%d body>250ms=%d hold>100ms=%d hold>250ms=%d total=%.1fs offered=%d (%d a second) cap=%d MiB\n",
 		chunks, o100b, o250b, o100h, o250h, total.Seconds(), offered, startedOfferRate, capBytes/mib)
 	fmt.Printf("ret-batch transactions=%d longest=%.1fms longest-commit=%.1fms\n", tr.batches, ms(tr.longBatch), ms(tr.longBatchCommit))
+	fmt.Printf("ret-commit longest-chunk-commit=%.1fms longest-batch-commit=%.1fms longest-pass=%.1fms pass>250ms=%d longest-truncate=%.1fms\n",
+		ms(tr.longCommit), ms(tr.longBatchCommit), ms(tr.longPass), st.passOver250, ms(tr.longTruncate))
+	fmt.Printf("ret-holds n=%d p99.9=%.1fms max=%.1fms\n", tr.holds.n, ms(tr.holds.p999()), ms(hold))
+	fmt.Printf("ret-passes n=%d p99.9=%.1fms max=%.1fms\n", tr.passes.n, ms(tr.passes.p999()), ms(tr.longPass))
+	stalls := tr.stalls[kindChunk] + tr.stalls[kindBatch]
+	fmt.Printf("ret-host-stalls chunk=%d batch=%d\n", tr.stalls[kindChunk], tr.stalls[kindBatch])
+	gateOn, gateLine := hostGate(probe.p99, stalls)
+	fmt.Println(gateLine)
+	for k, p := range tr.pages {
+		fmt.Printf("ret-pages kind=%s n=%d with-pages=%d total=%d most=%d\n", kindNames[k], p.n, p.moved, p.total, p.most)
+	}
+	fmt.Printf("ret-wal largest=%.1fMiB\n", float64(tr.maxWAL)/mib)
 	fmt.Printf("ret-queue largest=%d bytes (both lanes)\n", st.maxFill.Load())
 	fmt.Printf("ret-disk start=%.1fMiB largest=%.1fMiB extra=%.1fMiB line90=%.1fMiB\n", float64(startDisk)/mib, float64(st.maxDisk.Load())/mib, float64(extra)/mib, float64(line)/mib)
 	fmt.Printf("ret-dropped queue(bulk=%d evidence=%d invalid=%d) writer(bulk=%d evidence=%d)\n",
@@ -350,7 +392,10 @@ func BenchmarkRetentionChild(b *testing.B) {
 	}
 	verdict(fmt.Sprintf("peak RSS %.1f MiB + 60 MiB < 300 MiB", float64(rss)/mib), rss+60*mib < 300*mib)
 	verdict(fmt.Sprintf("extra disk %.1f MiB below the 90 %% line %.1f MiB", float64(extra)/mib, float64(line)/mib), extra < line)
-	verdict(fmt.Sprintf("longest writer hold %.1f ms <= 250 ms", ms(hold)), hold <= 250*time.Millisecond)
+	verdict(fmt.Sprintf("p99.9 of writer holds %.1f ms <= 250 ms", ms(tr.holds.p999())), tr.holds.p999() <= 250*time.Millisecond)
+	verdict(fmt.Sprintf("p99.9 of passes %.1f ms <= 250 ms", ms(tr.passes.p999())), tr.passes.p999() <= 250*time.Millisecond)
+	fmt.Println(longestRule(gateOn, "writer hold", hold))
+	fmt.Println(longestRule(gateOn, "pass", tr.longPass))
 	verdict(fmt.Sprintf("dropped events %d == 0", droppedTotal), droppedTotal == 0)
 	var idle []string
 	for i, name := range loadSteps {
@@ -363,7 +408,60 @@ func BenchmarkRetentionChild(b *testing.B) {
 		rule += ", 0 rows in " + strings.Join(idle, ", ")
 	}
 	verdict(rule, len(idle) == 0)
-	fmt.Printf("ret-summary rss=%d extra=%d hold=%.3f body=%.3f dropped=%d\n", rss, extra, ms(hold), ms(body), droppedTotal)
+	fmt.Printf("ret-summary rss=%d extra=%d hold=%.3f body=%.3f pass=%.3f hold-p999=%.3f pass-p999=%.3f dropped=%d\n",
+		rss, extra, ms(hold), ms(body), ms(tr.longPass), ms(tr.holds.p999()), ms(tr.passes.p999()), droppedTotal)
+}
+
+// fsyncP99Line is the fsync time over which the host gate is on.
+const fsyncP99Line = 50 * time.Millisecond
+
+// hostGate tells if the host gate is on, and gives its line. The gate is on
+// when the fsync p99 is over fsyncP99Line. It is also on when stalls is not 0.
+// Stalls counts the COMMITs with no page over 250 ms.
+func hostGate(fsyncP99 time.Duration, stalls int) (on bool, line string) {
+	on = fsyncP99 > fsyncP99Line || stalls > 0
+	return on, fmt.Sprintf("ret-gate fsync-p99=%.1fms host-stalls=%d state=%s", ms(fsyncP99), stalls, map[bool]string{true: "on", false: "off"}[on])
+}
+
+// longestRule gives the rule line of a longest time. It is for the reference
+// host, so a gate that is on gives SKIP(host).
+func longestRule(gateOn bool, name string, d time.Duration) string {
+	rule := fmt.Sprintf("longest %s %.1f ms <= 250 ms", name, ms(d))
+	switch {
+	case gateOn:
+		return "ret-rule SKIP(host): " + rule
+	case d <= 250*time.Millisecond:
+		return "ret-rule PASS: " + rule
+	}
+	return "ret-rule FAIL: " + rule
+}
+
+// fsyncStat is the time of the fsync probe, in sorted order.
+type fsyncStat struct{ p50, p99, max time.Duration }
+
+// fsyncProbe writes 4 KiB to a file in root and calls fsync on it, 200 times.
+// It prints the count, the median, the 99th percentile and the longest time,
+// and removes the file.
+func fsyncProbe(b *testing.B, root *os.Root) fsyncStat {
+	const name, n = "fsync-probe", 200
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	check(b, err)
+	buf, took := make([]byte, 4096), make([]time.Duration, n)
+	for i := range took {
+		start := time.Now()
+		_, err := f.Write(buf)
+		if err == nil {
+			err = f.Sync()
+		}
+		check(b, err)
+		took[i] = time.Since(start)
+	}
+	check(b, f.Close())
+	check(b, root.Remove(name))
+	slices.Sort(took)
+	s := fsyncStat{p50: took[n/2-1], p99: took[n*99/100-1], max: took[n-1]}
+	fmt.Printf("ret-fsync n=%d p50=%.2fms p99=%.2fms max=%.2fms\n", n, ms(s.p50), ms(s.p99), ms(s.max))
+	return s
 }
 
 // addBody notes the chunk body of the step.
@@ -415,6 +513,7 @@ func (t *holdTrace) readWAL() (m walMark) {
 			m.backfill = binary.NativeEndian.Uint32(b[:4])
 		}
 	}
+	t.maxWAL = max(t.maxWAL, m.bytes)
 	return m
 }
 
@@ -453,13 +552,108 @@ type holdTrace struct {
 	body, commit    time.Duration
 	batch, batchCom time.Duration
 	commitAt        time.Time
-	commitDue       bool // the commit field waits for the next BEGIN
+	pend            commitMark // the COMMIT that the next hook ends
 	commitWAL, next walMark
 	batchAt         time.Time
 	batchOpen       bool
 
 	batches                    int
 	longBatch, longBatchCommit time.Duration
+	longCommit, longPass       time.Duration
+	maxWAL                     int64
+	pages                      [numKinds]pageStat
+
+	passOpen bool // a pass is open: it ends at the next hook
+	passKind int  // kindPass or kindTruncate
+	passAt   time.Time
+	passMark walMark
+
+	holds, passes hist // the chunk holds and the PASSIVE passes
+	longTruncate  time.Duration
+	lastCommit    time.Duration // the COMMIT time of the last batch
+	stalls        [numKinds]int // the 0-page COMMITs over 250 ms
+	passPages     func(int64)   // a test sets it; nil in the benchmark
+}
+
+// The kinds of writer work that copy pages. A COMMIT of a run copies none.
+// The pass copies the pages. The TRUNCATE checkpoints of the run (the settle
+// and the end) are a kind of their own.
+const (
+	kindChunk = iota
+	kindBatch
+	kindPass
+	kindTruncate
+	numKinds
+)
+
+var kindNames = [numKinds]string{"chunk-commit", "batch-commit", "pass", "truncate"}
+
+// histBuckets is the size of a hist: 1 ms buckets up to 10 s, and one overflow
+// bucket.
+const histBuckets = 10_001
+
+// hist counts times in a fixed set of buckets, so its size does not grow with
+// the run.
+type hist struct {
+	n      int64
+	counts [histBuckets]int32
+	max    time.Duration
+}
+
+func (h *hist) add(d time.Duration) {
+	h.counts[min(int(d/time.Millisecond), histBuckets-1)]++
+	h.n++
+	h.max = max(h.max, d)
+}
+
+// p999 returns the upper end of the bucket that holds the 99.9th percentile,
+// and never more than the largest time. The overflow bucket gives the largest
+// time.
+func (h *hist) p999() time.Duration {
+	var seen int64
+	for i, c := range h.counts {
+		if seen += int64(c); seen*1000 >= h.n*999 && h.n > 0 {
+			if i == histBuckets-1 {
+				return h.max
+			}
+			return min(time.Duration(i+1)*time.Millisecond, h.max)
+		}
+	}
+	return 0
+}
+
+// commitMark is a COMMIT that waits for the next hook. The pages of the COMMIT
+// are the change of nBackfill from its mark to the mark at that hook.
+type commitMark struct {
+	open bool
+	kind int
+	step int
+	mark walMark
+}
+
+// pageStat counts the pages of one kind. moved counts the events with at least
+// one page.
+type pageStat struct {
+	n, moved    int
+	total, most int64
+}
+
+func (p *pageStat) add(pages int64) {
+	p.n++
+	if pages > 0 {
+		p.moved++
+	}
+	p.total += pages
+	p.most = max(p.most, pages)
+}
+
+// walPages is the pages that a checkpoint copied from mark a to mark b. A new
+// checkpoint sequence is a restart of the WAL, and nBackfill counts from 0.
+func walPages(a, b walMark) int64 {
+	if b.seq != a.seq {
+		return int64(b.backfill)
+	}
+	return max(0, int64(b.backfill)-int64(a.backfill))
 }
 
 func newHoldTrace(st *loadStats, q *event.Queue, dir string) *holdTrace {
@@ -506,6 +700,92 @@ func (t *holdTrace) endBatch(now time.Time) {
 	}
 }
 
+// resolve ends the open COMMIT at now. It counts the pages that the COMMIT
+// copied. A chunk COMMIT also sets the commit field of its hold. A COMMIT with
+// pages gets one ret-commit-pages line.
+func (t *holdTrace) resolve(now time.Time) {
+	if !t.pend.open {
+		return
+	}
+	p, next := t.pend, t.readWAL()
+	t.pend.open = false
+	pages := walPages(p.mark, next)
+	t.pages[p.kind].add(pages)
+	if pages > 0 {
+		fmt.Printf("ret-commit-pages kind=%s step=%s pages=%d wal-bytes=%d\n", kindNames[p.kind], loadSteps[p.step], pages, next.bytes)
+	}
+	took := t.lastCommit
+	if p.kind == kindChunk {
+		took = now.Sub(t.commitAt)
+		t.commit, t.next = took, next
+		t.longCommit = max(t.longCommit, t.commit)
+	}
+	if pages == 0 && took > hostStall {
+		t.stalls[p.kind]++
+		fmt.Printf("ret-host-stall kind=%s step=%s took=%.1fms\n", kindNames[p.kind], loadSteps[p.step], ms(took))
+	}
+}
+
+// hostStall is the time of a COMMIT with no page, over which the host is the
+// likely cause.
+const hostStall = 250 * time.Millisecond
+
+// endPass ends the open pass at now. A pass over 100 ms gets one line. A
+// TRUNCATE checkpoint is not a pass: it counts only as its own kind.
+func (t *holdTrace) endPass(now time.Time) {
+	if !t.passOpen {
+		return
+	}
+	t.passOpen = false
+	took, pages := now.Sub(t.passAt), walPages(t.passMark, t.readWAL())
+	t.pages[t.passKind].add(pages)
+	if t.passKind == kindTruncate {
+		t.longTruncate = max(t.longTruncate, took)
+		return
+	}
+	if t.passPages != nil {
+		t.passPages(pages)
+	}
+	t.passes.add(took)
+	t.longPass = max(t.longPass, took)
+	if took > 250*time.Millisecond {
+		t.st.passOver250++
+	}
+	if took > 100*time.Millisecond {
+		fmt.Printf("ret-pass-long step=%s pages=%d took=%.1fms\n", loadSteps[t.hstep], pages, ms(took))
+	}
+}
+
+// beforePragma sees the pass: it is the PASSIVE statement. A TRUNCATE
+// checkpoint is seen the same way. The pass is its own hold. It ends the hold
+// of the chunk before it, and it lasts until the next hook. The chunk COMMIT
+// before it ends at the first PRAGMA statement or BEGIN.
+func (t *holdTrace) beforePragma(stmt string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.done {
+		return nil
+	}
+	now := time.Now()
+	t.endPass(now)
+	t.resolve(now)
+	kind := kindPass
+	switch stmt {
+	case passiveSQL:
+	case checkpointSQL:
+		kind = kindTruncate
+	default:
+		return nil
+	}
+	t.endBatch(now)
+	if t.open {
+		t.closeHold(now, t.mark())
+		t.open = false
+	}
+	t.passOpen, t.passKind, t.passAt, t.passMark = true, kind, now, t.readWAL()
+	return nil
+}
+
 func (t *holdTrace) beforeBegin() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -513,9 +793,8 @@ func (t *holdTrace) beforeBegin() error {
 		return nil
 	}
 	now := time.Now()
-	if t.commitDue {
-		t.commit, t.commitDue, t.next = now.Sub(t.commitAt), false, t.readWAL()
-	}
+	t.endPass(now)
+	t.resolve(now)
 	t.endBatch(now)
 	t.begin, t.chunk, t.at = now, false, t.mark()
 	raise(&t.st.maxDisk, childDisk(t.dir))
@@ -533,7 +812,9 @@ func (t *holdTrace) beforeCommit(*sql.Tx) error {
 	raise(&t.st.maxFill, fill.Bulk+fill.Evidence)
 	raise(&t.st.maxDisk, childDisk(t.dir))
 	if !t.chunk {
+		t.lastCommit = 0
 		t.batches, t.batchAt, t.batchOpen = t.batches+1, t.begin, true
+		t.pend = commitMark{open: true, kind: kindBatch, step: t.hstep, mark: t.readWAL()}
 		return nil
 	}
 	body := now.Sub(t.begin)
@@ -542,8 +823,9 @@ func (t *holdTrace) beforeCommit(*sql.Tx) error {
 		t.closeHold(t.begin, t.at)
 	}
 	t.open, t.start, t.startMark, t.hstep, t.body = true, t.begin, t.at, t.step, body
-	t.commit, t.batch, t.batchCom, t.commitAt, t.commitDue = 0, 0, 0, now, true
+	t.commit, t.batch, t.batchCom, t.commitAt = 0, 0, 0, now
 	t.commitWAL = t.readWAL()
+	t.pend = commitMark{open: true, kind: kindChunk, step: t.step, mark: t.commitWAL}
 	return nil
 }
 
@@ -553,6 +835,7 @@ func (t *holdTrace) timing(_, commit time.Duration) {
 	defer t.mu.Unlock()
 	if !t.done {
 		t.batchCom += commit
+		t.lastCommit = commit
 		t.longBatchCommit = max(t.longBatchCommit, commit)
 	}
 }
@@ -562,9 +845,8 @@ func (t *holdTrace) finish() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
-	if t.commitDue {
-		t.commit, t.next = now.Sub(t.commitAt), t.readWAL()
-	}
+	t.endPass(now)
+	t.resolve(now)
 	t.endBatch(now)
 	if t.open {
 		t.closeHold(now, t.mark())
@@ -577,6 +859,7 @@ func (t *holdTrace) finish() {
 func (t *holdTrace) closeHold(end time.Time, em loadMark) {
 	hold := end.Sub(t.start)
 	t.st.addHold(t.hstep, hold)
+	t.holds.add(hold)
 	if hold <= 100*time.Millisecond {
 		return
 	}

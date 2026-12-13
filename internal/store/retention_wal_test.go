@@ -1,0 +1,681 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cybagard/cyba-phantom/internal/event"
+)
+
+// tracedRig is a retention rig whose hooks feed a holdTrace, as the benchmark
+// does. The trace counts the pages of each chunk COMMIT, batch COMMIT and pass.
+func tracedRig(t *testing.T, rows int, steps ...retentionStep) (*rig, *holdTrace) {
+	t.Helper()
+	var tr *holdTrace
+	wrapped := make([]retentionStep, len(steps))
+	for i, step := range steps {
+		wrapped[i] = func(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
+			tr.chunk = true
+			return step(ctx, tx, limit)
+		}
+	}
+	r := retentionRig(t, rows, wrapped...)
+	tr = newHoldTrace(&loadStats{}, r.q, r.state)
+	t.Cleanup(tr.close)
+	r.w.beforeBegin, r.w.beforeCommit, r.w.beforePragma = tr.beforeBegin, tr.beforeCommit, tr.beforePragma
+	return r, tr
+}
+
+// autoCheckpoint reads wal_autocheckpoint on the pool connection.
+func (r *rig) autoCheckpoint() (v int) {
+	r.t.Helper()
+	if err := r.db.QueryRow("PRAGMA wal_autocheckpoint").Scan(&v); err != nil {
+		r.t.Fatal(err)
+	}
+	return v
+}
+
+// T-U-26: a run has 20 chunks or more, with batches between them. No chunk
+// COMMIT and no batch COMMIT moves nBackfill. At least 2 passes copy pages.
+// Inside a chunk, wal_autocheckpoint is 0.
+func TestTU26RunMovesNoPageInACommit(t *testing.T) {
+	var r *rig
+	var inside []int
+	var addErr error
+	step := onCall(deleteRange(seedTS, math.MaxInt64), func(i int, tx *sql.Tx) {
+		var v int
+		if err := tx.QueryRow("PRAGMA wal_autocheckpoint").Scan(&v); err != nil {
+			t.Error(err)
+		}
+		inside = append(inside, v)
+		for j := 0; i%3 == 1 && j < 25 && addErr == nil; j++ {
+			addErr = r.tryAdd(event.KindRequest, int64(j))
+		}
+	})
+	var tr *holdTrace
+	r, tr = tracedRig(t, 25_000, heavy(step, 1200))
+	if err := r.retain(); err != nil || addErr != nil {
+		t.Fatal(err, addErr)
+	}
+	tr.finish()
+	chunk, batch, pass := tr.pages[kindChunk], tr.pages[kindBatch], tr.pages[kindPass]
+	if chunk.n < 20 || batch.n < 5 || chunk.moved != 0 || batch.moved != 0 || pass.n < 2 || pass.total == 0 {
+		t.Fatalf("chunk COMMITs %+v, batch COMMITs %+v, passes %+v", chunk, batch, pass)
+	}
+	for _, v := range inside {
+		if v != 0 {
+			t.Fatalf("wal_autocheckpoint %v inside the chunks, want 0 in each", inside)
+		}
+	}
+}
+
+// T-U-26: after each end of a run, wal_autocheckpoint is 1 000. The ends are
+// the checkpoint, a ctx that ends, a caller that left, a closed queue, and a
+// chunk error. The reply comes after the set-back.
+func TestTU26EachEndOfARunSetsTheAutoCheckpointBack(t *testing.T) {
+	boom := errors.New("refused")
+	cases := []struct {
+		name    string
+		trigger func(cancel context.CancelFunc, gone chan struct{}, q *event.Queue) error
+		rule    string
+	}{
+		{"checkpoint", nil, ""},
+		{"ctx ends", func(cancel context.CancelFunc, _ chan struct{}, _ *event.Queue) error { cancel(); return nil }, ruleRetention},
+		{"caller left", func(_ context.CancelFunc, gone chan struct{}, _ *event.Queue) error { close(gone); return nil }, ruleRetention},
+		{"queue closes", func(_ context.CancelFunc, _ chan struct{}, q *event.Queue) error { q.Close(); return nil }, ruleRetention},
+		{"chunk error", func(context.CancelFunc, chan struct{}, *event.Queue) error { return boom }, ruleDatabase},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var r *rig
+			var cancel context.CancelFunc
+			gone, calls := make(chan struct{}), 0
+			all := deleteRange(seedTS, math.MaxInt64)
+			r = retentionRig(t, 3000, func(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
+				if calls++; calls == 2 && c.trigger != nil {
+					if err := c.trigger(cancel, gone, r.q); err != nil {
+						return 0, err
+					}
+				}
+				return all(ctx, tx, limit)
+			})
+			_, cancel = r.launchCancelable(context.Background())
+			rq := retentionRequest{reply: make(chan error, 1), gone: gone}
+			r.w.retention <- rq
+			err := r.reply(rq)
+			if c.rule == "" && err != nil {
+				t.Fatal(err)
+			}
+			if c.rule != "" {
+				wantRule(t, err, writerName, c.rule)
+			}
+			if v := r.autoCheckpoint(); v != 1000 {
+				t.Fatalf("wal_autocheckpoint is %d after the end, want 1000", v)
+			}
+		})
+	}
+}
+
+// T-U-26: a failed statement of the run is a database error and stops the
+// writer. The statements are the set to 0, the pass and the set-back. A failed
+// pass still ends with the set-back. A failed set-back does not replace the
+// error of the run.
+func TestTU26FailedPragmaOfARunStopsTheWriter(t *testing.T) {
+	cases := []struct {
+		stmt     string
+		rows     int    // the rows left
+		rule     string // the rule of the reply
+		setBack  bool   // the value after the run is 1 000
+		earlyEnd bool   // the queue closes in the first chunk
+	}{
+		{"PRAGMA wal_autocheckpoint=0", 3000, ruleDatabase, true, false},
+		{"PRAGMA wal_checkpoint(PASSIVE)", 2000, ruleDatabase, true, false},
+		{"PRAGMA wal_autocheckpoint=1000", 0, ruleDatabase, false, false},
+		{"PRAGMA wal_autocheckpoint=1000", 2000, ruleRetention, false, true},
+	}
+	for _, c := range cases {
+		t.Run(fmt.Sprint(c.stmt, " early end ", c.earlyEnd), func(t *testing.T) {
+			var r *rig
+			r = retentionRig(t, 3000, heavy(onCall(deleteRange(seedTS, math.MaxInt64), func(i int, _ *sql.Tx) {
+				if i == 0 && c.earlyEnd {
+					r.q.Close()
+				}
+			}), frameKiB))
+			r.w.beforePragma = func(s string) error {
+				if s == c.stmt {
+					return errors.New("refused")
+				}
+				return nil
+			}
+			wantRule(t, r.retain(), writerName, c.rule)
+			wantRule(t, r.w.Err(), writerName, ruleDatabase)
+			if r.events() != c.rows || (r.autoCheckpoint() == 1000) != c.setBack {
+				t.Fatalf("%d rows left, wal_autocheckpoint %d", r.events(), r.autoCheckpoint())
+			}
+		})
+	}
+}
+
+// T-U-26: a reader on a second connection holds a snapshot for 101 chunks. The
+// run ends and the writer is healthy. After the reader ends, the next run moves
+// the held-back frames in a pass or in the end checkpoint. No COMMIT moves
+// them.
+func TestTU26ReaderHoldsBackFramesAndAPassMovesThem(t *testing.T) {
+	var hi atomic.Int64
+	hi.Store(seedTS + 100_500)
+	step := func(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
+		return deleteRange(seedTS, hi.Load())(ctx, tx, limit)
+	}
+	r, tr := tracedRig(t, 103_000, step)
+	rdb := mustOpen(t, r.root, "events.db")
+	defer rdb.Close()
+	// The pool of the store begins each transaction with a write lock, so the
+	// reader begins its own.
+	rc, err := rdb.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	if _, err := rc.ExecContext(context.Background(), "BEGIN DEFERRED"); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := rc.QueryRowContext(context.Background(), "SELECT count(*) FROM event").Scan(&n); err != nil || n != 103_000 {
+		t.Fatalf("reader sees %d rows: %v", n, err)
+	}
+	if err := r.retain(); err != nil || !r.w.Healthy() || tr.pages[kindChunk].n < 100 {
+		t.Fatalf("run: %v, healthy %v, %d chunks", err, r.w.Healthy(), tr.pages[kindChunk].n)
+	}
+	held := tr.readWAL()
+	var pageSize int64
+	if err := r.db.QueryRow("PRAGMA page_size").Scan(&pageSize); err != nil {
+		t.Fatal(err)
+	}
+	backlog := (held.bytes-32)/(pageSize+24) - int64(held.backfill)
+	if _, err := rc.ExecContext(context.Background(), "COMMIT"); err != nil {
+		t.Fatal(err)
+	}
+	tr.pages = [numKinds]pageStat{}
+	hi.Store(math.MaxInt64)
+	if err := r.w.RunRetention(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	tr.finish()
+	// The backlog moves in a pass or in the end TRUNCATE checkpoint. So the
+	// WAL file has 0 bytes after the run.
+	fi, err := os.Stat(filepath.Join(r.state, "events.db-wal"))
+	if got := tr.pages; got[kindChunk].moved != 0 || got[kindBatch].moved != 0 || backlog < 1000 || err != nil || fi.Size() != 0 {
+		t.Fatalf("backlog %d pages; chunk COMMITs %+v, batch COMMITs %+v, WAL %v (%v)", backlog, got[kindChunk], got[kindBatch], fi, err)
+	}
+}
+
+// T-U-26: a pass that finds the checkpoint lock taken gets a busy result. That
+// is no error and not in the busy count. A TRUNCATE checkpoint on a second
+// connection waits for a reader and holds the lock. The hook of the pass starts
+// it, then it ends the run, so the writer needs no write lock. The hook waits
+// until a probe finds the write lock taken. When the blocker does not take the
+// lock before the bound, the test fails.
+func TestTU26BusyPassIsNotAnErrorAndNotCounted(t *testing.T) {
+	r := retentionRig(t, 3000, heavy(deleteRange(seedTS, math.MaxInt64), frameKiB))
+	ctx := context.Background()
+	conn := func() *sql.Conn {
+		db := mustOpen(t, r.root, "events.db")
+		c, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close(); db.Close() })
+		return c
+	}
+	reader, blocker, probe := conn(), conn(), conn()
+	var n int
+	if _, err := reader.ExecContext(ctx, "BEGIN DEFERRED"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.QueryRowContext(ctx, "SELECT count(*) FROM event").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := probe.ExecContext(ctx, "PRAGMA busy_timeout=0"); err != nil {
+		t.Fatal(err)
+	}
+	_, cancel := r.launchCancelable(ctx)
+	done, started := make(chan error, 1), false
+	r.w.beforePragma = func(s string) error {
+		if s != "PRAGMA wal_checkpoint(PASSIVE)" || started {
+			return nil
+		}
+		started = true
+		go func() {
+			_, err := blocker.ExecContext(ctx, "PRAGMA busy_timeout=60000")
+			if err == nil {
+				_, err = blocker.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+			}
+			done <- err
+		}()
+		// The probe gets no write lock while the TRUNCATE checkpoint waits. The
+		// wait has a bound. If a probe gets the lock, or the blocker ends, the
+		// pass does not find the lock taken.
+		locked := false
+		for stop := time.Now().Add(waitFor); !locked && time.Now().Before(stop); time.Sleep(10 * time.Millisecond) {
+			if _, err := probe.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+				locked = strings.Contains(err.Error(), "SQLITE_BUSY")
+				break
+			}
+			probe.ExecContext(ctx, "ROLLBACK")
+		}
+		if !locked || len(done) != 0 {
+			t.Errorf("the blocker did not hold the lock before the pass: locked %v, blocker ended %v", locked, len(done) != 0)
+		}
+		cancel()
+		return nil
+	}
+	rq := retentionRequest{reply: make(chan error, 1)}
+	r.w.retention <- rq
+	wantRule(t, r.reply(rq), writerName, ruleRetention)
+	if _, err := reader.ExecContext(ctx, "COMMIT"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil || r.w.RetentionCheckpointBusy() != 0 || !r.w.Healthy() {
+			t.Fatalf("blocker %v, busy count %d, healthy %v", err, r.w.RetentionCheckpointBusy(), r.w.Healthy())
+		}
+	case <-time.After(waitFor):
+		t.Fatal("the blocker did not end after the reader")
+	}
+}
+
+// settleRig makes a run with a cap step at index 1. Its first step ends after
+// 500 rows, so the settle comes next. hold runs on the TRUNCATE statement of
+// the settle. It returns the rig and the calls of the cap step.
+func settleRig(t *testing.T, hold func(r *rig, cancel context.CancelFunc)) (r *rig, capCalls *int) {
+	t.Helper()
+	capCalls = new(int)
+	r = retentionRig(t, 3000, deleteRange(seedTS, seedTS+500),
+		onCall(deleteRange(seedTS+500, math.MaxInt64), func(int, *sql.Tx) { *capCalls++ }))
+	_, cancel := r.launchCancelable(context.Background())
+	held := false
+	r.w.beforePragma = func(s string) error {
+		if s == "PRAGMA wal_checkpoint(TRUNCATE)" && !held {
+			held = true
+			hold(r, cancel)
+		}
+		return nil
+	}
+	return r, capCalls
+}
+
+// T-U-26: the settle before the cap step is a hold. A ctx that ends, or a queue
+// that closes, in the hold ends the run. The cap step does not run.
+func TestTU26RunEndsDuringTheSettleBeforeTheCapStep(t *testing.T) {
+	holds := map[string]func(r *rig, cancel context.CancelFunc){
+		"ctx ends":     func(_ *rig, cancel context.CancelFunc) { cancel() },
+		"queue closes": func(r *rig, _ context.CancelFunc) { r.q.Close() },
+	}
+	for name, hold := range holds {
+		t.Run(name, func(t *testing.T) {
+			r, capCalls := settleRig(t, hold)
+			ctx, stop := context.WithTimeout(withRun(context.Background(), &retentionRun{capAt: 2}), hangBound)
+			defer stop()
+			wantRule(t, r.w.RunRetention(ctx), writerName, ruleRetention)
+			if *capCalls != 0 || r.events() != 2501 || !r.w.Healthy() || r.autoCheckpoint() != 1000 {
+				t.Fatalf("%d cap calls, %d rows (want 0, 2501: 2 500 rows and the run event), healthy %v", *capCalls, r.events(), r.w.Healthy())
+			}
+		})
+	}
+}
+
+// T-U-26: a ctx that ends inside the pass ends the run before the next chunk.
+// The pass comes before the end check.
+func TestTU26RunEndsAfterAPassThatEndedTheContext(t *testing.T) {
+	var cancel context.CancelFunc
+	calls := 0
+	r := retentionRig(t, 3000, heavy(onCall(deleteRange(seedTS, math.MaxInt64), func(int, *sql.Tx) { calls++ }), frameKiB))
+	_, cancel = r.launchCancelable(context.Background())
+	r.w.beforePragma = func(s string) error {
+		if s == "PRAGMA wal_checkpoint(PASSIVE)" {
+			cancel()
+		}
+		return nil
+	}
+	rq := retentionRequest{reply: make(chan error, 1)}
+	r.w.retention <- rq
+	wantRule(t, r.reply(rq), writerName, ruleRetention)
+	if calls != 1 || r.events() != 2000 || !r.w.Healthy() {
+		t.Fatalf("%d chunks, %d rows left (want 1, 2000)", calls, r.events())
+	}
+}
+
+// T-U-26: a pass runs only when the WAL has 1 000 frames or more since the
+// last pass. At each check between two chunks, it then always runs. No reader
+// holds a snapshot, so a pass copies the frames since the last pass. No
+// statement of the writer runs between the read of the count and the pass.
+// So the pages of a pass equal the count at its check. The run has 3 passes
+// or more, and 3 checks or more below the line. The WAL starts empty. The run
+// writes no sensor time key.
+func TestTU26PassRunsOnlyAtTheFrameLine(t *testing.T) {
+	type check struct {
+		frames int
+		passed bool
+	}
+	var checks []check
+	var pages []int64
+	r, tr := tracedRig(t, 12_000, heavy(deleteRange(seedTS, math.MaxInt64), 1200))
+	if _, err := r.db.Exec(checkpointSQL); err != nil {
+		t.Fatal(err)
+	}
+	inner := r.w.beforePragma
+	r.w.beforePragma = func(s string) error {
+		if s == passiveSQL && len(checks) > 0 {
+			checks[len(checks)-1].passed = true
+		}
+		return inner(s)
+	}
+	r.w.frameCheck = func(n int) error { checks = append(checks, check{frames: n}); return nil }
+	tr.passPages = func(n int64) { pages = append(pages, n) }
+	if err := r.retain(); err != nil {
+		t.Fatal(err)
+	}
+	tr.finish()
+	var passed, below int
+	for _, c := range checks {
+		if c.passed != (c.frames >= 1000) {
+			t.Fatalf("a check with %d frames: pass %v, want %v; checks %+v", c.frames, c.passed, c.frames >= 1000, checks)
+		}
+		if c.passed {
+			if passed < len(pages) && pages[passed] != int64(c.frames) {
+				t.Fatalf("pass %d copied %d pages, the count was %d; pages %v, checks %+v", passed, pages[passed], c.frames, pages, checks)
+			}
+			passed++
+		} else {
+			below++
+		}
+	}
+	if passed < 3 || below < 3 || passed != len(pages) {
+		t.Fatalf("%d passes, %d checks below the line, %d pass records; checks %+v", passed, below, len(pages), checks)
+	}
+}
+
+// T-U-26: the frame count starts at 0 after the settle before the cap step. The
+// frames of the chunks before the settle are not in the count. The first check
+// after the settle is below the line, so no pass runs. Both chunks together are
+// at the line or above it. A count that is not reset would run a pass.
+func TestTU26FrameCountStartsAtZeroAfterTheSettle(t *testing.T) {
+	var checks []int
+	passes := 0
+	r := retentionRig(t, 2000, heavy(deleteRange(seedTS, seedTS+500), 2400),
+		heavy(deleteRange(seedTS+500, math.MaxInt64), 2400))
+	r.w.beforePragma = func(s string) error {
+		if s == passiveSQL {
+			passes++
+		}
+		return nil
+	}
+	r.w.frameCheck = func(n int) error { checks = append(checks, n); return nil }
+	r.launchCancelable(context.Background())
+	ctx, stop := context.WithTimeout(withRun(context.Background(), &retentionRun{capAt: 2}), hangBound)
+	defer stop()
+	if err := r.w.RunRetention(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(checks) != 2 || checks[0] >= 1000 || checks[1] >= 1000 || checks[0]+checks[1] < 1000 {
+		t.Fatalf("checks %v: want 2, each below 1 000, with a sum of 1 000 or more", checks)
+	}
+	if passes != 0 {
+		t.Fatalf("%d passes, want 0; checks %v", passes, checks)
+	}
+}
+
+// T-U-26: a check with exactly 1 000 frames runs the pass. A check with 999
+// frames runs no pass. The blob of the step gives each count with the 4 KiB
+// pages of the store. The step changes no row. It returns its limit once, so
+// one check follows the chunk.
+func TestTU26PassRunsAtExactlyTheFrameLine(t *testing.T) {
+	cases := []struct {
+		kib, frames, passes int
+	}{
+		{3976, 999, 0},
+		{3980, 1000, 1},
+	}
+	for _, c := range cases {
+		t.Run(fmt.Sprint(c.frames), func(t *testing.T) {
+			var checks []int
+			passes, calls := 0, 0
+			step := func(_ context.Context, _ *sql.Tx, limit int) (int, error) {
+				calls++
+				if calls == 1 {
+					return limit, nil
+				}
+				return 0, nil
+			}
+			r := retentionRig(t, 100, heavy(step, c.kib))
+			r.w.beforePragma = func(s string) error {
+				if s == passiveSQL {
+					passes++
+				}
+				return nil
+			}
+			r.w.frameCheck = func(n int) error { checks = append(checks, n); return nil }
+			if err := r.retain(); err != nil {
+				t.Fatal(err)
+			}
+			if len(checks) != 1 || checks[0] != c.frames || passes != c.passes {
+				t.Fatalf("checks %v, %d passes, want one check of %d and %d passes", checks, passes, c.frames, c.passes)
+			}
+		})
+	}
+}
+
+// spillStep wraps step. Before the step, the chunk writes rows rows of 3 000
+// bytes to a scratch table and writes them again. With many rows, this spills
+// the page cache, and SQLite writes some pages to the WAL again.
+func spillStep(step retentionStep, rows int) retentionStep {
+	return func(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
+		for _, q := range []string{"CREATE TABLE IF NOT EXISTS scratch (b BLOB)", "DELETE FROM scratch"} {
+			if _, err := tx.ExecContext(ctx, q); err != nil {
+				return 0, err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < ?)
+			INSERT INTO scratch SELECT zeroblob(3000) FROM c`, rows); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE scratch SET b = zeroblob(3000)"); err != nil {
+			return 0, err
+		}
+		return step(ctx, tx, limit)
+	}
+}
+
+// spillRows is the rows of a chunk that spill the cache of the pool connection.
+const spillRows = 2600
+
+// T-U-26: a chunk that spills the page cache writes some pages to the WAL
+// again. The count of page writes is then above the frames. No COMMIT moves
+// nBackfill. Each pass copies at most the count at its check. At least one pass
+// copies fewer pages than its count, so the spill happened.
+func TestTU26SpilledChunkCountsMoreWritesThanFrames(t *testing.T) {
+	type check struct {
+		writes int
+		passed bool
+	}
+	var checks []check
+	var pages []int64
+	r, tr := tracedRig(t, 3000, spillStep(deleteRange(seedTS, math.MaxInt64), spillRows))
+	if _, err := r.db.Exec(checkpointSQL); err != nil {
+		t.Fatal(err)
+	}
+	inner := r.w.beforePragma
+	r.w.beforePragma = func(s string) error {
+		if s == passiveSQL && len(checks) > 0 {
+			checks[len(checks)-1].passed = true
+		}
+		return inner(s)
+	}
+	r.w.frameCheck = func(n int) error { checks = append(checks, check{writes: n}); return nil }
+	tr.passPages = func(n int64) { pages = append(pages, n) }
+	if err := r.retain(); err != nil {
+		t.Fatal(err)
+	}
+	tr.finish()
+	chunk, batch := tr.pages[kindChunk], tr.pages[kindBatch]
+	if chunk.moved != 0 || batch.moved != 0 {
+		t.Fatalf("chunk COMMITs %+v, batch COMMITs %+v: a COMMIT moved pages", chunk, batch)
+	}
+	var passed, fewer int
+	for _, c := range checks {
+		if !c.passed {
+			continue
+		}
+		if passed >= len(pages) || pages[passed] > int64(c.writes) {
+			t.Fatalf("pass %d: pages %v, count %d; checks %+v", passed, pages, c.writes, checks)
+		}
+		if pages[passed] < int64(c.writes) {
+			fewer++
+		}
+		passed++
+	}
+	if passed < 2 || passed != len(pages) || fewer < 1 {
+		t.Fatalf("%d passes, %d pass records, %d with fewer pages than the count; pages %v, checks %+v", passed, len(pages), fewer, pages, checks)
+	}
+}
+
+// T-U-26: a failed status call is a database error at each of its four places.
+// The places are the restart at the start of the run and the read between two
+// chunks. They are also the restart after a pass and the restart after the
+// settle. The writer stops, and wal_autocheckpoint is 1 000 after the run.
+func TestTU26FailedStatusCallStopsTheWriter(t *testing.T) {
+	cases := []struct {
+		name string
+		hit  func(reset, passed, settled bool) bool
+	}{
+		{"restart at the start", func(reset, passed, settled bool) bool { return reset && !passed && !settled }},
+		{"read between chunks", func(reset, _, _ bool) bool { return !reset }},
+		{"restart after a pass", func(reset, passed, _ bool) bool { return reset && passed }},
+		{"restart after the settle", func(reset, _, settled bool) bool { return reset && settled }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := retentionRig(t, 3000, heavy(deleteRange(seedTS, seedTS+500), frameKiB),
+				heavy(deleteRange(seedTS+500, math.MaxInt64), frameKiB))
+			var passed, settled, fired bool
+			r.w.beforePragma = func(s string) error {
+				passed = passed || s == passiveSQL
+				settled = settled || s == checkpointSQL
+				return nil
+			}
+			r.w.statusFault = func(reset bool) error {
+				if fired || !c.hit(reset, passed, settled) {
+					return nil
+				}
+				fired = true
+				return errors.New("refused")
+			}
+			r.launchCancelable(context.Background())
+			ctx, stop := context.WithTimeout(withRun(context.Background(), &retentionRun{capAt: 2}), hangBound)
+			defer stop()
+			wantRule(t, r.w.RunRetention(ctx), writerName, ruleDatabase)
+			wantRule(t, r.w.Err(), writerName, ruleDatabase)
+			if !fired || r.autoCheckpoint() != 1000 {
+				t.Fatalf("fault fired %v, wal_autocheckpoint %d, want true and 1000", fired, r.autoCheckpoint())
+			}
+		})
+	}
+}
+
+// T-U-26: a failed read of the frame count is a database error. It stops the
+// writer, and wal_autocheckpoint is 1 000 after it.
+func TestTU26FailedFrameCountStopsTheWriter(t *testing.T) {
+	r := retentionRig(t, 3000, deleteRange(seedTS, math.MaxInt64))
+	r.w.frameCheck = func(int) error { return errors.New("refused") }
+	wantRule(t, r.retain(), writerName, ruleDatabase)
+	wantRule(t, r.w.Err(), writerName, ruleDatabase)
+	if r.events() != 2000 || r.autoCheckpoint() != 1000 {
+		t.Fatalf("%d rows left (want 2000), wal_autocheckpoint %d", r.events(), r.autoCheckpoint())
+	}
+}
+
+// T-P-13: the host gate is on when the fsync p99 is over 50 ms. It is also on
+// when a COMMIT with no page took more than 250 ms. It is off at the line.
+func TestTP13HostGateAndP999(t *testing.T) {
+	cases := []struct {
+		p99    time.Duration
+		stalls int
+		on     bool
+		line   string
+	}{
+		{20 * time.Millisecond, 0, false, "ret-gate fsync-p99=20.0ms host-stalls=0 state=off"},
+		{50 * time.Millisecond, 0, false, "ret-gate fsync-p99=50.0ms host-stalls=0 state=off"},
+		{60 * time.Millisecond, 0, true, "ret-gate fsync-p99=60.0ms host-stalls=0 state=on"},
+		{20 * time.Millisecond, 2, true, "ret-gate fsync-p99=20.0ms host-stalls=2 state=on"},
+	}
+	for _, c := range cases {
+		if on, line := hostGate(c.p99, c.stalls); on != c.on || line != c.line {
+			t.Errorf("gate for p99 %v and %d stalls: %v %q, want %v %q", c.p99, c.stalls, on, line, c.on, c.line)
+		}
+	}
+	rules := []struct {
+		on   bool
+		d    time.Duration
+		want string
+	}{
+		{false, 250 * time.Millisecond, "ret-rule PASS: longest pass 250.0 ms <= 250 ms"},
+		{false, 251 * time.Millisecond, "ret-rule FAIL: longest pass 251.0 ms <= 250 ms"},
+		{true, 900 * time.Millisecond, "ret-rule SKIP(host): longest pass 900.0 ms <= 250 ms"},
+	}
+	for _, c := range rules {
+		if got := longestRule(c.on, "pass", c.d); got != c.want {
+			t.Errorf("rule line %q, want %q", got, c.want)
+		}
+	}
+	// 1 000 times: 999 of 1 ms and 1 of 40 ms. The p99.9 is the bucket of the
+	// 999th time. A bucket gives its upper end.
+	var h hist
+	for range 999 {
+		h.add(time.Millisecond + 400*time.Microsecond)
+	}
+	h.add(40 * time.Millisecond)
+	if got := h.p999(); got != 2*time.Millisecond || h.max != 40*time.Millisecond {
+		t.Errorf("p99.9 %v, max %v; want 2ms, 40ms", got, h.max)
+	}
+	// All times are 7.4 ms. The bucket ends at 8 ms, but the p99.9 is not above
+	// the largest time.
+	var g hist
+	for range 1000 {
+		g.add(7*time.Millisecond + 400*time.Microsecond)
+	}
+	if got := g.p999(); got != 7400*time.Microsecond {
+		t.Errorf("p99.9 %v, want 7.4ms, the largest time", got)
+	}
+}
+
+// T-U-26: a chunk hold ends where a pass starts. The pass is its own hold. The
+// hook of the PASSIVE statement waits 300 ms after the trace sees the pass. No
+// chunk hold takes that time, and the pass does.
+func TestTU26ChunkHoldDoesNotHoldThePass(t *testing.T) {
+	r, tr := tracedRig(t, 3000, heavy(deleteRange(seedTS, math.MaxInt64), frameKiB))
+	inner := r.w.beforePragma
+	r.w.beforePragma = func(s string) error {
+		err := inner(s)
+		if s == passiveSQL {
+			time.Sleep(300 * time.Millisecond)
+		}
+		return err
+	}
+	if err := r.retain(); err != nil {
+		t.Fatal(err)
+	}
+	tr.finish()
+	if tr.passes.n != 3 || tr.passes.max < 300*time.Millisecond || tr.holds.max >= 300*time.Millisecond {
+		t.Fatalf("%d passes, longest pass %v, longest chunk hold %v (want 3, at least 300 ms, below 300 ms)", tr.passes.n, tr.passes.max, tr.holds.max)
+	}
+}
