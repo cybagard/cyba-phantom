@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -100,30 +101,67 @@ func TestTU31ScheduledRunComesBeforeTheCapRun(t *testing.T) {
 	}
 }
 
-// T-U-31: a cap run that ends early starts again at the next check. The limit
-// of the run is 1 ns. So the run ends with an error and counts as an early end.
-// With the full limit, the next run evicts rows.
+// T-U-31: a cap run that ends early starts again at the next check. The first
+// run cancels its context in the first call of the eviction step. So the writer
+// has taken the request, and one chunk commits. Then the run ends with an error
+// and counts as an early end. The second run evicts more rows.
 func TestTU31CapRunThatEndsEarlyStartsAgain(t *testing.T) {
 	r := newRig(t, 8)
 	size := capFixture(t, r)
 	setMark(t, r.db, rollTDel.Add(-time.Hour))
 	s, f := fakeSchedule(t, r, time.UTC, rollTDel, nil)
+	s.limit = hangBound
 	check(t, s.SetMaxBytes(size/2, "events.db"))
 	calls, run := 0, serveWithRun(r)
 	s.run = func(ctx context.Context, steps []retentionStep) error {
 		calls++
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		if calls == 1 {
+			steps[0] = onCall(steps[0], func(int, *sql.Tx) { cancel() })
+		}
 		return run(ctx, steps)
 	}
 	s.begin(context.Background())
-	s.limit = time.Nanosecond
-	minutes(s, f, 2)
-	if calls != 2 || s.EarlyEnds() != 2 || s.capLock.Load() {
-		t.Fatalf("%d runs, %d early ends, lock %v; want 2, 2 and no lock", calls, s.EarlyEnds(), s.capLock.Load())
-	}
-	s.limit = hangBound
+	const rows = "SELECT count(*) FROM event WHERE kind = 'request'"
 	minutes(s, f, 1)
-	if left := count(t, r.db, "SELECT count(*) FROM event WHERE kind = 'request'"); calls != 3 || left >= 3000 {
-		t.Fatalf("%d runs, %d request rows left; want 3 and fewer than 3000", calls, left)
+	first := count(t, r.db, rows)
+	if calls != 1 || s.EarlyEnds() != 1 || s.capLock.Load() || first >= 3000 {
+		t.Fatalf("%d runs, %d early ends, lock %v, %d rows left; want 1, 1, no lock and fewer than 3000", calls, s.EarlyEnds(), s.capLock.Load(), first)
+	}
+	minutes(s, f, 1)
+	if second := count(t, r.db, rows); calls != 2 || second >= first {
+		t.Fatalf("%d runs, %d rows left after the second, %d after the first; want 2 and fewer", calls, second, first)
+	}
+}
+
+// T-U-31: each of the four reasons, counted by a cap run that a check started,
+// adds 1 to its own count and sets the lock. A measure hook calls the note of
+// the cap state, as the cap step does. Then the next 60 checks start no run.
+func TestTU31EachReasonLocksTheCapRun(t *testing.T) {
+	for _, c := range []struct {
+		reason string
+		want   CapUnmet
+	}{{reasonKept, CapUnmet{Kept: 1}}, {reasonSlow, CapUnmet{Slow: 1}},
+		{reasonStuck, CapUnmet{Stuck: 1}}, {reasonFault, CapUnmet{Fault: 1}}} {
+		r := newRig(t, 8)
+		setMark(t, r.db, day10.Add(-time.Hour))
+		s, f := fakeSchedule(t, r, time.UTC, day10, nil)
+		s.limit = hangBound
+		check(t, s.SetMaxBytes(1, "events.db"))
+		s.tune = func(cr *capRun) {
+			cr.measure = func(context.Context, *sql.Tx) (int64, error) { cr.note(c.reason); return 0, nil }
+		}
+		calls, run := 0, serveWithRun(r)
+		s.run = func(ctx context.Context, steps []retentionStep) error {
+			calls++
+			return run(ctx, steps)
+		}
+		s.begin(context.Background())
+		minutes(s, f, 61)
+		if calls != 1 || s.CapUnmet() != c.want || !s.capLock.Load() {
+			t.Fatalf("reason %s: %d runs, counts %+v, lock %v; want 1 run, %+v and a lock", c.reason, calls, s.CapUnmet(), s.capLock.Load(), c.want)
+		}
 	}
 }
 
