@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"math"
 	"os"
 	"syscall"
 )
@@ -12,7 +13,14 @@ const (
 	// between the two keeps the state.
 	pauseAt  = 0.90
 	resumeAt = 0.85
+
+	// pauseTarget is the block use, in percent, that a pause run frees down to.
+	// It is one point below resumeAt.
+	pauseTarget = 84
 )
+
+// errNeedRange is the error of a need that does not fit in 63 bits.
+var errNeedRange = errors.New("store: the need of a pause run is out of range")
 
 // DiskGuard measures the use of the file systems of the state directory and of
 // the log directory (SEC-40). It holds one open descriptor for each directory.
@@ -66,28 +74,86 @@ func (g *DiskGuard) Use() (float64, error) {
 // fdUse reads the use of the file system of f. It uses only fields that Linux
 // and macOS have.
 func fdUse(f *os.File) (use float64, err error) {
-	c, err := f.SyscallConn()
+	st, err := fdStatfs(f)
 	if err != nil {
 		return 0, err
+	}
+	return fsUse(st.blocks, st.bfree, st.bavail, st.files, st.ffree), nil
+}
+
+// A statfs holds the fields of one Fstatfs result. The unit is the size in
+// bytes of one block count. It depends on the system: see fsUnit.
+type statfs struct{ blocks, bfree, bavail, files, ffree, unit uint64 }
+
+// fdStatfs calls Fstatfs on f through its descriptor, with no path lookup.
+func fdStatfs(f *os.File) (statfs, error) {
+	c, err := f.SyscallConn()
+	if err != nil {
+		return statfs{}, err
 	}
 	var st syscall.Statfs_t
 	var serr error
 	if err := c.Control(func(fd uintptr) { serr = syscall.Fstatfs(int(fd), &st) }); err != nil {
-		return 0, err
+		return statfs{}, err
 	}
 	if serr != nil {
-		return 0, serr
+		return statfs{}, serr
 	}
-	return fsUse(uint64(st.Blocks), uint64(st.Bfree), uint64(st.Bavail), uint64(st.Files), uint64(st.Ffree)), nil
+	return statfs{uint64(st.Blocks), uint64(st.Bfree), uint64(st.Bavail), uint64(st.Files), uint64(st.Ffree), fsUnit(&st)}, nil
+}
+
+// A blockUse is the block use of a file system, in blocks of unit bytes. used
+// is the used blocks. avail is the blocks that a normal user can take.
+type blockUse struct{ used, avail, unit uint64 }
+
+// block returns the block use of s. A Bfree above Blocks counts as no free
+// block.
+func (s statfs) block() blockUse {
+	return blockUse{s.blocks - min(s.bfree, s.blocks), s.bavail, s.unit}
+}
+
+// use returns used over used plus avail. It is 0 when both are 0.
+func (b blockUse) use() float64 {
+	if b.used+b.avail > 0 {
+		return float64(b.used) / float64(b.used+b.avail)
+	}
+	return 0
+}
+
+// need returns the bytes to free so that the use is at most percent. It
+// frees used blocks down to the floor of percent of used plus avail. A use at
+// or below the line gives 0. A sum or a product that does not fit gives an
+// error.
+func (b blockUse) need(percent uint64) (int64, error) {
+	total := b.used + b.avail
+	if total < b.used {
+		return 0, errNeedRange
+	}
+	keep := total/100*percent + total%100*percent/100
+	if b.used <= keep {
+		return 0, nil
+	}
+	if blocks := b.used - keep; b.unit == 0 || blocks <= math.MaxInt64/b.unit {
+		return int64(blocks * b.unit), nil
+	}
+	return 0, errNeedRange
+}
+
+// stateNeed returns the bytes to free in the file system of the state
+// directory. After that, its block use is at most pauseTarget percent. It
+// reads the file system one time, through the descriptor of that directory.
+func (g *DiskGuard) stateNeed() (int64, error) {
+	st, err := fdStatfs(g.dirs[0])
+	if err != nil {
+		return 0, err
+	}
+	return st.block().need(pauseTarget)
 }
 
 // fsUse is the higher of the block use and the inode use. A file system with
 // no blocks, or with no inode count, adds no value for that part.
 func fsUse(blocks, bfree, bavail, files, ffree uint64) float64 {
-	var top float64
-	if used := blocks - min(bfree, blocks); used+bavail > 0 {
-		top = float64(used) / float64(used+bavail)
-	}
+	top := (statfs{blocks: blocks, bfree: bfree, bavail: bavail}).block().use()
 	if files > 0 {
 		top = max(top, float64(files-min(ffree, files))/float64(files))
 	}

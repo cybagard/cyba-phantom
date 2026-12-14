@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"math"
+	"math/big"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -115,6 +116,98 @@ func TestTI16_RealUseMatchesStatfs(t *testing.T) {
 	}
 	if !(got > 0) || !(math.Abs(got-want) <= 0.01) {
 		t.Fatalf("use %v, Statfs gives %v", got, want)
+	}
+}
+
+// T-U-31: the block read gives the use that fsUse gives for the blocks, on the
+// same Statfs fields. The edge rows are a Bfree above Blocks, no blocks and no
+// available block.
+func TestTU31BlockUseMatchesFsUse(t *testing.T) {
+	for _, c := range []struct {
+		name                  string
+		blocks, bfree, bavail uint64
+		want                  float64
+	}{
+		{"normal", 1000, 300, 200, 700.0 / 900},
+		{"Bfree above Blocks", 100, 200, 5, 0},
+		{"no blocks", 0, 0, 0, 0},
+		{"no available block", 1000, 400, 0, 1},
+	} {
+		st := statfs{blocks: c.blocks, bfree: c.bfree, bavail: c.bavail, unit: 4096}
+		got := st.block().use()
+		if got != fsUse(c.blocks, c.bfree, c.bavail, 0, 0) || !(math.Abs(got-c.want) <= 1e-9) {
+			t.Errorf("%s: use %v, fsUse %v, want %v", c.name, got, fsUse(c.blocks, c.bfree, c.bavail, 0, 0), c.want)
+		}
+	}
+}
+
+// T-U-31: the need frees used blocks down to the floor of 84 % of used plus
+// available. A use at or below the line needs 0. A sum or a product that does
+// not fit is an error.
+func TestTU31BlockNeed(t *testing.T) {
+	const top = math.MaxUint64
+	for _, c := range []struct {
+		name              string
+		used, avail, unit uint64
+		want              int64
+		wantErr           bool
+	}{
+		{"92 percent", 920, 80, 1, 80, false},
+		{"one block more", 921, 79, 1, 81, false},
+		{"the floor, not the ceiling", 920, 81, 1, 80, false},
+		{"at the line", 840, 160, 1, 0, false},
+		{"below the line", 500, 500, 1, 0, false},
+		{"nothing", 0, 0, 1, 0, false},
+		{"no available block", 100, 0, 1, 16, false},
+		{"unit", 920, 80, 4096, 80 * 4096, false},
+		{"sum overflow", top, 1, 1, 0, true},
+		{"product overflow", top - 10, 5, 4096, 0, true},
+	} {
+		got, err := blockUse{c.used, c.avail, c.unit}.need(pauseTarget)
+		if got != c.want || (err != nil) != c.wantErr {
+			t.Errorf("%s: need %d, error %v; want %d, error %v", c.name, got, err, c.want, c.wantErr)
+		}
+	}
+	// Near the limit, the floor is exact: compare with big integers.
+	used, avail := uint64(top-10), uint64(5)
+	total := new(big.Int).Add(new(big.Int).SetUint64(used), new(big.Int).SetUint64(avail))
+	keep := new(big.Int).Div(new(big.Int).Mul(total, big.NewInt(pauseTarget)), big.NewInt(100))
+	want := new(big.Int).Sub(new(big.Int).SetUint64(used), keep)
+	if got, err := (blockUse{used, avail, 1}).need(pauseTarget); err != nil || got != want.Int64() {
+		t.Fatalf("need %d, error %v; want %v", got, err, want)
+	}
+}
+
+// T-U-31: one real read of a directory. The block use comes from the same
+// Fstatfs result as the fields. The unit is a power of two of 512 or more. The
+// guard reads the state directory. A guard with a closed log directory still
+// gives a need. One with a closed state directory gives an error.
+func TestTU31RealBlockRead(t *testing.T) {
+	root, _, _ := newState(t)
+	if err := root.Mkdir("tlog", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	g, err := OpenDiskGuard(root, "tlog")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := fdStatfs(g.dirs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := st.block().use(), fsUse(st.blocks, st.bfree, st.bavail, 0, 0); got != want || !(got > 0) {
+		t.Fatalf("block use %v, fsUse %v", got, want)
+	}
+	if st.unit < 512 || st.unit&(st.unit-1) != 0 {
+		t.Fatalf("unit %d, want a power of two of 512 or more", st.unit)
+	}
+	g.dirs[1].Close()
+	if n, err := g.stateNeed(); err != nil || n < 0 {
+		t.Fatalf("need %d, error %v with a closed log directory", n, err)
+	}
+	g.dirs[0].Close()
+	if _, err := g.stateNeed(); err == nil {
+		t.Fatal("no error with a closed state directory")
 	}
 }
 
