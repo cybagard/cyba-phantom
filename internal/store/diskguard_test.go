@@ -230,9 +230,8 @@ func TestTU31RealBlockRead(t *testing.T) {
 	}
 }
 
-// T-U-31: the need of the guard is the need of the fields that one read of the
-// state directory gives, at 84 %. It does not use the log directory. A failed
-// read is an error.
+// T-U-31: the need of the guard comes from one read of the state directory,
+// at 84 %. It does not use the log directory. A failed read is an error.
 func TestTU31StateNeedUsesTheStateDirectory(t *testing.T) {
 	root, _, _ := newState(t)
 	if err := root.Mkdir("tlog", 0o700); err != nil {
