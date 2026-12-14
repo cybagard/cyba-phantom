@@ -246,9 +246,9 @@ func (s *Schedule) readMark(ctx context.Context) time.Time {
 // the last run. Each kind of run counts. The time counts from the start of the
 // schedule when no run has started. A local time that goes back in a DST
 // repeat gives an earlier day, and that day has run. The start of a scheduled
-// run clears the lock of the cap run, also for a cap run that is still in its
-// last chunk. With no scheduled run due, check starts a cap run when the files
-// are above the cap (SEC-45): see checkCap. A check starts at most one run.
+// run clears the lock of the cap run. A cap run in its last chunk can no longer
+// set it. With no scheduled run due, check starts a cap run when the files are
+// above the cap (SEC-45): see checkCap. A check starts at most one run.
 // A clock error starts no run.
 func (s *Schedule) check(ctx context.Context) {
 	st, now, err := s.read()
@@ -282,8 +282,8 @@ func (s *Schedule) checkCap(ctx context.Context, st time.Time) {
 	}
 }
 
-// capLocked tells if the lock of the cap run holds: a cap run of the present
-// count has counted a reason.
+// capLocked tells if the lock holds. A cap run of the present count must have
+// counted a reason.
 func (s *Schedule) capLocked() bool {
 	return s.capLock.Load() == s.capGen.Load()+1
 }
