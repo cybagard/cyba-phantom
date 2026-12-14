@@ -122,18 +122,18 @@ func (b blockUse) use() float64 {
 
 // need returns the bytes to free so that the use is at most percent. It
 // frees used blocks down to the floor of percent of used plus avail. A use at
-// or below the line gives 0. A sum or a product that does not fit gives an
-// error.
+// or below the line gives 0. A unit of 0, or a sum or a product that does not
+// fit, gives an error.
 func (b blockUse) need(percent uint64) (int64, error) {
 	total := b.used + b.avail
-	if total < b.used {
+	if total < b.used || b.unit == 0 {
 		return 0, errNeedRange
 	}
 	keep := total/100*percent + total%100*percent/100
 	if b.used <= keep {
 		return 0, nil
 	}
-	if blocks := b.used - keep; b.unit == 0 || blocks <= math.MaxInt64/b.unit {
+	if blocks := b.used - keep; blocks <= math.MaxInt64/b.unit {
 		return int64(blocks * b.unit), nil
 	}
 	return 0, errNeedRange

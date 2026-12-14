@@ -160,6 +160,8 @@ func TestTU31BlockNeed(t *testing.T) {
 		{"nothing", 0, 0, 1, 0, false},
 		{"no available block", 100, 0, 1, 16, false},
 		{"unit", 920, 80, 4096, 80 * 4096, false},
+		{"unit 0", 920, 80, 0, 0, true},
+		{"unit 0 below the line", 500, 500, 0, 0, true},
 		{"sum overflow", top, 1, 1, 0, true},
 		{"product overflow", top - 10, 5, 4096, 0, true},
 	} {

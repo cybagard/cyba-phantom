@@ -673,18 +673,19 @@ func TestTU31PauseRunFreesTheNeed(t *testing.T) {
 		if use := fake.block().use(); use < 0.919 || use > 0.921 || capBytes/2 >= db-need || held && wal < need*2 {
 			t.Fatalf("held %v: use %v, need %d, file %d, WAL %d, cap %d: the fixture is wrong", held, use, need, db, wal, capBytes)
 		}
+		// The writer is paused, as in a real pause. It drops the run event.
+		r.w.disk = func() (float64, error) { return 0.92, nil }
 		run, reasons := pauseRunOf(t, r, capBytes, "events.db", fake.need, nil)
 		live := livePages(t, r.db)
 		if release != nil {
 			release()
 		}
 		file := truncated(t, r)
-		// The retention event of the run is written after the last chunk of the
-		// eviction. It can add one page, or two with a split.
-		_, _, size := dbPages(t, r.db)
-		want := db - need + 2*size
-		if live > want || file > want || file < (db-need)*8/10 || run.counts.Evicted == 0 || len(reasons) != 0 {
-			t.Fatalf("held %v: live %d, file %d, want at most %d and not far below; evicted %d, reasons %v", held, live, file, want, run.counts.Evicted, reasons)
+		if live > db-need || file > db-need || file < (db-need)*8/10 || run.counts.Evicted == 0 || len(reasons) != 0 {
+			t.Fatalf("held %v: live %d, file %d, want at most %d and not far below; evicted %d, reasons %v", held, live, file, db-need, run.counts.Evicted, reasons)
+		}
+		if n := retentionRows(t, r); n != 0 || r.w.Stats().Dropped != (Drops{Evidence: 1}) {
+			t.Fatalf("held %v: %d retention rows, drops %+v; want 0 and one evidence drop", held, n, r.w.Stats().Dropped)
 		}
 		newest := fmt.Sprintf("SELECT count(*) FROM event WHERE kind = 'request' AND ts >= %d", capDay(10))
 		if use := fake.block().use(); use >= 0.85 || count(t, r.db, newest) != 300 || count(t, r.db, "SELECT count(*) FROM session WHERE id = 's10'") != 1 {
