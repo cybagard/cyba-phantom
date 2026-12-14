@@ -135,9 +135,9 @@ func TestTU31CapRunThatEndsEarlyStartsAgain(t *testing.T) {
 	}
 }
 
-// T-U-31: each of the four reasons, counted by a cap run that a check started,
+// T-U-31: a cap run that a check started counts each of the four reasons. Each
 // adds 1 to its own count and sets the lock. A measure hook calls the note of
-// the cap state, as the cap step does. Then the next 60 checks start no run.
+// the cap state, as the cap step does. The next 60 checks start no run.
 func TestTU31EachReasonLocksTheCapRun(t *testing.T) {
 	for _, c := range []struct {
 		reason string
