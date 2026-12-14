@@ -423,8 +423,8 @@ func pages(ctx context.Context, tx *sql.Tx) (count, free, size int64, err error)
 }
 
 // diskBytes returns the bytes of the database file and its WAL on disk, for the
-// name that SetMaxBytes checked. The cap run and the check of the schedule both
-// use it.
+// name that SetMaxBytes checked. The eviction step uses it. The check of the
+// schedule calls Writer.diskBytes.
 func (c *capRun) diskBytes() (n int64, ok bool) { return c.w.diskBytes(c.rel) }
 
 // diskBytes returns the bytes of the database file and its WAL on disk. It

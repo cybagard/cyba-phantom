@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cybagard/cyba-phantom/internal/event"
 )
 
 // capRig makes a schedule on a real database, with a cap and a fake run
@@ -38,7 +41,8 @@ var fullSteps = len(runSteps(rollTDel, rollTDel, rollTDel, 7, 30, 90)) + 2
 
 // T-U-31: the files are above the cap at a check. The check starts one cap run
 // of the two cap steps. The rows of the oldest day go, and a later day stays.
-// The mark, the last run day and the last run time do not change.
+// The mark, the last run day and the last run time do not change. The event of
+// the run has 0 for both cutoffs and frees pages, and the file gets smaller.
 func TestTU31CheckAboveTheCapStartsOneCapRun(t *testing.T) {
 	r := newRig(t, 8)
 	capDatasetAt(t, r, rollTDel)
@@ -66,6 +70,78 @@ func TestTU31CheckAboveTheCapStartsOneCapRun(t *testing.T) {
 	if m := metaValue(t, r.db, retentionLastKey); m != mark || s.lastDay != day || s.lastRun != last {
 		t.Fatalf("mark %s, day %s, run time %v after the cap run; want %s, %s, %v", m, s.lastDay, s.lastRun, mark, day, last)
 	}
+	var text string
+	check(t, r.db.QueryRow("SELECT detail FROM event WHERE kind = 'retention'").Scan(&text))
+	d, err := event.ParseDetail(text)
+	check(t, err)
+	if d["cutoff_ip"] != event.Int(0) || d["cutoff_raw"] != event.Int(0) || d["vacuumed"] == event.Int(0) {
+		t.Fatalf("detail %v; want cutoff_ip 0, cutoff_raw 0 and vacuumed above 0", d)
+	}
+	if after := fileSize(filepath.Join(r.state, "events.db")); after >= size {
+		t.Fatalf("file of %d bytes after the cap run, %d before; want smaller", after, size)
+	}
+}
+
+// T-U-31: the cap run settles the WAL before its first eviction call. A test
+// leaves a row in the WAL, and the measure hook reads the size of the WAL file
+// at that call.
+func TestTU31CapRunSettlesTheWALBeforeItsFirstEviction(t *testing.T) {
+	r := newRig(t, 8)
+	size := capFixture(t, r)
+	setMark(t, r.db, rollTDel.Add(-time.Hour))
+	s, f := fakeSchedule(t, r, time.UTC, rollTDel, nil)
+	s.limit = hangBound
+	check(t, s.SetMaxBytes(size/2, "events.db"))
+	wal := filepath.Join(r.state, "events.db-wal")
+	addEvents(t, r.db, "request", 1, rollTDel.UnixMilli()-3600_000, 1, nil, nil)
+	var before, first int64
+	first = -1
+	s.tune = func(cr *capRun) {
+		cr.measure = func(context.Context, *sql.Tx) (int64, error) {
+			if first < 0 {
+				first = fileSize(wal)
+			}
+			return 0, nil
+		}
+	}
+	run := serveWithRun(r)
+	s.run = func(ctx context.Context, steps []retentionStep) error {
+		before = fileSize(wal)
+		return run(ctx, steps)
+	}
+	s.begin(context.Background())
+	f.advance(time.Minute)
+	s.check(context.Background())
+	if before == 0 || first != 0 {
+		t.Fatalf("WAL of %d bytes before the run, %d at the first eviction call; want above 0 and 0", before, first)
+	}
+}
+
+// T-U-31: a reason that a cap run counts after the start of a scheduled run
+// sets no lock. A reason before it does. The reason function of a run that a
+// check started is the one that the test calls.
+func TestTU31LateReasonOfACapRunSetsNoLock(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		clear  bool // a scheduled run starts before the reason
+		locked bool
+	}{{"before the clear", false, true}, {"after the clear", true, false}} {
+		_, s, f, _ := capRig(t, 1, nil)
+		var note func(string)
+		s.tune = func(cr *capRun) {
+			if note == nil { // the first run is the cap run
+				note = cr.unmet
+			}
+		}
+		minutes(s, f, 1) // the cap run
+		if c.clear {
+			minutes(s, f, 1) // the scheduled run
+		}
+		note(reasonKept)
+		if s.capLocked() != c.locked || s.CapUnmet().Kept != 1 {
+			t.Fatalf("%s: lock %v, kept %d; want %v and 1", c.name, s.capLocked(), s.CapUnmet().Kept, c.locked)
+		}
+	}
 }
 
 // T-U-31: below the cap, or at the cap, a check starts no run. One byte below
@@ -90,8 +166,8 @@ func TestTU31CheckAtOrBelowTheCapStartsNoRun(t *testing.T) {
 }
 
 // T-U-31: a scheduled run that is due at the check comes first. It has the cap
-// steps too. The check after it starts a cap run, and the next day gets its own
-// scheduled run.
+// steps too. The check after it starts a cap run. The three checks of one day
+// give one scheduled run and two cap runs.
 func TestTU31ScheduledRunComesBeforeTheCapRun(t *testing.T) {
 	_, s, f, runs := capRig(t, 1, nil)
 	minutes(s, f, 3)
@@ -126,8 +202,8 @@ func TestTU31CapRunThatEndsEarlyStartsAgain(t *testing.T) {
 	const rows = "SELECT count(*) FROM event WHERE kind = 'request'"
 	minutes(s, f, 1)
 	first := count(t, r.db, rows)
-	if calls != 1 || s.EarlyEnds() != 1 || s.capLock.Load() || first >= 3000 {
-		t.Fatalf("%d runs, %d early ends, lock %v, %d rows left; want 1, 1, no lock and fewer than 3000", calls, s.EarlyEnds(), s.capLock.Load(), first)
+	if calls != 1 || s.EarlyEnds() != 1 || s.capLocked() || first >= 3000 {
+		t.Fatalf("%d runs, %d early ends, lock %v, %d rows left; want 1, 1, no lock and fewer than 3000", calls, s.EarlyEnds(), s.capLocked(), first)
 	}
 	minutes(s, f, 1)
 	if second := count(t, r.db, rows); calls != 2 || second >= first {
@@ -159,8 +235,8 @@ func TestTU31EachReasonLocksTheCapRun(t *testing.T) {
 		}
 		s.begin(context.Background())
 		minutes(s, f, 61)
-		if calls != 1 || s.CapUnmet() != c.want || !s.capLock.Load() {
-			t.Fatalf("reason %s: %d runs, counts %+v, lock %v; want 1 run, %+v and a lock", c.reason, calls, s.CapUnmet(), s.capLock.Load(), c.want)
+		if calls != 1 || s.CapUnmet() != c.want || !s.capLocked() {
+			t.Fatalf("reason %s: %d runs, counts %+v, lock %v; want 1 run, %+v and a lock", c.reason, calls, s.CapUnmet(), s.capLocked(), c.want)
 		}
 	}
 }
@@ -183,8 +259,8 @@ func TestTU31CapRunThatCountsAReasonLocksTheCapRun(t *testing.T) {
 	}
 	s.begin(context.Background())
 	minutes(s, f, 1)
-	if s.CapUnmet().Kept != 1 || !s.capLock.Load() {
-		t.Fatalf("counts %+v, lock %v after the cap run; want 1 kept and a lock", s.CapUnmet(), s.capLock.Load())
+	if s.CapUnmet().Kept != 1 || !s.capLocked() {
+		t.Fatalf("counts %+v, lock %v after the cap run; want 1 kept and a lock", s.CapUnmet(), s.capLocked())
 	}
 	minutes(s, f, 60)
 	if fmt.Sprint(got) != "[2]" {

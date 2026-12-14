@@ -61,11 +61,13 @@ type Schedule struct {
 	maxBytes int64  // store.max_bytes; 0 means no cap step
 	dbRel    string // the name that SetMaxBytes checked, relative to the root
 	capLog   atomic.Bool
-	// capLock is set by a cap run that a check started and that counted a
-	// reason. While it is set, a check starts no cap run. The start of a
-	// scheduled run clears it. It is in memory only. The writer goroutine sets
-	// it, so it is atomic.
-	capLock atomic.Bool
+	// capGen counts the starts of scheduled runs. A cap run that a check started
+	// takes the count at its start. When it counts a reason, it sets capLock to
+	// that count plus 1. The lock holds only while capLock is the count plus 1.
+	// So a start of a scheduled run clears it, and a late reason of an older cap
+	// run, from the writer goroutine, sets no lock. Both are atomic and in
+	// memory only. While the lock holds, a check starts no cap run.
+	capGen, capLock atomic.Uint64
 	// The runs that did not meet the cap, for each reason.
 	capKept, capSlow, capStuck, capFaults atomic.Uint64
 	// tune changes the cap state of each run. A test sets it. It is nil in
@@ -244,9 +246,10 @@ func (s *Schedule) readMark(ctx context.Context) time.Time {
 // the last run. Each kind of run counts. The time counts from the start of the
 // schedule when no run has started. A local time that goes back in a DST
 // repeat gives an earlier day, and that day has run. The start of a scheduled
-// run clears the lock of the cap run. With no scheduled run due, check starts a
-// cap run when the files are above the cap (SEC-45): see checkCap. A check
-// starts at most one run. A clock error starts no run.
+// run clears the lock of the cap run, also for a cap run that is still in its
+// last chunk. With no scheduled run due, check starts a cap run when the files
+// are above the cap (SEC-45): see checkCap. A check starts at most one run. A
+// clock error starts no run.
 func (s *Schedule) check(ctx context.Context) {
 	st, now, err := s.read()
 	if err != nil {
@@ -255,7 +258,7 @@ func (s *Schedule) check(ctx context.Context) {
 	}
 	day := retentionDay(st, s.loc)
 	if day > s.lastDay || now-s.lastRun >= catchUp {
-		s.capLock.Store(false)
+		s.capGen.Add(1)
 		s.lastDay = max(s.lastDay, day)
 		s.lastRun = now
 		s.runAt(ctx, st)
@@ -268,9 +271,10 @@ func (s *Schedule) check(ctx context.Context) {
 // above the cap. It reads them as the cap step does. No cap, or a lock from an
 // earlier cap run that did not meet the cap, starts no run. A read that fails
 // starts no run, and it counts nothing. The scheduled run measures the files
-// again and counts the fault, one time for each run.
+// again and counts the fault, one time for each run. Writer.diskBytes does the
+// read.
 func (s *Schedule) checkCap(ctx context.Context, st time.Time) {
-	if s.maxBytes <= 0 || s.capLock.Load() {
+	if s.maxBytes <= 0 || s.capLocked() {
 		return
 	}
 	if n, ok := s.w.diskBytes(s.dbRel); ok && n > s.maxBytes {
@@ -278,11 +282,21 @@ func (s *Schedule) checkCap(ctx context.Context, st time.Time) {
 	}
 }
 
-// capLocked counts a reason of a cap run that a check started. It also sets the
-// lock, so the next check starts no cap run before the next scheduled run.
-func (s *Schedule) capLocked(reason string) {
-	s.capUnmet(reason)
-	s.capLock.Store(true)
+// capLocked tells if the lock of the cap run holds: a cap run of the present
+// count has counted a reason.
+func (s *Schedule) capLocked() bool {
+	return s.capLock.Load() == s.capGen.Load()+1
+}
+
+// lockFor returns the reason function of a cap run that a check started, with
+// the count gen of its start. A reason is counted. It also sets the lock for
+// gen, so the next check starts no cap run before the next scheduled run. If a
+// scheduled run has started since, the lock does not hold.
+func (s *Schedule) lockFor(gen uint64) func(string) {
+	return func(reason string) {
+		s.capUnmet(reason)
+		s.capLock.Store(gen + 1)
+	}
 }
 
 // read gives S and the boot clock time of one check. A writer with a clock
@@ -332,17 +346,18 @@ func (s *Schedule) runAt(stop context.Context, st time.Time) {
 // A cap run has the cap steps only: no mark step and no other step. It has the
 // run limit, the run record and its retention event, and the early-end count of
 // a scheduled run. It sets no mark, and it does not change the last run day or
-// the last run time. A reason that it counts sets the lock of checkCap.
+// the last run time. A reason that it counts sets the lock of checkCap. Its
+// event has 0 for both cutoffs: it has no address step and no raw step.
 func (s *Schedule) runKind(stop context.Context, st time.Time, capOnly bool) {
 	ctx, cancel := context.WithTimeout(stop, s.limit)
 	defer cancel()
 	run := &retentionRun{}
-	run.counts.CutoffIP, _ = retentionCutoff(st, s.ip, 7)
-	run.counts.CutoffRaw, _ = rollupCutoff(st, s.raw)
 	var steps []retentionStep
 	if capOnly {
-		steps = capSteps(run, s.w, s.maxBytes, s.dbRel, st, s.capLocked, s.tune)
+		steps = capSteps(run, s.w, s.maxBytes, s.dbRel, st, s.lockFor(s.capGen.Load()), s.tune)
 	} else {
+		run.counts.CutoffIP, _ = retentionCutoff(st, s.ip, 7)
+		run.counts.CutoffRaw, _ = rollupCutoff(st, s.raw)
 		// A writer with no clock has no clock_jump row of its own process.
 		var known *int64
 		if s.w.clk != nil {
