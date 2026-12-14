@@ -83,8 +83,8 @@ func TestTU31CheckAboveTheCapStartsOneCapRun(t *testing.T) {
 }
 
 // T-U-31: the cap run settles the WAL before its first eviction call. A test
-// leaves a row in the WAL, and the measure hook reads the size of the WAL file
-// at that call.
+// leaves a row in the WAL. The measure hook reads the size of the WAL file at
+// that call.
 func TestTU31CapRunSettlesTheWALBeforeItsFirstEviction(t *testing.T) {
 	r := newRig(t, 8)
 	size := capFixture(t, r)

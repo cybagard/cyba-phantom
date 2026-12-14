@@ -61,12 +61,12 @@ type Schedule struct {
 	maxBytes int64  // store.max_bytes; 0 means no cap step
 	dbRel    string // the name that SetMaxBytes checked, relative to the root
 	capLog   atomic.Bool
-	// capGen counts the starts of scheduled runs. A cap run that a check started
-	// takes the count at its start. When it counts a reason, it sets capLock to
-	// that count plus 1. The lock holds only while capLock is the count plus 1.
-	// So a start of a scheduled run clears it, and a late reason of an older cap
-	// run, from the writer goroutine, sets no lock. Both are atomic and in
-	// memory only. While the lock holds, a check starts no cap run.
+	// capGen counts the starts of scheduled runs. A cap run that a check
+	// started takes the count at its start. A reason sets capLock to that
+	// count plus 1. The lock holds while capLock is capGen plus 1. So a
+	// scheduled run clears it. A late reason of an older cap run sets no lock.
+	// Both are atomic and in memory only. While the lock holds, a check
+	// starts no cap run.
 	capGen, capLock atomic.Uint64
 	// The runs that did not meet the cap, for each reason.
 	capKept, capSlow, capStuck, capFaults atomic.Uint64
@@ -248,8 +248,8 @@ func (s *Schedule) readMark(ctx context.Context) time.Time {
 // repeat gives an earlier day, and that day has run. The start of a scheduled
 // run clears the lock of the cap run, also for a cap run that is still in its
 // last chunk. With no scheduled run due, check starts a cap run when the files
-// are above the cap (SEC-45): see checkCap. A check starts at most one run. A
-// clock error starts no run.
+// are above the cap (SEC-45): see checkCap. A check starts at most one run.
+// A clock error starts no run.
 func (s *Schedule) check(ctx context.Context) {
 	st, now, err := s.read()
 	if err != nil {
@@ -288,8 +288,8 @@ func (s *Schedule) capLocked() bool {
 	return s.capLock.Load() == s.capGen.Load()+1
 }
 
-// lockFor returns the reason function of a cap run that a check started, with
-// the count gen of its start. A reason is counted. It also sets the lock for
+// lockFor returns the reason function of a cap run that a check started. gen
+// is the count at its start. A reason is counted. It also sets the lock for
 // gen, so the next check starts no cap run before the next scheduled run. If a
 // scheduled run has started since, the lock does not hold.
 func (s *Schedule) lockFor(gen uint64) func(string) {
