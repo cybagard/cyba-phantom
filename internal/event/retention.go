@@ -17,8 +17,7 @@ import "errors"
 //     not in Rolled. Both are 0 when the run has no cap.
 //   - CutoffIP and CutoffRaw: the cutoff of the address step and the raw
 //     cutoff of the run, in unix ms. Both are 0 for a run with no address
-//     step and no raw step (the cap run between scheduled runs). Evicted and
-//     Vacuumed are 0 with no cap.
+//     step and no raw step (the cap run between scheduled runs).
 type RetentionCounts struct {
 	IP, Fields, Rolled, Deleted, Evicted, Vacuumed int64
 	CutoffIP, CutoffRaw                            int64

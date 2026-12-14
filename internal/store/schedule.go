@@ -61,8 +61,8 @@ type Schedule struct {
 	maxBytes int64  // store.max_bytes; 0 means no cap step
 	dbRel    string // the name that SetMaxBytes checked, relative to the root
 	capLog   atomic.Bool
-	// capGen counts the starts of scheduled runs. A cap run that a check
-	// started takes the count at its start. A reason sets capLock to that
+	// capGen counts the scheduled runs that check starts. A cap run that a
+	// check started takes the count at its start. A reason sets capLock to that
 	// count plus 1. The lock holds while capLock is capGen plus 1. So a
 	// scheduled run clears it. A late reason of an older cap run sets no lock.
 	// Both are atomic and in memory only. While the lock holds, a check
@@ -246,8 +246,8 @@ func (s *Schedule) readMark(ctx context.Context) time.Time {
 // the last run. Each kind of run counts. The time counts from the start of the
 // schedule when no run has started. A local time that goes back in a DST
 // repeat gives an earlier day, and that day has run. The start of a scheduled
-// run clears the lock of the cap run. A cap run in its last chunk can no longer
-// set it. With no scheduled run due, check starts a cap run when the files are
+// run clears the lock of the cap run. After that start, the last chunk of an
+// older cap run can no longer set it. With no scheduled run due, check starts a cap run when the files are
 // above the cap (SEC-45): see checkCap. A check starts at most one run.
 // A clock error starts no run.
 func (s *Schedule) check(ctx context.Context) {

@@ -271,6 +271,13 @@ func TestTU31CapRunThatCountsAReasonLocksTheCapRun(t *testing.T) {
 	if want := fmt.Sprintf("[2 %d 2]", fullSteps); fmt.Sprint(got) != want || s.CapUnmet().Kept != 3 {
 		t.Fatalf("runs of %v steps, kept %d; want %s and 3", got, s.CapUnmet().Kept, want)
 	}
+	if !s.capLocked() {
+		t.Fatal("no lock after the cap run that follows the scheduled run")
+	}
+	minutes(s, f, 5)
+	if fmt.Sprint(got) != fmt.Sprintf("[2 %d 2]", fullSteps) {
+		t.Fatalf("runs of %v steps after 5 more checks, want no new run", got)
+	}
 }
 
 // T-U-31: with a cap of 0, a check starts no cap run. A test gives the schedule
