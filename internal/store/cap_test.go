@@ -761,6 +761,22 @@ func TestTU31PauseRunEvictsNothingOnAFailedReadOrNoNeed(t *testing.T) {
 	}
 }
 
+// T-U-31: with no cap, a pause run has no step and evicts no row, also when
+// the need is large.
+func TestTU31PauseRunWithNoCapHasNoStep(t *testing.T) {
+	for _, capBytes := range []int64{0, -1} {
+		r, _, _ := pauseRig(t)
+		huge := func() (int64, error) { return 1 << 40, nil }
+		if steps := pauseSteps(nil, r.w, capBytes, "events.db", rollTDel, huge, nil, nil); len(steps) != 0 {
+			t.Fatalf("cap %d: %d steps, want none", capBytes, len(steps))
+		}
+		run, reasons := pauseRunOf(t, r, capBytes, "events.db", huge, nil)
+		if cn := run.counts; cn.Evicted != 0 || cn.Vacuumed != 0 || len(reasons) != 0 || count(t, r.db, requests) != 3000 {
+			t.Errorf("cap %d: counts %+v, reasons %v; want nothing evicted", capBytes, cn, reasons)
+		}
+	}
+}
+
 // capDataset seeds the 100 days before rollTDel. Each day has a session with
 // an address, 100 request rows with a body, and a callback with a body.
 func capDataset(t *testing.T, r *rig) {

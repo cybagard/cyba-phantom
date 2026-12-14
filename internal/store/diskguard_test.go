@@ -170,6 +170,23 @@ func TestTU31BlockNeed(t *testing.T) {
 			t.Errorf("%s: need %d, error %v; want %d, error %v", c.name, got, err, c.want, c.wantErr)
 		}
 	}
+	// A count of blocks of exactly MaxInt64 over unit fits. Build the fields
+	// with big integers: used less the floor of the line is that count.
+	for _, unit := range []uint64{8, 4096} {
+		fit := uint64(math.MaxInt64) / unit
+		total := 8 * fit
+		keep := new(big.Int).Div(new(big.Int).Mul(new(big.Int).SetUint64(total), big.NewInt(pauseTarget)), big.NewInt(100)).Uint64()
+		used := fit + keep
+		b := blockUse{used, total - used, unit}
+		if got, err := b.need(pauseTarget); err != nil || got != int64(fit*unit) {
+			t.Errorf("unit %d, blocks at the limit: need %d, error %v; want %d", unit, got, err, fit*unit)
+		}
+		b.used++
+		b.avail--
+		if _, err := b.need(pauseTarget); err == nil {
+			t.Errorf("unit %d, one block above the limit: no error", unit)
+		}
+	}
 	// Near the limit, the floor is exact: compare with big integers.
 	used, avail := uint64(top-10), uint64(5)
 	total := new(big.Int).Add(new(big.Int).SetUint64(used), new(big.Int).SetUint64(avail))
@@ -210,6 +227,35 @@ func TestTU31RealBlockRead(t *testing.T) {
 	g.dirs[0].Close()
 	if _, err := g.stateNeed(); err == nil {
 		t.Fatal("no error with a closed state directory")
+	}
+}
+
+// T-U-31: the need of the guard is the need of the fields that one read of the
+// state directory gives, at 84 %. It does not use the log directory. A failed
+// read is an error.
+func TestTU31StateNeedUsesTheStateDirectory(t *testing.T) {
+	root, _, _ := newState(t)
+	if err := root.Mkdir("tlog", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	g, err := OpenDiskGuard(root, "tlog")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	var bad error
+	g.fsRead = func(f *os.File) (statfs, error) {
+		if f == g.dirs[1] {
+			return statfs{blocks: 1000, bfree: 500, bavail: 500, unit: 512}, nil
+		}
+		return statfs{blocks: 1000, bfree: 80, bavail: 80, unit: 4096}, bad
+	}
+	if n, err := g.stateNeed(); err != nil || n != 80*4096 {
+		t.Fatalf("need %d, error %v; want %d", n, err, 80*4096)
+	}
+	bad = errors.New("statfs")
+	if _, err := g.stateNeed(); !errors.Is(err, bad) {
+		t.Fatalf("error %v, want the error of the read", err)
 	}
 }
 

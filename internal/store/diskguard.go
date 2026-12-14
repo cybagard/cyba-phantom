@@ -29,12 +29,13 @@ var errNeedRange = errors.New("store: the need of a pause run is out of range")
 type DiskGuard struct {
 	dirs    []*os.File
 	measure func(*os.File) (float64, error) // fdUse; a test sets another
+	fsRead  func(*os.File) (statfs, error)  // fdStatfs; a test sets another
 }
 
 // OpenDiskGuard opens the state directory and the directory tlogDir through
 // root. tlogDir is relative to root. The caller closes the guard with Close.
 func OpenDiskGuard(root *os.Root, tlogDir string) (*DiskGuard, error) {
-	g := &DiskGuard{measure: fdUse}
+	g := &DiskGuard{measure: fdUse, fsRead: fdStatfs}
 	for _, name := range []string{".", tlogDir} {
 		f, err := root.Open(name)
 		if err != nil {
@@ -143,7 +144,7 @@ func (b blockUse) need(percent uint64) (int64, error) {
 // directory. After that, its block use is at most pauseTarget percent. It
 // reads the file system one time, through the descriptor of that directory.
 func (g *DiskGuard) stateNeed() (int64, error) {
-	st, err := fdStatfs(g.dirs[0])
+	st, err := g.fsRead(g.dirs[0])
 	if err != nil {
 		return 0, err
 	}
