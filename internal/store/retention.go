@@ -222,21 +222,38 @@ func (w *Writer) serveRetention(ctx context.Context, tick <-chan time.Time, batc
 	return batch
 }
 
-// runChunks is the body of serveRetention. It turns the automatic checkpoint
-// off. One deferred call sets it to 1 000 again at each end, before the reply.
-// A failed set is a database error. A failed set-back does not replace an
-// earlier error of the run. After each chunk, the run serves what waits and
-// reads the count of page writes (see frames). At passFrames or more, it runs
-// the pass and serves again. Then it checks the end conditions. The pass comes
-// before the check, so a caller that leaves in the pass gets no next chunk. The
-// count restarts at the start of the run, after each pass and after the settle.
-// A failed read or restart of the count is a database error.
+// setInRun sets the flag of the connector of the pool. While it is set, each
+// new connection gets wal_autocheckpoint 0 (see Connect). A pool that has no
+// such connector has no flag, and nothing changes. The order of the flag and
+// the statements is safe, because the pool has one connection (open.go sets
+// SetMaxOpenConns(1)).
+func (w *Writer) setInRun(on bool) {
+	if d, ok := w.db.Driver().(poolDriver); ok {
+		d.c.inRun.Store(on)
+	}
+}
+
+// runChunks is the body of serveRetention. It sets the flag of the connector,
+// then turns the automatic checkpoint off. So each new pool connection in the
+// run also gets wal_autocheckpoint 0. One deferred call clears the flag, then
+// sets 1 000 again, at each end, before the reply. A failed set is a database
+// error. A failed set-back does not replace an earlier error of the run. After
+// each chunk, the run serves what waits and reads the count of page writes (see
+// frames). At passFrames or more, or after a new pool connection, it runs the
+// pass and serves again. Then it checks the end conditions. The pass comes
+// before the check, so a caller that leaves in the pass gets no next chunk.
+// The frame count restarts at the start of the run, after each pass and after
+// the settle. Each restart also records the connection count. A failed read or
+// restart is a database error.
 func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*event.Event, rq retentionRequest, steps []retentionStep) (_ []*event.Event, err error) {
+	w.setInRun(true)
 	if err := w.setAutoCheckpoint(autoCheckpointOff); err != nil {
+		w.setInRun(false)
 		w.stop(err)
 		return batch, err
 	}
 	defer func() {
+		w.setInRun(false)
 		if e := w.setAutoCheckpoint(autoCheckpointOn); e != nil {
 			w.stop(e)
 			if err == nil {
@@ -487,12 +504,30 @@ func (w *Writer) passiveCheckpoint() error {
 	if _, err := w.walCheckpoint(ctx, conn, passiveSQL); err != nil {
 		return err
 	}
-	_, err = w.frames(conn, true)
+	return w.restartFrames(conn)
+}
+
+// newConn tells if the pool opened a connection since the last restart of the
+// frame count. A pool that has no connector has no count: it gives false.
+func (w *Writer) newConn() bool {
+	d, ok := w.db.Driver().(poolDriver)
+	return ok && d.c.opened.Load() != d.c.recorded.Load()
+}
+
+// restartFrames sets the frame count of conn to 0. It records the count of
+// connections that the pool opened, so passDue can find a newer connection.
+func (w *Writer) restartFrames(conn *sql.Conn) error {
+	_, err := w.frames(conn, true)
+	if d, ok := w.db.Driver().(poolDriver); ok {
+		d.c.recorded.Store(d.c.opened.Load())
+	}
 	return err
 }
 
-// passDue tells if the count of page writes since the last pass is passFrames
-// or more. A failed read of the count is a database error.
+// passDue tells if a pass is due. It is due when the count of page writes since
+// the last pass is passFrames or more. It is also due when the pool opened a
+// connection since then. A new connection counts from 0, so the count of the
+// old one is lost. A failed read of the count is a database error.
 func (w *Writer) passDue() (bool, error) {
 	conn, err := w.db.Conn(context.Background())
 	if err != nil {
@@ -503,19 +538,18 @@ func (w *Writer) passDue() (bool, error) {
 	if err == nil && w.frameCheck != nil && w.frameCheck(n) != nil {
 		err = fail(writerName, ruleDatabase)
 	}
-	return n >= passFrames, err
+	return n >= passFrames || w.newConn(), err
 }
 
-// resetFrames sets the frame count of the pool connection to 0. A failed reset
-// is a database error.
+// resetFrames sets the frame count of the pool connection to 0 and records the
+// count of opened connections. A failed reset is a database error.
 func (w *Writer) resetFrames() error {
 	conn, err := w.db.Conn(context.Background())
 	if err != nil {
 		return fail(writerName, ruleDatabase)
 	}
 	defer conn.Close()
-	_, err = w.frames(conn, true)
-	return err
+	return w.restartFrames(conn)
 }
 
 // frames returns the page writes of conn since the last reset. It counts each
