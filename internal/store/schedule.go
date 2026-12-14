@@ -247,9 +247,9 @@ func (s *Schedule) readMark(ctx context.Context) time.Time {
 // schedule when no run has started. A local time that goes back in a DST
 // repeat gives an earlier day, and that day has run. The start of a scheduled
 // run clears the lock of the cap run. After that start, the last chunk of an
-// older cap run can no longer set it. With no scheduled run due, check starts a cap run when the files are
-// above the cap (SEC-45): see checkCap. A check starts at most one run.
-// A clock error starts no run.
+// older cap run can no longer set it. With no scheduled run due, check starts
+// a cap run when the files are above the cap (SEC-45): see checkCap. A check
+// starts at most one run. A clock error starts no run.
 func (s *Schedule) check(ctx context.Context) {
 	st, now, err := s.read()
 	if err != nil {
