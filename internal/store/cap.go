@@ -218,15 +218,30 @@ func withCap(steps []retentionStep, run *retentionRun, w *Writer, capBytes int64
 	if capBytes <= 0 || len(steps) == 0 {
 		return steps
 	}
-	c, last := newCapRun(w, capBytes, rel, now), len(steps)-1
+	last := len(steps) - 1
+	if run != nil {
+		run.capAt = last + 1
+	}
+	return append(steps[:last:last], append(capSteps(nil, w, capBytes, rel, now, unmet, tune), steps[last])...)
+}
+
+// capSteps returns the two cap steps and no other step: the eviction step and
+// the shrink step. A cap run that a check starts has this list, with no mark
+// step. A cap of 0 or less gives no step. The run record tells the runner that
+// the cap steps start at the first step. The other arguments are as in withCap.
+func capSteps(run *retentionRun, w *Writer, capBytes int64, rel string, now time.Time, unmet func(string), tune func(*capRun)) []retentionStep {
+	if capBytes <= 0 {
+		return nil
+	}
+	c := newCapRun(w, capBytes, rel, now)
 	c.unmet = unmet
 	if tune != nil {
 		tune(c)
 	}
 	if run != nil {
-		run.capAt = last + 1
+		run.capAt = 1
 	}
-	return append(steps[:last:last], c.evict, c.shrink, steps[last])
+	return []retentionStep{c.evict, c.shrink}
 }
 
 // dayCut returns the tDel of a step for days = 1, so its cutoff is end.
@@ -407,14 +422,19 @@ func pages(ctx context.Context, tx *sql.Tx) (count, free, size int64, err error)
 	return count, free, size, nil
 }
 
+// diskBytes returns the bytes of the database file and its WAL on disk, for the
+// name that SetMaxBytes checked. The eviction step uses it. The check of the
+// schedule calls Writer.diskBytes.
+func (c *capRun) diskBytes() (n int64, ok bool) { return c.w.diskBytes(c.rel) }
+
 // diskBytes returns the bytes of the database file and its WAL on disk. It
-// reads them with Lstat through the state root, on the name that SetMaxBytes
-// checked. It opens no file. With a bare name, it resolves no path. A missing
-// WAL has 0 bytes. Any other Lstat error gives ok false. So does a result that
-// is not a regular file. This is the cap fault.
-func (c *capRun) diskBytes() (n int64, ok bool) {
-	for i, name := range []string{c.rel, c.rel + "-wal"} {
-		fi, err := c.w.rec.State.Lstat(name)
+// reads them with Lstat through the state root, on the name rel. It opens no
+// file. With a bare name, it resolves no path. A missing WAL has 0 bytes. Any
+// other Lstat error gives ok false. So does a result that is not a regular
+// file. This is the cap fault.
+func (w *Writer) diskBytes(rel string) (n int64, ok bool) {
+	for i, name := range []string{rel, rel + "-wal"} {
+		fi, err := w.rec.State.Lstat(name)
 		if i == 1 && errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
