@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math"
@@ -80,7 +81,8 @@ func TestTU26RunMovesNoPageInACommit(t *testing.T) {
 
 // T-U-26: after each end of a run, wal_autocheckpoint is 1 000. The ends are
 // the checkpoint, a ctx that ends, a caller that left, a closed queue, and a
-// chunk error. The reply comes after the set-back.
+// chunk error. The reply comes after the set-back. A new connection after the
+// end also gets 1 000.
 func TestTU26EachEndOfARunSetsTheAutoCheckpointBack(t *testing.T) {
 	boom := errors.New("refused")
 	cases := []struct {
@@ -98,8 +100,10 @@ func TestTU26EachEndOfARunSetsTheAutoCheckpointBack(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			var r *rig
 			var cancel context.CancelFunc
+			var connects atomic.Int32
 			gone, calls := make(chan struct{}), 0
 			all := deleteRange(seedTS, math.MaxInt64)
+			setHook(t, &onConnect, func() { connects.Add(1) })
 			r = retentionRig(t, 3000, func(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
 				if calls++; calls == 2 && c.trigger != nil {
 					if err := c.trigger(cancel, gone, r.q); err != nil {
@@ -120,6 +124,13 @@ func TestTU26EachEndOfARunSetsTheAutoCheckpointBack(t *testing.T) {
 			}
 			if v := r.autoCheckpoint(); v != 1000 {
 				t.Fatalf("wal_autocheckpoint is %d after the end, want 1000", v)
+			}
+			// A new connection after the end gets the default. So the flag of
+			// the run is clear.
+			n := connects.Load()
+			r.reconnect()
+			if v := r.autoCheckpoint(); v != 1000 || connects.Load() == n {
+				t.Fatalf("wal_autocheckpoint is %d on a new connection (%d opened), want 1000 and 1", v, connects.Load()-n)
 			}
 		})
 	}
@@ -163,6 +174,263 @@ func TestTU26FailedPragmaOfARunStopsTheWriter(t *testing.T) {
 			}
 		})
 	}
+}
+
+// reconnect drops the connection of the pool. The next use opens a new one.
+func (r *rig) reconnect() {
+	r.t.Helper()
+	c, err := r.db.Conn(context.Background())
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	c.Raw(func(any) error { return driver.ErrBadConn })
+	c.Close()
+}
+
+// interruptLimit is the deadline of the pool read that the driver interrupts.
+const interruptLimit = 50 * time.Millisecond
+
+// interruptedRead runs a pool read that has no end of its own, with a deadline
+// of limit. The deadline has not passed before the driver starts the statement,
+// so the driver interrupts the running statement. The call returns the time of
+// the read and its error.
+func interruptedRead(db *sql.DB, limit time.Duration) (time.Duration, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	var n int
+	begin := time.Now()
+	err := db.QueryRowContext(ctx, `WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 1000000000000)
+		SELECT count(*) FROM c`).Scan(&n)
+	return time.Since(begin), err
+}
+
+// interrupt is the record of a run in which a pool read is interrupted.
+type interrupt struct {
+	connects atomic.Int32 // the connections that the pool opened
+	before   int32        // connects before the read
+	took     time.Duration
+	err      error
+	reads    int
+	inside   []int // wal_autocheckpoint in each chunk
+	addErr   error
+	// afterRead runs on the writer goroutine, right after the read.
+	afterRead func()
+}
+
+// interruptRig makes a traced run of 3 chunks. After the first chunk, the
+// writer has a batch. The disk hook runs before that batch, when the writer
+// holds no connection. It makes the interrupted pool read once. The pool then
+// opens a new connection for the batch. The first chunk has more than 1 000
+// frames, so a COMMIT with the default setting moves pages.
+func interruptRig(t *testing.T) (*rig, *holdTrace, *interrupt) {
+	t.Helper()
+	var r *rig
+	in := new(interrupt)
+	step := onCall(deleteRange(seedTS, math.MaxInt64), func(i int, tx *sql.Tx) {
+		var v int
+		if err := tx.QueryRow("PRAGMA wal_autocheckpoint").Scan(&v); err != nil {
+			t.Error(err)
+		}
+		in.inside = append(in.inside, v)
+		if i == 0 {
+			in.addErr = r.tryAdd(event.KindRequest, 1)
+		}
+	})
+	r, tr := tracedRig(t, 3000, heavy(step, frameKiB))
+	setHook(t, &onConnect, func() { in.connects.Add(1) })
+	r.w.disk = func() (float64, error) {
+		if in.reads++; in.reads == 1 {
+			in.before = in.connects.Load()
+			in.took, in.err = interruptedRead(r.db, interruptLimit)
+			if in.afterRead != nil {
+				in.afterRead()
+			}
+		}
+		return 0, nil
+	}
+	return r, tr, in
+}
+
+// T-U-26: the driver interrupts a pool read inside its statement. The pool then
+// opens a new connection in the run. It has wal_autocheckpoint 0. No chunk
+// COMMIT and no batch COMMIT moves nBackfill. This includes the batch right
+// after the new connection.
+func TestTU26ReconnectAfterAnInterruptedReadKeepsTheCheckpointOff(t *testing.T) {
+	r, tr, in := interruptRig(t)
+	if err := r.retain(); err != nil || in.addErr != nil {
+		t.Fatal(err, in.addErr)
+	}
+	tr.finish()
+	if opened := in.connects.Load() - in.before; in.reads == 0 || opened < 1 {
+		t.Fatalf("%d reads, %d connections opened after the read: no reconnect", in.reads, opened)
+	}
+	if in.err == nil || in.took < interruptLimit {
+		t.Fatalf("the read took %v with error %v, want an error after at least %v", in.took, in.err, interruptLimit)
+	}
+	chunk, batch := tr.pages[kindChunk], tr.pages[kindBatch]
+	if chunk.n < 2 || batch.n < 1 || chunk.moved != 0 || batch.moved != 0 {
+		t.Fatalf("chunk COMMITs %+v, batch COMMITs %+v", chunk, batch)
+	}
+	for _, v := range in.inside {
+		if v != 0 {
+			t.Fatalf("wal_autocheckpoint %v inside the chunks, want 0 in each", in.inside)
+		}
+	}
+}
+
+// T-U-26: a failed pragma on a new connection in a run is a database error.
+// The new connection comes from an interrupted read. The next use of the pool
+// by the writer gets the error and stops the writer. The run ends with that
+// error. After the run, the flag is clear: a new connection runs no pragma.
+func TestTU26FailedPragmaOnANewConnectionStopsTheWriter(t *testing.T) {
+	r, _, in := interruptRig(t)
+	var armed atomic.Bool
+	hits := 0
+	setHook(t, &beforeRunPragma, func() error {
+		hits++
+		if armed.Load() {
+			return errors.New("refused")
+		}
+		return nil
+	})
+	in.afterRead = func() { armed.Store(true) }
+	err := r.retain()
+	wantRule(t, err, writerName, ruleDatabase)
+	wantRule(t, r.w.Err(), writerName, ruleDatabase)
+	inRun, opened := hits, in.connects.Load()
+	r.reconnect()
+	v := r.autoCheckpoint()
+	if r.w.Healthy() || in.reads == 0 || in.err == nil || v != 1000 || in.connects.Load() == opened || hits != inRun {
+		t.Fatalf("healthy %v, %d reads, read error %v, wal_autocheckpoint %d, %d pragma calls (%d in the run), %d connections opened after the run",
+			r.w.Healthy(), in.reads, in.err, v, hits, inRun, in.connects.Load()-opened)
+	}
+}
+
+// T-U-26: the run sets the flag before the set to 0, and clears it before the
+// set-back. With the other order, a new connection between the two statements
+// gets the wrong value. The flag is clear before and after the run.
+func TestTU26FlagIsSetBeforeTheSetToZeroAndClearBeforeTheSetBack(t *testing.T) {
+	r := retentionRig(t, 3000, deleteRange(seedTS, math.MaxInt64))
+	flag := func() bool { return r.w.db.Driver().(poolDriver).c.inRun.Load() }
+	seen := map[string]bool{}
+	r.w.beforePragma = func(s string) error {
+		if s == autoCheckpointOff || s == autoCheckpointOn {
+			seen[s] = flag()
+		}
+		return nil
+	}
+	before := flag()
+	if err := r.retain(); err != nil {
+		t.Fatal(err)
+	}
+	if on, ok := seen[autoCheckpointOff]; before || flag() || !on || !ok {
+		t.Fatalf("flag before the run %v, at the set to 0 %v, after the run %v", before, seen, flag())
+	}
+	if on, ok := seen[autoCheckpointOn]; on || !ok {
+		t.Fatalf("flag at the set-back %v, want clear", seen)
+	}
+}
+
+// T-U-26: a writer on a pool that sql.Open made has no flag to set. The call
+// does nothing and does not panic.
+func TestTU26PlainPoolHasNoFlag(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "plain.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	w := &Writer{db: db}
+	w.setInRun(true)
+	w.setInRun(false)
+	if w.newConn() {
+		t.Fatal("a pool with no connector has a count of connections")
+	}
+}
+
+// reconnectStats is the result of a run with a second idle connection open.
+type reconnectStats struct {
+	chunks, reconnects, passes int
+	maxWAL                     int64
+	chunkMoved, batchMoved     int
+}
+
+// reconnectRun makes a run of 20 chunks or more, of about 300 frames each. A
+// second idle connection is open. With reconnect, the pool drops its connection
+// before each batch. It samples the WAL file size at each batch and each pass.
+func reconnectRun(t *testing.T, reconnect bool) reconnectStats {
+	t.Helper()
+	var r *rig
+	var st reconnectStats
+	var addErr error
+	step := onCall(deleteRange(seedTS, math.MaxInt64), func(i int, _ *sql.Tx) {
+		st.chunks++
+		if addErr == nil {
+			addErr = r.tryAdd(event.KindRequest, int64(i))
+		}
+	})
+	r, tr := tracedRig(t, 30_000, heavy(step, 1200))
+	wal := func() {
+		if fi, err := os.Stat(filepath.Join(r.state, "events.db-wal")); err == nil && fi.Size() > st.maxWAL {
+			st.maxWAL = fi.Size()
+		}
+	}
+	trace := r.w.beforePragma
+	r.w.beforePragma = func(s string) error {
+		if s == passiveSQL {
+			wal()
+		}
+		return trace(s)
+	}
+	other, err := sql.Open("sqlite", filepath.Join(r.state, "events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := other.QueryRow("SELECT count(*) FROM meta").Scan(new(int)); err != nil {
+		t.Fatal(err)
+	}
+	r.w.disk = func() (float64, error) {
+		wal()
+		if reconnect {
+			st.reconnects++
+			r.reconnect()
+		}
+		return 0, nil
+	}
+	if err := r.retain(); err != nil || addErr != nil {
+		t.Fatal(err, addErr)
+	}
+	tr.finish()
+	st.passes = tr.pages[kindPass].n
+	st.chunkMoved, st.batchMoved = tr.pages[kindChunk].moved, tr.pages[kindBatch].moved
+	return st
+}
+
+// T-U-26: the page write count belongs to one connection, so a new connection
+// restarts it at 0. A run that reconnects before each batch, with a second idle
+// connection open, still runs a pass after each reconnect. No chunk COMMIT and
+// no batch COMMIT moves nBackfill. The WAL stays below 2 passFrames frames plus
+// one chunk. A run with no reconnect runs a pass only at the frame line.
+func TestTU26ReconnectInEachChunkStillRunsThePass(t *testing.T) {
+	const frame = 4096 + 24
+	const chunk = 1300 * 1024
+	limit := int64(2*passFrames*frame + chunk)
+	t.Run("reconnect before each batch", func(t *testing.T) {
+		st := reconnectRun(t, true)
+		t.Logf("%+v, limit %d", st, limit)
+		if st.chunks < 20 || st.reconnects < 20 || st.passes < st.reconnects {
+			t.Fatalf("%+v: want at least 20 chunks and 1 pass after each reconnect", st)
+		}
+		if st.chunkMoved != 0 || st.batchMoved != 0 || st.maxWAL >= limit {
+			t.Fatalf("%+v: want no page moved in a COMMIT and a WAL below %d bytes", st, limit)
+		}
+	})
+	t.Run("no reconnect", func(t *testing.T) {
+		st := reconnectRun(t, false)
+		if st.chunks < 20 || st.passes == 0 || st.passes >= st.chunks/2 {
+			t.Fatalf("%+v: want a pass only at the frame line", st)
+		}
+	})
 }
 
 // T-U-26: a reader on a second connection holds a snapshot for 101 chunks. The
