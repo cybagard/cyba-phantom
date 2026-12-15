@@ -104,7 +104,7 @@ const mainFileSQL = "SELECT file FROM pragma_database_list WHERE name = 'main'"
 // that the path of rel is the main file in the database list of SQLite. If not,
 // it returns an error and sets nothing. Call it before Run starts. Call
 // SetDiskGuard before it. If not, the guard has no descriptor of that
-// directory, so a name with a directory part gets no pause run.
+// directory. Then a name with a directory part gets no pause run.
 func (s *Schedule) SetMaxBytes(n int64, rel string) error {
 	if n <= 0 {
 		s.maxBytes, s.dbRel = 0, ""
