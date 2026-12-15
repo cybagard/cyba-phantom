@@ -258,7 +258,8 @@ func TestTU31PauseRunEndsThePauseAndTheWriterWritesAgain(t *testing.T) {
 	use := 0.92 // the pause holds during the run: the event is dropped
 	r.w.disk = func() (float64, error) { return use, nil }
 	setMark(t, r.db, rollTDel.Add(-time.Hour))
-	s, f := fakeSchedule(t, r, time.UTC, rollTDel, nil)
+	var out bytes.Buffer
+	s, f := fakeSchedule(t, r, time.UTC, rollTDel, slog.New(slog.NewTextHandler(&out, nil)))
 	s.limit = hangBound
 	check(t, s.SetMaxBytes(db*11/10, "events.db"))
 	runs, run := 0, serveWithRun(r)
@@ -270,6 +271,9 @@ func TestTU31PauseRunEndsThePauseAndTheWriterWritesAgain(t *testing.T) {
 	minutes(s, f, 1)
 	if left := count(t, r.db, requests); runs != 1 || left >= 3000 || retentionRows(t, r) != 0 || r.w.Stats().Dropped != (Drops{Evidence: 1}) || !r.w.Healthy() {
 		t.Fatalf("%d runs, %d rows left, %d retention rows, drops %+v, healthy %v", runs, left, retentionRows(t, r), r.w.Stats().Dropped, r.w.Healthy())
+	}
+	if n := r.w.DiskCheckErrors(); n != 0 || strings.Contains(out.String(), "retention cannot read the disk use") {
+		t.Fatalf("%d disk check errors, log %q; want 0 and no fault line", n, out.String())
 	}
 	if fake.block().use() >= resumeAt {
 		t.Fatalf("the use is %v after the run", fake.block().use())
@@ -322,6 +326,47 @@ func TestTU31PauseRunCountsNoCapReasonAndSetsNoLock(t *testing.T) {
 	}
 	if n := r.w.DiskCheckErrors(); n != 1 || strings.Contains(out.String(), "retention cap not applied") || strings.Count(out.String(), "retention cannot read the disk use") != 1 {
 		t.Fatalf("%d disk check errors, log %q; want 1 and its own line only", n, out.String())
+	}
+}
+
+// T-U-31: a need that is out of range is no disk fault. The read of the block
+// use in the trigger works. In the run it gives a unit of 0, so the need gives
+// errNeedRange. The run evicts nothing. It adds nothing to the disk check
+// errors and writes no fault line.
+func TestTU31PauseRunWithANeedOutOfRangeCountsNoFault(t *testing.T) {
+	r, db, fake := pauseRig(t)
+	check(t, r.root.Mkdir("tlog", 0o700))
+	g, err := OpenDiskGuard(r.root, "tlog")
+	check(t, err)
+	defer g.Close()
+	reads := 0
+	g.fsRead = func(*os.File) (statfs, error) {
+		b := fake.block()
+		unit := b.unit
+		if reads++; reads > 1 { // the read of the trigger is the first
+			unit = 0
+		}
+		return statfs{blocks: b.used + b.avail, bfree: b.avail, bavail: b.avail, unit: unit}, nil
+	}
+	r.w.SetDiskGuard(g)
+	r.w.disk = func() (float64, error) { return 0.92, nil }
+	setMark(t, r.db, rollTDel.Add(-time.Hour))
+	var out bytes.Buffer
+	s, f := fakeSchedule(t, r, time.UTC, rollTDel, slog.New(slog.NewTextHandler(&out, nil)))
+	s.limit = hangBound
+	check(t, s.SetMaxBytes(db*11/10, "events.db"))
+	s.run = serveWithRun(r)
+	s.begin(context.Background())
+	r.w.diskPaused()
+	minutes(s, f, 5)
+	if reads < 2 {
+		t.Fatalf("%d reads, want the trigger read and the need read", reads)
+	}
+	if left := count(t, r.db, requests); left != 3000 {
+		t.Fatalf("%d rows left, want 3000", left)
+	}
+	if n := r.w.DiskCheckErrors(); n != 0 || strings.Contains(out.String(), "retention cannot read the disk use") {
+		t.Fatalf("%d disk check errors, log %q; want 0 and no fault line", n, out.String())
 	}
 }
 
