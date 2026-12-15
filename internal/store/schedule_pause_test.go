@@ -53,8 +53,8 @@ func newPauseTrig(t *testing.T, capBytes int64) *pauseTrig {
 	return newPauseTrigAt(t, capBytes, "events.db", true)
 }
 
-// newPauseTrigAt puts the database at the name rel. It calls SetDiskGuard
-// before SetMaxBytes, as the start of the process does, when guardFirst is true.
+// newPauseTrigAt puts the database at the name rel. With guardFirst it calls
+// SetDiskGuard before SetMaxBytes, as the start of the process does.
 func newPauseTrigAt(t *testing.T, capBytes int64, rel string, guardFirst bool) *pauseTrig {
 	t.Helper()
 	r := newRigAt(t, rel)
@@ -74,7 +74,8 @@ func newPauseTrigAt(t *testing.T, capBytes int64, rel string, guardFirst bool) *
 		check(t, p.s.SetMaxBytes(capBytes, rel))
 		r.w.SetDiskGuard(g)
 	}
-	r.w.disk = func() (float64, error) { return p.use, nil } // after SetDiskGuard
+	// SetDiskGuard sets disk, so this goes after it.
+	r.w.disk = func() (float64, error) { return p.use, nil }
 	kind := ""
 	p.s.tune = func(c *capRun) {
 		if kind = "cap"; c.need != nil {
@@ -159,9 +160,9 @@ func TestTU31EachPauseThatStaysGetsOneLine(t *testing.T) {
 	}
 }
 
-// T-U-31: SetMaxBytes opens the directory of the database file in the guard,
-// with the order of the start of the process: guard first. A pause run starts
-// at the use of that directory, and not at the use of the state directory.
+// T-U-31: SetMaxBytes opens the directory of the database file in the guard.
+// The guard comes first, as at the start of the process. A pause run starts at
+// the use of that directory, and not at the use of the state directory.
 func TestTU31SetMaxBytesWiresTheDirectoryOfTheDatabaseFile(t *testing.T) {
 	p := newPauseTrigAt(t, 1<<40, "sub/events.db", true)
 	state, db := p.g.dirs[0], p.g.dbFS()
@@ -205,9 +206,9 @@ func TestTU31SetMaxBytesBeforeTheGuardStartsNoPauseRun(t *testing.T) {
 }
 
 // T-U-11: a directory of the database file that does not open is an error of
-// SetMaxBytes. It sets no cap. No real input makes the open of the directory
-// fail after the Lstat passes, as the user can read it, so the guard has a
-// test hook, openDir.
+// SetMaxBytes. It sets no cap. No real input makes the open fail after the
+// Lstat passes: a root user opens any directory. So the test uses the hook
+// openDir of the guard.
 func TestTU11SetMaxBytesRefusesADirectoryThatDoesNotOpen(t *testing.T) {
 	p := newPauseTrigAt(t, 1<<40, "sub/events.db", true)
 	check(t, p.s.SetMaxBytes(0, ""))

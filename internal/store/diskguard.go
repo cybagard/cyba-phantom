@@ -32,10 +32,11 @@ var errNeedRange = errors.New("store: the need of a pause run is out of range")
 // called before the schedule runs.
 type DiskGuard struct {
 	dirs    []*os.File
-	dbDir   *os.File                                 // nil: use dirs[0]
-	measure func(*os.File) (float64, error)          // fdUse; a test sets another
-	fsRead  func(*os.File) (statfs, error)           // fdStatfs; a test sets another
-	openDir func(*os.Root, string) (*os.File, error) // (*os.Root).Open; a test sets another
+	dbDir   *os.File                        // nil: use dirs[0]
+	measure func(*os.File) (float64, error) // fdUse; a test sets another
+	fsRead  func(*os.File) (statfs, error)  // fdStatfs; a test sets another
+	// openDir opens a directory of the root. A test sets another.
+	openDir func(*os.Root, string) (*os.File, error)
 }
 
 // OpenDiskGuard opens the state directory and the directory tlogDir through
