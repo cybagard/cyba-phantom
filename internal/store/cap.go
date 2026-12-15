@@ -87,6 +87,9 @@ type capSource struct {
 // capRun is the state of the cap steps in one run (ADR-040). The schedule
 // makes one for each run, so no state stays between runs.
 //
+// A cap run has the target of 90 % of the cap. A pause run (see pauseSteps)
+// has its own target, from the need of the file system.
+//
 // The trigger measure is the bytes of the database file and the WAL on disk.
 // The loop measure is the live pages: pages in use, with no free page. A delete
 // moves pages to the freelist, and the file does not shrink until the shrink
@@ -130,7 +133,16 @@ type capRun struct {
 
 	// measure replaces the live pages. A test sets it; nil in production.
 	measure func(ctx context.Context, tx *sql.Tx) (int64, error)
+
+	// need is set for a pause run (SEC-45). It gives the bytes to free in the
+	// file system. The run then has its own target, and it runs tiers 1 and 2
+	// only. It uses the configured cap only for its floor, half of the cap. It
+	// is nil in a cap run.
+	need func() (int64, error)
 }
+
+// evidenceTier is the index of the tier that holds the evidence rows.
+const evidenceTier = 2
 
 // newCapRun makes the cap state for a cap of limit bytes. rel is the name that
 // SetMaxBytes checked, relative to the state root. now is the time of the run.
@@ -233,7 +245,29 @@ func capSteps(run *retentionRun, w *Writer, capBytes int64, rel string, now time
 	if capBytes <= 0 {
 		return nil
 	}
+	return newCapRun(w, capBytes, rel, now).steps(run, unmet, tune)
+}
+
+// pauseSteps returns the two steps of a pause run (SEC-45): the eviction step
+// and the shrink step, as capSteps does. The target is not the configured cap.
+// On its first call, the eviction step reads the bytes of the database file
+// and calls need. need gives the bytes to free in the file system. The target
+// is the file bytes less that need, but at least half of capBytes. The run
+// uses tiers 1 and 2 only. It evicts also when the file is below capBytes. A
+// failed read counts the reason fault and evicts nothing. A need of 0 or less
+// evicts nothing. A cap of 0 or less gives no step. The other arguments are as
+// in withCap.
+func pauseSteps(run *retentionRun, w *Writer, capBytes int64, rel string, now time.Time, need func() (int64, error), unmet func(string), tune func(*capRun)) []retentionStep {
+	if capBytes <= 0 {
+		return nil
+	}
 	c := newCapRun(w, capBytes, rel, now)
+	c.need = need
+	return c.steps(run, unmet, tune)
+}
+
+// steps sets the run record, unmet and tune on c, and returns its two steps.
+func (c *capRun) steps(run *retentionRun, unmet func(string), tune func(*capRun)) []retentionStep {
 	c.unmet = unmet
 	if tune != nil {
 		tune(c)
@@ -242,6 +276,26 @@ func capSteps(run *retentionRun, w *Writer, capBytes int64, rel string, now time
 		run.capAt = 1
 	}
 	return []retentionStep{c.evict, c.shrink}
+}
+
+// beginPause sets the target of a pause run. It reads the file bytes and the
+// need one time. A failed read counts the reason fault and ends the run. The
+// run has work when the target is below the file bytes.
+func (c *capRun) beginPause() {
+	size, err := c.w.fileBytes(c.rel)
+	var need int64
+	if err == nil {
+		need, err = c.need()
+	}
+	if err != nil {
+		c.note(reasonFault)
+		c.done = true
+		return
+	}
+	if need > 0 {
+		c.target = max(size-need, c.limit/2)
+		c.over = c.target < size
+	}
 }
 
 // dayCut returns the tDel of a step for days = 1, so its cutoff is end.
@@ -433,17 +487,31 @@ func (c *capRun) diskBytes() (n int64, ok bool) { return c.w.diskBytes(c.rel) }
 // other Lstat error gives ok false. So does a result that is not a regular
 // file. This is the cap fault.
 func (w *Writer) diskBytes(rel string) (n int64, ok bool) {
-	for i, name := range []string{rel, rel + "-wal"} {
-		fi, err := w.rec.State.Lstat(name)
-		if i == 1 && errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil || !fi.Mode().IsRegular() {
-			return 0, false
-		}
-		n += fi.Size()
+	n, err := w.fileBytes(rel)
+	if err != nil {
+		return 0, false
 	}
-	return n, true
+	wal, err := w.fileBytes(rel + "-wal")
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return 0, false
+	}
+	return n + wal, true
+}
+
+// errNotRegular is the error of a name that is not a regular file.
+var errNotRegular = errors.New("store: not a regular file")
+
+// fileBytes returns the size of the file name, with Lstat through the state
+// root. A result that is not a regular file gives errNotRegular.
+func (w *Writer) fileBytes(name string) (int64, error) {
+	fi, err := w.rec.State.Lstat(name)
+	if err != nil {
+		return 0, err
+	}
+	if !fi.Mode().IsRegular() {
+		return 0, errNotRegular
+	}
+	return fi.Size(), nil
 }
 
 // live returns the bytes of the pages in use.
@@ -456,24 +524,27 @@ func (c *capRun) live(ctx context.Context, tx *sql.Tx) (int64, error) {
 }
 
 // evict is the eviction step. On its first call it tests if the disk bytes are
-// above the cap. If so, each call evicts rows of one source and one UTC day.
-// This goes on until the live bytes are at most 90 % of the cap. A call starts
-// at tier 1. Thus a row stored between two chunks goes before any row of a
-// later tier. A call returns the limit while it can have work left. Before the
-// read of the kept bytes, it checks the chunk time. Less than keptLimit plus
-// keptStopMargin of the chunk budget can be left. Then it returns the limit,
-// and the read waits for the next chunk. This happens one time at most in a
-// run.
+// above the cap. A pause run sets its target instead (see beginPause). If the
+// run has work, each call evicts rows of one source and one UTC day. The calls
+// continue until the live bytes are at most the target. A pause run stops after
+// tier 2 and never reads the kept bytes. A call starts at tier 1. Thus a row
+// stored between two chunks goes before any row of a later tier. A call
+// returns the limit while it can have work left. Before the read of the kept
+// bytes, it checks the chunk time. Less than keptLimit plus keptStopMargin of
+// the chunk budget can be left. Then it returns the limit, and the read waits
+// for the next chunk. This happens one time at most in a run.
 func (c *capRun) evict(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
 	if !c.begun {
 		c.begun = true
-		n, ok := c.diskBytes()
-		if !ok {
+		if c.need != nil {
+			c.beginPause()
+		} else if n, ok := c.diskBytes(); !ok {
 			c.note(reasonFault)
 			c.done = true
 			return 0, nil
+		} else {
+			c.over = n > c.limit
 		}
-		c.over = n > c.limit
 	}
 	if !c.over || c.done {
 		return 0, nil
@@ -498,8 +569,12 @@ func (c *capRun) evict(ctx context.Context, tx *sql.Tx, limit int) (int, error) 
 		c.done = true
 		return 0, nil
 	}
-	for i, tier := range c.tiers {
-		if i == len(c.tiers)-1 {
+	tiers := c.tiers
+	if c.need != nil {
+		tiers = tiers[:evidenceTier]
+	}
+	for i, tier := range tiers {
+		if i == evidenceTier {
 			if c.lateStart(ctx) {
 				// The read would pass the chunk budget. A new chunk reads it.
 				c.deferred = true
@@ -629,9 +704,11 @@ func nextShrink(n int, took time.Duration) int {
 }
 
 // shrink frees pages with one statement for each chunk, after the eviction. It
-// stops when the file is at most 90 % of the cap or no free page is left. It
-// does nothing when the disk bytes were not above the cap. It counts the freed
-// pages. The pages of a statement come from the last one: see nextShrink.
+// stops when the file is at most the target or no free page is left. It does
+// nothing when the run has no work. The run has no work when the disk bytes
+// were not above the cap. A pause run also has no work when its file is not
+// above its target. It counts the freed pages.
+// The pages of a statement come from the last one: see nextShrink.
 func (c *capRun) shrink(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
 	if !c.over {
 		return 0, nil

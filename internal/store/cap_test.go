@@ -598,6 +598,217 @@ func TestTU11CapStepsRunBeforeTheMarkStep(t *testing.T) {
 	}
 }
 
+// pauseFake is a fake block read. Its used bytes are other bytes and the size
+// of the database file, read at each call. So the use falls when the file
+// shrinks.
+type pauseFake struct {
+	path         string
+	other, total int64
+}
+
+func (f pauseFake) block() blockUse {
+	used := f.other + fileSize(f.path)
+	return blockUse{uint64(used), uint64(f.total - used), 1}
+}
+
+func (f pauseFake) need() (int64, error) { return f.block().need(pauseTarget) }
+
+// requests counts the request rows. pauseRig seeds 3 000.
+const requests = "SELECT count(*) FROM event WHERE kind = 'request'"
+
+// pauseRig seeds 10 days of tier 1 and tier 2 rows. Each day has 300 request
+// rows with a body, a session and a mint row. It returns the bytes of the
+// database file and a fake read at 92 % use.
+func pauseRig(t *testing.T) (*rig, int64, pauseFake) {
+	t.Helper()
+	r := newRig(t, 100)
+	for d := 1; d <= 10; d++ {
+		mustExec(t, r.db, `WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i < 299)
+			INSERT INTO event (ts, kind, vhost, body_prefix) SELECT ?1 + i, 'request', 'v', randomblob(300) FROM n`, capDay(d))
+		mustExec(t, r.db, "INSERT INTO session (id, first_seen, last_seen, ip_hmac, band) VALUES (?, 0, ?, 'h', 'human')", fmt.Sprint("s", d), capDay(d))
+		addMint(t, r.db, "01", capDay(d), int64(d))
+	}
+	db := truncated(t, r)
+	return r, db, pauseFake{filepath.Join(r.state, "events.db"), db, 2 * db * 100 / 92}
+}
+
+// pauseRunOf runs the pause steps through the writer, with a run record. It
+// returns the record and the reasons that the run counted.
+func pauseRunOf(t *testing.T, r *rig, capBytes int64, rel string, need func() (int64, error), tune func(*capRun)) (*retentionRun, []string) {
+	t.Helper()
+	run := &retentionRun{}
+	var reasons []string
+	steps := pauseSteps(run, r.w, capBytes, rel, rollTDel, need, func(s string) { reasons = append(reasons, s) }, tune)
+	ctx, cancel := context.WithTimeout(withRun(context.Background(), run), hangBound)
+	defer cancel()
+	check(t, serveWithRun(r)(ctx, steps))
+	return run, reasons
+}
+
+// T-U-31: the use is 92 % and the need is N bytes. After the run, the live
+// bytes and the file are at DB - N, or a day of rows below. The use is then
+// below 85 %. The cap is above the file, so the configured cap would evict
+// nothing. Its floor is below DB - 2N. The newest day stays.
+// In the second run, a reader holds a large WAL. The target comes from the
+// bytes of the database file, with no WAL. While the reader holds the WAL, the
+// target and the live bytes are at most DB - N. The file does not shrink then.
+// After the reader ends and a checkpoint runs, the file is at most DB - N.
+func TestTU31PauseRunFreesTheNeed(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		r, db, fake := pauseRig(t)
+		var release func()
+		if held {
+			rdb := mustOpen(t, r.root, "events.db")
+			defer rdb.Close()
+			conn, err := rdb.Conn(context.Background())
+			check(t, err)
+			defer conn.Close()
+			_, err = conn.ExecContext(context.Background(), "BEGIN")
+			check(t, err)
+			var n int
+			check(t, conn.QueryRowContext(context.Background(), "SELECT count(*) FROM event").Scan(&n))
+			churn(t, r)
+			release = func() { _, err := conn.ExecContext(context.Background(), "COMMIT"); check(t, err) }
+		}
+		need, _ := fake.need()
+		capBytes, day := db*11/10, db/10
+		wal := fileSize(filepath.Join(r.state, "events.db-wal"))
+		if use := fake.block().use(); use < 0.919 || use > 0.921 || capBytes/2 >= db-need || held && wal < need*2 {
+			t.Fatalf("held %v: use %v, need %d, file %d, WAL %d, cap %d: the fixture is wrong", held, use, need, db, wal, capBytes)
+		}
+		// The writer is paused, as in a real pause. It drops the run event.
+		r.w.disk = func() (float64, error) { return 0.92, nil }
+		var c *capRun
+		run, reasons := pauseRunOf(t, r, capBytes, "events.db", fake.need, func(x *capRun) { c = x })
+		live := livePages(t, r.db)
+		if release != nil {
+			release()
+		}
+		file := truncated(t, r)
+		if low := db - need - day; live > db-need || file > db-need || live < low || file < low || c.target > db-need || run.counts.Evicted == 0 || len(reasons) != 0 {
+			t.Fatalf("held %v: target %d, live %d, file %d, want from %d to %d; evicted %d, reasons %v", held, c.target, live, file, db-need-day, db-need, run.counts.Evicted, reasons)
+		}
+		if n := retentionRows(t, r); n != 0 || r.w.Stats().Dropped != (Drops{Evidence: 1}) {
+			t.Fatalf("held %v: %d retention rows, drops %+v; want 0 and one evidence drop", held, n, r.w.Stats().Dropped)
+		}
+		newest := fmt.Sprintf("SELECT count(*) FROM event WHERE kind = 'request' AND ts >= %d", capDay(10))
+		if use := fake.block().use(); use >= 0.85 || count(t, r.db, newest) != 300 || count(t, r.db, "SELECT count(*) FROM session WHERE id = 's10'") != 1 {
+			t.Fatalf("held %v: use after the run %v, newest day left: want below 0.85 and the whole day", held, use)
+		}
+	}
+}
+
+// T-U-31: a pause run calls need one time, at its first eviction call. This
+// holds when the run has more than one eviction call. The target uses the need
+// of that call, not the need when pauseSteps returns.
+func TestTU31PauseRunReadsTheNeedAtTheFirstEvictionCall(t *testing.T) {
+	r, db, _ := pauseRig(t)
+	calls, value := 0, db/20
+	need := func() (int64, error) { calls++; return value, nil }
+	var c *capRun
+	run := &retentionRun{}
+	steps := pauseSteps(run, r.w, db*11/10, "events.db", rollTDel, need, nil, func(x *capRun) { c = x })
+	if calls != 0 {
+		t.Fatalf("%d calls of need before the run, want 0", calls)
+	}
+	value = db / 5
+	evicts := 0
+	count1 := steps[0]
+	steps[0] = func(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
+		evicts++
+		return count1(ctx, tx, limit)
+	}
+	ctx, cancel := context.WithTimeout(withRun(context.Background(), run), hangBound)
+	defer cancel()
+	check(t, serveWithRun(r)(ctx, steps))
+	if evicts < 3 || calls != 1 || c.target != db-db/5 {
+		t.Fatalf("%d eviction calls, %d calls of need, target %d; want at least 3, 1 and %d", evicts, calls, c.target, db-db/5)
+	}
+}
+
+// T-U-31: evidence rows stay when the need is more than tiers 1 and 2 can
+// free. The kept bytes are never read. The run counts stuck one time.
+func TestTU31PauseRunKeepsEvidenceWhenTheTiersAreEmpty(t *testing.T) {
+	r := newRig(t, 100)
+	for i, kind := range []string{"callback", "score_change"} {
+		mustExec(t, r.db, `WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i < 1499)
+			INSERT INTO event (ts, kind, hash, leaf_index, body_prefix) SELECT ?1, ?2, zeroblob(32), ?3 + i, randomblob(300) FROM n`, capDay(1), kind, 1_000_000+i*10_000)
+	}
+	addEvents(t, r.db, "request", 50, capDay(2), 1, nil, "v")
+	mustExec(t, r.db, "INSERT INTO session (id, first_seen, last_seen, ip_hmac, band) VALUES ('s', 0, ?, 'h', 'human')", capDay(3))
+	db := truncated(t, r)
+	const kinds = "SELECT group_concat(kind || ':' || n) FROM (SELECT kind, count(*) AS n FROM event WHERE kind IN ('callback', 'score_change') GROUP BY kind ORDER BY kind)"
+	before := rawText(t, r.db, kinds)
+	tune := func(c *capRun) {
+		c.keptBytes = func(context.Context, *sql.Tx) (int64, error) { t.Error("the kept bytes were read"); return 0, nil }
+	}
+	_, reasons := pauseRunOf(t, r, db, "events.db", func() (int64, error) { return 1 << 40, nil }, tune)
+	if got := rawText(t, r.db, kinds); got != before || before != "callback:1500,score_change:1500" {
+		t.Fatalf("evidence rows %q after the run, %q before", got, before)
+	}
+	if left := count(t, r.db, "SELECT (SELECT count(*) FROM session) + (SELECT count(*) FROM event WHERE kind = 'request')"); left != 0 || !slices.Equal(reasons, []string{reasonStuck}) {
+		t.Fatalf("%d rows of tiers 1 and 2 left, reasons %v; want 0 and [stuck]", left, reasons)
+	}
+}
+
+// T-U-31: a need above half of the cap stops at half of the cap. The rows of
+// the newest day stay. A file at or below half of the cap loses no row and no
+// page.
+func TestTU31PauseRunStopsAtHalfTheCap(t *testing.T) {
+	r, db, _ := pauseRig(t)
+	half := db * 3 / 2 / 2
+	need := func() (int64, error) { return db, nil }
+	run, reasons := pauseRunOf(t, r, db*3/2, "events.db", need, nil)
+	live, file := livePages(t, r.db), truncated(t, r)
+	newest := fmt.Sprintf("SELECT count(*) FROM event WHERE kind = 'request' AND ts >= %d", capDay(10))
+	if live > half || file > half || file < half*8/10 || count(t, r.db, newest) != 300 || len(reasons) != 0 {
+		t.Fatalf("live %d, file %d, want at most %d and not far below; reasons %v", live, file, half, reasons)
+	}
+	r, db, _ = pauseRig(t)
+	run, reasons = pauseRunOf(t, r, db*3, "events.db", func() (int64, error) { return db, nil }, nil)
+	if c := run.counts; c.Evicted != 0 || c.Vacuumed != 0 || len(reasons) != 0 || count(t, r.db, requests) != 3000 {
+		t.Fatalf("file below half of the cap: counts %+v, reasons %v", c, reasons)
+	}
+}
+
+// T-U-31: a failed block read or a failed file read counts fault and evicts
+// nothing. A need of 0 or less evicts nothing and counts no reason.
+func TestTU31PauseRunEvictsNothingOnAFailedReadOrNoNeed(t *testing.T) {
+	huge := func() (int64, error) { return 1 << 40, nil }
+	for _, c := range []struct {
+		name, rel string
+		need      func() (int64, error)
+		want      []string
+	}{
+		{"block read fails", "events.db", func() (int64, error) { return 1 << 40, errors.New("statfs") }, []string{reasonFault}},
+		{"file read fails", "missing.db", huge, []string{reasonFault}},
+		{"need 0", "events.db", func() (int64, error) { return 0, nil }, nil},
+		{"need below 0", "events.db", func() (int64, error) { return -5, nil }, nil},
+	} {
+		r, db, _ := pauseRig(t)
+		run, reasons := pauseRunOf(t, r, db*3/2, c.rel, c.need, nil)
+		if cn := run.counts; cn.Evicted != 0 || cn.Vacuumed != 0 || !slices.Equal(reasons, c.want) || count(t, r.db, requests) != 3000 {
+			t.Errorf("%s: counts %+v, reasons %v; want nothing evicted and %v", c.name, cn, reasons, c.want)
+		}
+	}
+}
+
+// T-U-31: with no cap, a pause run has no step and evicts no row, also when
+// the need is large.
+func TestTU31PauseRunWithNoCapHasNoStep(t *testing.T) {
+	for _, capBytes := range []int64{0, -1} {
+		r, _, _ := pauseRig(t)
+		huge := func() (int64, error) { return 1 << 40, nil }
+		if steps := pauseSteps(nil, r.w, capBytes, "events.db", rollTDel, huge, nil, nil); len(steps) != 0 {
+			t.Fatalf("cap %d: %d steps, want none", capBytes, len(steps))
+		}
+		run, reasons := pauseRunOf(t, r, capBytes, "events.db", huge, nil)
+		if cn := run.counts; cn.Evicted != 0 || cn.Vacuumed != 0 || len(reasons) != 0 || count(t, r.db, requests) != 3000 {
+			t.Errorf("cap %d: counts %+v, reasons %v; want nothing evicted", capBytes, cn, reasons)
+		}
+	}
+}
+
 // capDataset seeds the 100 days before rollTDel. Each day has a session with
 // an address, 100 request rows with a body, and a callback with a body.
 func capDataset(t *testing.T, r *rig) {
