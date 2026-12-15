@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"path"
 	"path/filepath"
 	"strconv"
 	"sync/atomic"
@@ -77,12 +78,20 @@ type Schedule struct {
 	// pause run. A pause that has the same count has had its run. Only the
 	// schedule goroutine uses it.
 	pauseRun uint64
-	// pauseLog and diskLog make the pause lines of check write one time only.
-	pauseLog, diskLog atomic.Bool
+	// pauseLogged is the pause start count that got its "pause stays" line. So
+	// each pause has one line. Only the schedule goroutine uses it.
+	pauseLogged uint64
+	// diskLog makes the disk fault line write one time for each process, as
+	// Writer.diskErrLogged does.
+	diskLog atomic.Bool
 }
 
 // errCapName is the refusal of SetMaxBytes for a bad database name.
 var errCapName = errors.New("store: the cap needs the name of the database file in the state directory")
+
+// errCapDir is the refusal of SetMaxBytes when the directory of the database
+// file does not open.
+var errCapDir = errors.New("store: the directory of the database file does not open")
 
 // mainFileSQL gives the file of the main database of a connection.
 const mainFileSQL = "SELECT file FROM pragma_database_list WHERE name = 'main'"
@@ -93,7 +102,9 @@ const mainFileSQL = "SELECT file FROM pragma_database_list WHERE name = 'main'"
 // the caller gave to Open. The call checks that rel is a valid relative name.
 // It checks that an Lstat through the root gives a regular file. It also checks
 // that the path of rel is the main file in the database list of SQLite. If not,
-// it returns an error and sets nothing. Call it before Run starts.
+// it returns an error and sets nothing. Call it before Run starts. Call
+// SetDiskGuard before it. If not, a name with a directory part gets no pause
+// run, because the guard has no descriptor of that directory.
 func (s *Schedule) SetMaxBytes(n int64, rel string) error {
 	if n <= 0 {
 		s.maxBytes, s.dbRel = 0, ""
@@ -107,7 +118,7 @@ func (s *Schedule) SetMaxBytes(n int64, rel string) error {
 	}
 	if g := s.w.guard; g != nil {
 		if err := g.openDB(s.w.rec.State, rel); err != nil {
-			return errCapName
+			return errCapDir
 		}
 	}
 	s.maxBytes, s.dbRel = n, rel
@@ -301,19 +312,24 @@ func (s *Schedule) checkCap(ctx context.Context, st time.Time) bool {
 // checkPause starts a pause run (SEC-45) when four things hold. The writer is
 // paused. A cap is set. This pause has had no pause run. The block use of the
 // file system of the database file is at pauseAt or more. The inode use does
-// not count. A pause from the log directory, from inodes, or from another file
-// system starts no run. A pause that has had its run and still holds writes
-// one fixed log line, one time only. A resume and a new pause start a new run,
-// because the count of pause starts is not the same. The run counts no reason
-// and sets no lock.
+// not count. A pause starts no run while the block use of the database file
+// system is below the line. A database name with a directory part starts no
+// run when the guard has no descriptor of that directory. A pause that has had
+// its run and still holds writes one fixed log line for each pause. A resume
+// and a new pause start a new run, because the count of pause starts is not
+// the same. The run counts no reason and sets no lock.
 func (s *Schedule) checkPause(ctx context.Context, st time.Time) {
 	g := s.w.guard
 	if s.maxBytes <= 0 || g == nil || !s.w.paused.Load() {
 		return
 	}
+	if path.Dir(s.dbRel) != "." && g.dbDir == nil {
+		return
+	}
 	n := s.w.pauseStarts.Load() // after paused: a count that is not new is old
 	if n == s.pauseRun {
-		if s.pauseLog.CompareAndSwap(false, true) {
+		if n != s.pauseLogged {
+			s.pauseLogged = n
 			s.lg.Error("retention pause run did not end the pause")
 		}
 		return

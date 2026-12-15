@@ -26,19 +26,22 @@ var errNeedRange = errors.New("store: the need of a pause run is out of range")
 
 // DiskGuard measures the use of the file systems of the state directory and of
 // the log directory (SEC-40). It holds one open descriptor for each directory.
-// A measure calls Fstatfs on these descriptors and does no path lookup. A
-// guard is safe for concurrent use until Close.
+// It can hold a third one: the directory of the database file, which openDB
+// sets. A measure calls Fstatfs on these descriptors and does no path lookup.
+// Only Use and the reads are safe for concurrent use, until Close. openDB is
+// called before the schedule runs.
 type DiskGuard struct {
 	dirs    []*os.File
-	dbDir   *os.File                        // nil: use dirs[0]
-	measure func(*os.File) (float64, error) // fdUse; a test sets another
-	fsRead  func(*os.File) (statfs, error)  // fdStatfs; a test sets another
+	dbDir   *os.File                                 // nil: use dirs[0]
+	measure func(*os.File) (float64, error)          // fdUse; a test sets another
+	fsRead  func(*os.File) (statfs, error)           // fdStatfs; a test sets another
+	openDir func(*os.Root, string) (*os.File, error) // (*os.Root).Open; a test sets another
 }
 
 // OpenDiskGuard opens the state directory and the directory tlogDir through
 // root. tlogDir is relative to root. The caller closes the guard with Close.
 func OpenDiskGuard(root *os.Root, tlogDir string) (*DiskGuard, error) {
-	g := &DiskGuard{measure: fdUse, fsRead: fdStatfs}
+	g := &DiskGuard{measure: fdUse, fsRead: fdStatfs, openDir: (*os.Root).Open}
 	for _, name := range []string{".", tlogDir} {
 		f, err := root.Open(name)
 		if err != nil {
@@ -159,7 +162,7 @@ func (g *DiskGuard) openDB(root *os.Root, rel string) error {
 	var f *os.File
 	if dir := path.Dir(rel); dir != "." {
 		var err error
-		if f, err = root.Open(dir); err != nil {
+		if f, err = g.openDir(root, dir); err != nil {
 			return err
 		}
 	}
@@ -209,8 +212,9 @@ func fsUse(blocks, bfree, bavail, files, ffree uint64) float64 {
 // While paused, the writer writes no event row and calls no appender. It
 // drops the events of both lanes with a count. The pause is not a stop.
 // Healthy and Err do not change, and no stop marker is made. A retention run
-// still runs. The caller calls SetDiskGuard one time, before Run. A writer
-// with no guard never pauses.
+// still runs. The caller calls SetDiskGuard one time, before Run. It calls it
+// before SetMaxBytes. If not, a database name with a directory part gets no
+// pause run. A writer with no guard never pauses.
 func (w *Writer) SetDiskGuard(g *DiskGuard) {
 	if g != nil {
 		w.disk, w.guard = g.Use, g
