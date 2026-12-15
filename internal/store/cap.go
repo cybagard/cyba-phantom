@@ -706,8 +706,8 @@ func nextShrink(n int, took time.Duration) int {
 // shrink frees pages with one statement for each chunk, after the eviction. It
 // stops when the file is at most the target or no free page is left. It does
 // nothing when the run has no work: the disk bytes were not above the cap, or
-// the file of a pause run is not above its target. It counts the freed pages. The pages of a statement come from the
-// last one: see nextShrink.
+// the file of a pause run is not above its target. It counts the freed pages.
+// The pages of a statement come from the last one: see nextShrink.
 func (c *capRun) shrink(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
 	if !c.over {
 		return 0, nil

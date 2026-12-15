@@ -646,7 +646,7 @@ func pauseRunOf(t *testing.T, r *rig, capBytes int64, rel string, need func() (i
 }
 
 // T-U-31: the use is 92 % and the need is N bytes. After the run, the live
-// bytes and the file are at DB - N, less one day of rows at most. The use is
+// bytes and the file are at DB - N, or one day of rows below it. The use is
 // then below 85 %. The cap is above the file, so the configured cap would evict
 // nothing. Its floor is below DB - 2N. The newest day stays.
 // In the second run, a reader holds a large WAL. The target comes from the
@@ -698,9 +698,9 @@ func TestTU31PauseRunFreesTheNeed(t *testing.T) {
 	}
 }
 
-// T-U-31: a pause run calls need one time, at its first eviction call, also
-// when the run has more than one eviction call. The target uses the need of
-// that call, not the need at the time of pauseSteps.
+// T-U-31: a pause run calls need one time, at its first eviction call. This
+// holds when the run has more than one eviction call. The target uses the need
+// of that call, not the need when pauseSteps returns.
 func TestTU31PauseRunReadsTheNeedAtTheFirstEvictionCall(t *testing.T) {
 	r, db, _ := pauseRig(t)
 	calls, value := 0, db/20
