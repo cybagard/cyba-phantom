@@ -14,8 +14,8 @@ const (
 	pauseAt  = 0.90
 	resumeAt = 0.85
 
-	// pauseTarget is the block use, in percent, that a pause run frees the
-	// disk to. It is 1 percent point below resumeAt (85 %).
+	// A pause run calculates its need with pauseTarget: the bytes that make the
+	// block use pauseTarget percent or less. It is 1 less than resumeAt (85).
 	pauseTarget = 84
 )
 
