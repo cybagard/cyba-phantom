@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"path"
 	"syscall"
 )
 
@@ -29,6 +30,7 @@ var errNeedRange = errors.New("store: the need of a pause run is out of range")
 // guard is safe for concurrent use until Close.
 type DiskGuard struct {
 	dirs    []*os.File
+	dbDir   *os.File                        // nil: use dirs[0]
 	measure func(*os.File) (float64, error) // fdUse; a test sets another
 	fsRead  func(*os.File) (statfs, error)  // fdStatfs; a test sets another
 }
@@ -51,6 +53,9 @@ func OpenDiskGuard(root *os.Root, tlogDir string) (*DiskGuard, error) {
 // Close closes the descriptors. A measure after Close gives an error.
 func (g *DiskGuard) Close() error {
 	var errs []error
+	if g.dbDir != nil {
+		errs = append(errs, g.dbDir.Close())
+	}
 	for _, f := range g.dirs {
 		errs = append(errs, f.Close())
 	}
@@ -146,11 +151,44 @@ func (b blockUse) need(percent uint64) (int64, error) {
 	return 0, errNeedRange
 }
 
-// stateNeed returns the bytes to free in the file system of the state
-// directory. After that, its block use is at most pauseTarget percent. It
-// reads the file system one time, through the descriptor of that directory.
-func (g *DiskGuard) stateNeed() (int64, error) {
-	st, err := g.fsRead(g.dirs[0])
+// openDB holds a descriptor of the directory of the database file. rel is the
+// name of the file, relative to root. A name with no directory part uses the
+// state directory, and no new descriptor is open. Call it before the schedule
+// runs: only the schedule reads it.
+func (g *DiskGuard) openDB(root *os.Root, rel string) error {
+	var f *os.File
+	if dir := path.Dir(rel); dir != "." {
+		var err error
+		if f, err = root.Open(dir); err != nil {
+			return err
+		}
+	}
+	if g.dbDir != nil {
+		g.dbDir.Close()
+	}
+	g.dbDir = f
+	return nil
+}
+
+// dbFS returns the descriptor of the directory of the database file. It is the
+// state directory when the name has no directory part.
+func (g *DiskGuard) dbFS() *os.File {
+	if g.dbDir != nil {
+		return g.dbDir
+	}
+	return g.dirs[0]
+}
+
+// dbStatfs reads the file system of the database file one time, through the
+// descriptor of its directory.
+func (g *DiskGuard) dbStatfs() (statfs, error) { return g.fsRead(g.dbFS()) }
+
+// dbNeed returns the bytes to free in the file system of the database file.
+// After that, its block use is at most pauseTarget percent. It reads the file
+// system one time. A failed read gives its error. A need that is out of range
+// gives errNeedRange.
+func (g *DiskGuard) dbNeed() (int64, error) {
+	st, err := g.dbStatfs()
 	if err != nil {
 		return 0, err
 	}
@@ -175,7 +213,7 @@ func fsUse(blocks, bfree, bavail, files, ffree uint64) float64 {
 // with no guard never pauses.
 func (w *Writer) SetDiskGuard(g *DiskGuard) {
 	if g != nil {
-		w.disk = g.Use
+		w.disk, w.guard = g.Use, g
 	}
 }
 
@@ -203,6 +241,7 @@ func (w *Writer) diskPaused() bool {
 	}
 	switch paused := w.paused.Load(); {
 	case !paused && use >= pauseAt:
+		w.pauseStarts.Add(1) // before the store, so paused has its count
 		w.paused.Store(true)
 		w.log.Warn("store writer paused: disk use is high")
 	case paused && use < resumeAt:

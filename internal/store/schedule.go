@@ -73,6 +73,12 @@ type Schedule struct {
 	// tune changes the cap state of each run. A test sets it. It is nil in
 	// production.
 	tune func(*capRun)
+	// pauseRun is the count of pause starts (Writer.pauseStarts) at the last
+	// pause run. A pause that has the same count has had its run. Only the
+	// schedule goroutine uses it.
+	pauseRun uint64
+	// pauseLog and diskLog make the pause lines of check write one time only.
+	pauseLog, diskLog atomic.Bool
 }
 
 // errCapName is the refusal of SetMaxBytes for a bad database name.
@@ -98,6 +104,11 @@ func (s *Schedule) SetMaxBytes(n int64, rel string) error {
 	}
 	if fi, err := s.w.rec.State.Lstat(rel); err != nil || !fi.Mode().IsRegular() || !s.isOpenDatabase(rel) {
 		return errCapName
+	}
+	if g := s.w.guard; g != nil {
+		if err := g.openDB(s.w.rec.State, rel); err != nil {
+			return errCapName
+		}
 	}
 	s.maxBytes, s.dbRel = n, rel
 	return nil
@@ -248,7 +259,8 @@ func (s *Schedule) readMark(ctx context.Context) time.Time {
 // repeat gives an earlier day, and that day has run. The start of a scheduled
 // run clears the lock of the cap run. After that start, the last chunk of an
 // older cap run can no longer set it. With no scheduled run due, check starts
-// a cap run when the files are above the cap (SEC-45): see checkCap. A check
+// a cap run when the files are above the cap (SEC-45): see checkCap. If it
+// starts none, a paused writer can get a pause run: see checkPause. A check
 // starts at most one run. A clock error starts no run.
 func (s *Schedule) check(ctx context.Context) {
 	st, now, err := s.read()
@@ -264,7 +276,9 @@ func (s *Schedule) check(ctx context.Context) {
 		s.runAt(ctx, st)
 		return
 	}
-	s.checkCap(ctx, st)
+	if !s.checkCap(ctx, st) {
+		s.checkPause(ctx, st)
+	}
 }
 
 // checkCap starts a cap run when the bytes of the database file and its WAL are
@@ -272,13 +286,64 @@ func (s *Schedule) check(ctx context.Context) {
 // earlier cap run that did not meet the cap, starts no run. A read that fails
 // starts no run, and it counts nothing. The scheduled run measures the files
 // again and counts the fault, one time for each run. Writer.diskBytes does the
-// read.
-func (s *Schedule) checkCap(ctx context.Context, st time.Time) {
+// read. It tells if it started a run.
+func (s *Schedule) checkCap(ctx context.Context, st time.Time) bool {
 	if s.maxBytes <= 0 || s.capLocked() {
-		return
+		return false
 	}
 	if n, ok := s.w.diskBytes(s.dbRel); ok && n > s.maxBytes {
 		s.runKind(ctx, st, true)
+		return true
+	}
+	return false
+}
+
+// checkPause starts a pause run (SEC-45) when four things hold. The writer is
+// paused. A cap is set. This pause has had no pause run. The block use of the
+// file system of the database file is at pauseAt or more. The inode use does
+// not count. A pause from the log directory, from inodes, or from another file
+// system starts no run. A pause that has had its run and still holds writes
+// one fixed log line, one time only. A resume and a new pause start a new run,
+// because the count of pause starts is not the same. The run counts no reason
+// and sets no lock.
+func (s *Schedule) checkPause(ctx context.Context, st time.Time) {
+	g := s.w.guard
+	if s.maxBytes <= 0 || g == nil || !s.w.paused.Load() {
+		return
+	}
+	n := s.w.pauseStarts.Load() // after paused: a count that is not new is old
+	if n == s.pauseRun {
+		if s.pauseLog.CompareAndSwap(false, true) {
+			s.lg.Error("retention pause run did not end the pause")
+		}
+		return
+	}
+	fsys, err := g.dbStatfs()
+	if err != nil {
+		s.diskFault()
+		return
+	}
+	if fsys.block().use() < pauseAt {
+		return
+	}
+	s.pauseRun = n
+	need := func() (int64, error) {
+		v, err := g.dbNeed()
+		if err != nil && !errors.Is(err, errNeedRange) {
+			s.diskFault()
+		}
+		return v, err
+	}
+	run := &retentionRun{}
+	s.exec(ctx, run, pauseSteps(run, s.w, s.maxBytes, s.dbRel, st, need, nil, s.tune))
+}
+
+// diskFault counts a failed read of the file system of the database file. It
+// writes one fixed log line, one time only.
+func (s *Schedule) diskFault() {
+	s.w.diskErrors.Add(1)
+	if s.diskLog.CompareAndSwap(false, true) {
+		s.lg.Error("retention cannot read the disk use of the database file")
 	}
 }
 
@@ -349,8 +414,6 @@ func (s *Schedule) runAt(stop context.Context, st time.Time) {
 // the last run time. A reason that it counts sets the lock of checkCap. Its
 // event has 0 for both cutoffs: it has no address step and no raw step.
 func (s *Schedule) runKind(stop context.Context, st time.Time, capOnly bool) {
-	ctx, cancel := context.WithTimeout(stop, s.limit)
-	defer cancel()
 	run := &retentionRun{}
 	var steps []retentionStep
 	if capOnly {
@@ -366,6 +429,14 @@ func (s *Schedule) runKind(stop context.Context, st time.Time, capOnly bool) {
 		steps = runStepsKnown(st, st, st, s.ip, s.raw, s.events, known)
 		steps = withCap(steps, run, s.w, s.maxBytes, s.dbRel, st, s.capUnmet, s.tune)
 	}
+	s.exec(stop, run, steps)
+}
+
+// exec makes one run of steps with the run limit. A run that ends with an error
+// that is not the stop of the schedule counts as an early end.
+func (s *Schedule) exec(stop context.Context, run *retentionRun, steps []retentionStep) {
+	ctx, cancel := context.WithTimeout(stop, s.limit)
+	defer cancel()
 	err := s.run(withRun(ctx, run), steps)
 	if err != nil && stop.Err() == nil {
 		s.earlyEnds.Add(1)
