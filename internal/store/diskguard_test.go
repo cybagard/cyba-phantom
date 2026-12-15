@@ -141,9 +141,25 @@ func TestTU31BlockUseMatchesFsUse(t *testing.T) {
 	}
 }
 
-// T-U-31: the need frees used blocks down to the floor of 84 % of used plus
-// available. A use at or below the line needs 0. A sum or a product that does
-// not fit is an error.
+// T-U-31: each field of a statfs comes from its own field of Statfs_t. All
+// the fields of the fake have different values. The unit depends on the
+// system, so the test compares it with fsUnit.
+func TestTU31StatfsOfMapsEachField(t *testing.T) {
+	var st syscall.Statfs_t
+	st.Blocks, st.Bfree, st.Bavail, st.Files, st.Ffree = 1000, 300, 200, 50, 7
+	st.Bsize = 4096 // the unit on macOS; Linux uses Frsize
+	got := statfsOf(&st)
+	if want := (statfs{1000, 300, 200, 50, 7, fsUnit(&st)}); got != want {
+		t.Fatalf("statfsOf gives %+v, want %+v", got, want)
+	}
+	if b := got.block(); b.used != 700 || b.avail != 200 {
+		t.Fatalf("block gives %+v, want used 700 and avail 200", b)
+	}
+}
+
+// T-U-31: the need is the used blocks above the floor of 84 % of used plus
+// available. A use at or below 84 % needs 0. A sum or a product that does not
+// fit is an error.
 func TestTU31BlockNeed(t *testing.T) {
 	const top = math.MaxUint64
 	for _, c := range []struct {

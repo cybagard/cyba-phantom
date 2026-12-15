@@ -136,7 +136,8 @@ type capRun struct {
 
 	// need is set for a pause run (SEC-45). It gives the bytes to free in the
 	// file system. The run then has its own target, and it runs tiers 1 and 2
-	// only. It does not use the configured cap. It is nil in a cap run.
+	// only. It uses the configured cap only for its floor, half of the cap. It
+	// is nil in a cap run.
 	need func() (int64, error)
 }
 
@@ -279,7 +280,7 @@ func (c *capRun) steps(run *retentionRun, unmet func(string), tune func(*capRun)
 
 // beginPause sets the target of a pause run. It reads the file bytes and the
 // need one time. A failed read counts the reason fault and ends the run. The
-// run is over when the target is below the file bytes.
+// run has work when the target is below the file bytes.
 func (c *capRun) beginPause() {
 	size, err := c.w.fileBytes(c.rel)
 	var need int64
@@ -524,8 +525,8 @@ func (c *capRun) live(ctx context.Context, tx *sql.Tx) (int64, error) {
 
 // evict is the eviction step. On its first call it tests if the disk bytes are
 // above the cap. A pause run sets its target instead (see beginPause). If the
-// run is over, each call evicts rows of one source and one UTC day. This goes
-// on until the live bytes are at most the target. A pause run stops after
+// run has work, each call evicts rows of one source and one UTC day. The calls
+// continue until the live bytes are at most the target. A pause run stops after
 // tier 2 and never reads the kept bytes. A call starts at tier 1. Thus a row
 // stored between two chunks goes before any row of a later tier. A call
 // returns the limit while it can have work left. Before the read of the kept
@@ -704,9 +705,8 @@ func nextShrink(n int, took time.Duration) int {
 
 // shrink frees pages with one statement for each chunk, after the eviction. It
 // stops when the file is at most the target or no free page is left. It does
-// nothing when the run is not over. That is so when the disk bytes were not
-// above the cap. It is also so when the file of a pause run is not above its
-// target. It counts the freed pages. The pages of a statement come from the
+// nothing when the run has no work: the disk bytes were not above the cap, or
+// the file of a pause run is not above its target. It counts the freed pages. The pages of a statement come from the
 // last one: see nextShrink.
 func (c *capRun) shrink(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
 	if !c.over {

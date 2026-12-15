@@ -599,7 +599,8 @@ func TestTU11CapStepsRunBeforeTheMarkStep(t *testing.T) {
 }
 
 // pauseFake is a fake block read. Its used bytes are other bytes and the size
-// of the database file, read at each call. So the use falls when the file does.
+// of the database file, read at each call. So the use falls when the file
+// shrinks.
 type pauseFake struct {
 	path         string
 	other, total int64
@@ -645,11 +646,13 @@ func pauseRunOf(t *testing.T, r *rig, capBytes int64, rel string, need func() (i
 }
 
 // T-U-31: the use is 92 % and the need is N bytes. After the run, the live
-// bytes and the file are at DB - N. The use is then below 85 %. The cap is
-// above the file, so the configured cap would evict nothing. The newest day
-// stays.
+// bytes and the file are at DB - N, less one day of rows at most. The use is
+// then below 85 %. The cap is above the file, so the configured cap would evict
+// nothing. Its floor is below DB - 2N. The newest day stays.
 // In the second run, a reader holds a large WAL. The target comes from the
-// bytes of the database file, with no WAL.
+// bytes of the database file, with no WAL. While the reader holds the WAL, the
+// target and the live bytes are at most DB - N. The file does not shrink then.
+// After the reader ends and a checkpoint runs, the file is at most DB - N.
 func TestTU31PauseRunFreesTheNeed(t *testing.T) {
 	for _, held := range []bool{false, true} {
 		r, db, fake := pauseRig(t)
@@ -668,21 +671,22 @@ func TestTU31PauseRunFreesTheNeed(t *testing.T) {
 			release = func() { _, err := conn.ExecContext(context.Background(), "COMMIT"); check(t, err) }
 		}
 		need, _ := fake.need()
-		capBytes := db * 3 / 2
+		capBytes, day := db*11/10, db/10
 		wal := fileSize(filepath.Join(r.state, "events.db-wal"))
 		if use := fake.block().use(); use < 0.919 || use > 0.921 || capBytes/2 >= db-need || held && wal < need*2 {
 			t.Fatalf("held %v: use %v, need %d, file %d, WAL %d, cap %d: the fixture is wrong", held, use, need, db, wal, capBytes)
 		}
 		// The writer is paused, as in a real pause. It drops the run event.
 		r.w.disk = func() (float64, error) { return 0.92, nil }
-		run, reasons := pauseRunOf(t, r, capBytes, "events.db", fake.need, nil)
+		var c *capRun
+		run, reasons := pauseRunOf(t, r, capBytes, "events.db", fake.need, func(x *capRun) { c = x })
 		live := livePages(t, r.db)
 		if release != nil {
 			release()
 		}
 		file := truncated(t, r)
-		if live > db-need || file > db-need || file < (db-need)*8/10 || run.counts.Evicted == 0 || len(reasons) != 0 {
-			t.Fatalf("held %v: live %d, file %d, want at most %d and not far below; evicted %d, reasons %v", held, live, file, db-need, run.counts.Evicted, reasons)
+		if low := db - need - day; live > db-need || file > db-need || live < low || file < low || c.target > db-need || run.counts.Evicted == 0 || len(reasons) != 0 {
+			t.Fatalf("held %v: target %d, live %d, file %d, want from %d to %d; evicted %d, reasons %v", held, c.target, live, file, db-need-day, db-need, run.counts.Evicted, reasons)
 		}
 		if n := retentionRows(t, r); n != 0 || r.w.Stats().Dropped != (Drops{Evidence: 1}) {
 			t.Fatalf("held %v: %d retention rows, drops %+v; want 0 and one evidence drop", held, n, r.w.Stats().Dropped)
@@ -691,6 +695,34 @@ func TestTU31PauseRunFreesTheNeed(t *testing.T) {
 		if use := fake.block().use(); use >= 0.85 || count(t, r.db, newest) != 300 || count(t, r.db, "SELECT count(*) FROM session WHERE id = 's10'") != 1 {
 			t.Fatalf("held %v: use after the run %v, newest day left: want below 0.85 and the whole day", held, use)
 		}
+	}
+}
+
+// T-U-31: a pause run calls need one time, at its first eviction call, also
+// when the run has more than one eviction call. The target uses the need of
+// that call, not the need at the time of pauseSteps.
+func TestTU31PauseRunReadsTheNeedAtTheFirstEvictionCall(t *testing.T) {
+	r, db, _ := pauseRig(t)
+	calls, value := 0, db/20
+	need := func() (int64, error) { calls++; return value, nil }
+	var c *capRun
+	run := &retentionRun{}
+	steps := pauseSteps(run, r.w, db*11/10, "events.db", rollTDel, need, nil, func(x *capRun) { c = x })
+	if calls != 0 {
+		t.Fatalf("%d calls of need before the run, want 0", calls)
+	}
+	value = db / 5
+	evicts := 0
+	count1 := steps[0]
+	steps[0] = func(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
+		evicts++
+		return count1(ctx, tx, limit)
+	}
+	ctx, cancel := context.WithTimeout(withRun(context.Background(), run), hangBound)
+	defer cancel()
+	check(t, serveWithRun(r)(ctx, steps))
+	if evicts < 3 || calls != 1 || c.target != db-db/5 {
+		t.Fatalf("%d eviction calls, %d calls of need, target %d; want at least 3, 1 and %d", evicts, calls, c.target, db-db/5)
 	}
 }
 

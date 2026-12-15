@@ -14,8 +14,8 @@ const (
 	pauseAt  = 0.90
 	resumeAt = 0.85
 
-	// pauseTarget is the block use, in percent, that a pause run frees down to.
-	// It is one point below resumeAt.
+	// pauseTarget is the block use, in percent, that a pause run frees the
+	// disk to. It is 1 percent point below resumeAt (85 %).
 	pauseTarget = 84
 )
 
@@ -100,15 +100,20 @@ func fdStatfs(f *os.File) (statfs, error) {
 	if serr != nil {
 		return statfs{}, serr
 	}
-	return statfs{uint64(st.Blocks), uint64(st.Bfree), uint64(st.Bavail), uint64(st.Files), uint64(st.Ffree), fsUnit(&st)}, nil
+	return statfsOf(&st), nil
+}
+
+// statfsOf copies the fields of st that the guard uses.
+func statfsOf(st *syscall.Statfs_t) statfs {
+	return statfs{uint64(st.Blocks), uint64(st.Bfree), uint64(st.Bavail), uint64(st.Files), uint64(st.Ffree), fsUnit(st)}
 }
 
 // A blockUse is the block use of a file system, in blocks of unit bytes. used
 // is the used blocks. avail is the blocks that a normal user can take.
 type blockUse struct{ used, avail, unit uint64 }
 
-// block returns the block use of s. A Bfree above Blocks counts as no free
-// block.
+// block returns the block use of s. A Bfree above Blocks gives 0 used blocks,
+// so all blocks count as free.
 func (s statfs) block() blockUse {
 	return blockUse{s.blocks - min(s.bfree, s.blocks), s.bavail, s.unit}
 }
@@ -122,9 +127,9 @@ func (b blockUse) use() float64 {
 }
 
 // need returns the bytes to free so that the use is at most percent. It
-// frees used blocks down to the floor of percent of used plus avail. A use at
-// or below the line gives 0. A unit of 0, or a sum or a product that does not
-// fit, gives an error.
+// calculates the used blocks above the floor of percent of used plus avail. A
+// use at or below percent gives 0. A unit of 0, or a sum or a product that
+// does not fit, gives an error.
 func (b blockUse) need(percent uint64) (int64, error) {
 	total := b.used + b.avail
 	if total < b.used || b.unit == 0 {
