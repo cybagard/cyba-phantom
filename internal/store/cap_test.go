@@ -646,8 +646,8 @@ func pauseRunOf(t *testing.T, r *rig, capBytes int64, rel string, need func() (i
 }
 
 // T-U-31: the use is 92 % and the need is N bytes. After the run, the live
-// bytes and the file are at DB - N, or one day of rows below it. The use is
-// then below 85 %. The cap is above the file, so the configured cap would evict
+// bytes and the file are at DB - N, or a day of rows below. The use is then
+// below 85 %. The cap is above the file, so the configured cap would evict
 // nothing. Its floor is below DB - 2N. The newest day stays.
 // In the second run, a reader holds a large WAL. The target comes from the
 // bytes of the database file, with no WAL. While the reader holds the WAL, the
