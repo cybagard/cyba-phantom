@@ -15,7 +15,8 @@ const (
 	resumeAt = 0.85
 
 	// A pause run calculates its need with pauseTarget: the bytes that make the
-	// block use pauseTarget percent or less. It is 1 less than resumeAt (85).
+	// block use pauseTarget percent or less. It is 1 less than resumeAt in
+	// percent (85).
 	pauseTarget = 84
 )
 
