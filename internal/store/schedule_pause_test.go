@@ -187,9 +187,34 @@ func TestTU31SetMaxBytesWiresTheDirectoryOfTheDatabaseFile(t *testing.T) {
 	q.want(t)
 }
 
+// T-U-31: the need of a pause run reads the file system of the database file.
+// The database directory is at 95.0 % and the state directory at 50 %. The need
+// is the bytes down to 84 %: (950 - 840) blocks of 512 bytes.
+func TestTU31PauseRunNeedReadsTheDatabaseFileSystem(t *testing.T) {
+	p := newPauseTrigAt(t, 1<<40, "sub/events.db", true)
+	var need int64
+	var needErr error
+	tune := p.s.tune
+	p.s.tune = func(c *capRun) {
+		tune(c)
+		if c.need != nil {
+			need, needErr = c.need()
+		}
+	}
+	p.fsUse(p.g.dbFS(), 950, 0)
+	p.fsUse(p.g.dirs[0], 500, 0)
+	p.pause(true)
+	minutes(p.s, p.f, 1)
+	p.want(t, "12:01 pause")
+	if needErr != nil || need != 56320 {
+		t.Fatalf("need %d, error %v; want 56320 and no error", need, needErr)
+	}
+}
+
 // T-U-31: SetMaxBytes before SetDiskGuard gives a guard with no descriptor of
 // the directory of the database file. A name with a directory part then starts
-// no pause run, also at 95 % use. It writes no line.
+// no pause run, also at 95 % use. It writes one fixed line with no path, one
+// time for each process.
 func TestTU31SetMaxBytesBeforeTheGuardStartsNoPauseRun(t *testing.T) {
 	p := newPauseTrigAt(t, 1<<40, "sub/events.db", false)
 	if p.g.dbDir != nil {
@@ -200,15 +225,20 @@ func TestTU31SetMaxBytesBeforeTheGuardStartsNoPauseRun(t *testing.T) {
 	p.fsUse(p.g.dirs[0], 950, 0)
 	minutes(p.s, p.f, 5)
 	p.want(t)
-	if strings.Contains(p.log.String(), "retention pause run") || p.s.pauseRun != 0 || p.s.pauseLogged != 0 {
-		t.Fatalf("log %q, counts %d and %d; want no line and zero", p.log.String(), p.s.pauseRun, p.s.pauseLogged)
+	line := "retention pause run off: no descriptor of the database directory"
+	if got := strings.Count(p.log.String(), line); got != 1 || strings.Contains(p.log.String(), "sub") || strings.Contains(p.log.String(), p.r.state) {
+		t.Fatalf("log %q; want %q one time and no path", p.log.String(), line)
+	}
+	if p.s.pauseRun != 0 || p.s.pauseLogged != 0 {
+		t.Fatalf("counts %d and %d, want zero", p.s.pauseRun, p.s.pauseLogged)
 	}
 }
 
 // T-U-11: a directory of the database file that does not open is an error of
 // SetMaxBytes. It sets no cap. No real input makes the open fail after the
-// Lstat passes: a root user opens any directory. So the test uses the hook
-// openDir of the guard.
+// Lstat passes: the Lstat opens the same directory first. A real directory that
+// does not open fails the Lstat (errCapName). So the test uses the hook openDir
+// of the guard.
 func TestTU11SetMaxBytesRefusesADirectoryThatDoesNotOpen(t *testing.T) {
 	p := newPauseTrigAt(t, 1<<40, "sub/events.db", true)
 	check(t, p.s.SetMaxBytes(0, ""))
@@ -247,10 +277,7 @@ func TestTU31NewPauseAfterAResumeStartsANewRun(t *testing.T) {
 // inodes. It holds also when the state directory is above the line and the
 // database directory is below it. The line is 90 % of the blocks.
 func TestTU31PauseOutsideTheDatabaseFileSystemStartsNoRun(t *testing.T) {
-	p := newPauseTrig(t, 1<<40)
-	check(t, p.r.root.Mkdir("sub", 0o700))
-	check(t, p.g.openDB(p.r.root, "sub/events.db"))
-	p.s.dbRel = "sub/events.db"
+	p := newPauseTrigAt(t, 1<<40, "sub/events.db", true)
 	state, db := p.g.dirs[0], p.g.dbFS()
 	if db == state {
 		t.Fatal("the database directory is the state directory")

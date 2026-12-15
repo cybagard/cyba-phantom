@@ -84,6 +84,9 @@ type Schedule struct {
 	// diskLog makes the disk fault line write one time for each process, as
 	// Writer.diskErrLogged does.
 	diskLog atomic.Bool
+	// noDirLog makes the line of a pause run that is off write one time for
+	// each process. The guard has no descriptor of the database directory.
+	noDirLog atomic.Bool
 }
 
 // errCapName is the refusal of SetMaxBytes for a bad database name.
@@ -314,16 +317,20 @@ func (s *Schedule) checkCap(ctx context.Context, st time.Time) bool {
 // file system of the database file is at pauseAt or more. The inode use does
 // not count. A pause starts no run while the block use of the database file
 // system is below the line. A database name with a directory part starts no
-// run when the guard has no descriptor of that directory. A pause that has had
-// its run and still holds writes one fixed log line for each pause. A resume
-// and a new pause start a new run, because the count of pause starts is not
-// the same. The run counts no reason and sets no lock.
+// run when the guard has no descriptor of that directory. It writes one fixed
+// log line for that, one time for each process. A pause that has had its run
+// and still holds writes one fixed log line for each pause. A resume and a new
+// pause start a new run, because the count of pause starts is not the same.
+// The run counts no reason and sets no lock.
 func (s *Schedule) checkPause(ctx context.Context, st time.Time) {
 	g := s.w.guard
 	if s.maxBytes <= 0 || g == nil || !s.w.paused.Load() {
 		return
 	}
 	if path.Dir(s.dbRel) != "." && g.dbDir == nil {
+		if s.noDirLog.CompareAndSwap(false, true) {
+			s.lg.Error("retention pause run off: no descriptor of the database directory")
+		}
 		return
 	}
 	n := s.w.pauseStarts.Load() // after paused: a count that is not new is old
