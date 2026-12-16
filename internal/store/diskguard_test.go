@@ -237,18 +237,19 @@ func TestTU31RealBlockRead(t *testing.T) {
 		t.Fatalf("unit %d, want a power of two of 512 or more", st.unit)
 	}
 	g.dirs[1].Close()
-	if n, err := g.stateNeed(); err != nil || n < 0 {
+	if n, err := g.dbNeed(); err != nil || n < 0 {
 		t.Fatalf("need %d, error %v with a closed log directory", n, err)
 	}
 	g.dirs[0].Close()
-	if _, err := g.stateNeed(); err == nil {
+	if _, err := g.dbNeed(); err == nil {
 		t.Fatal("no error with a closed state directory")
 	}
 }
 
-// T-U-31: the need of the guard comes from one read of the state directory,
-// at 84 %. It does not use the log directory. A failed read is an error.
-func TestTU31StateNeedUsesTheStateDirectory(t *testing.T) {
+// T-U-31: the need of the guard comes from one read at 84 %. With a database
+// file that has no directory part, it reads the state directory. It does not
+// use the log directory. A failed read is an error.
+func TestTU31DBNeedUsesTheStateDirectory(t *testing.T) {
 	root, _, _ := newState(t)
 	if err := root.Mkdir("tlog", 0o700); err != nil {
 		t.Fatal(err)
@@ -265,11 +266,11 @@ func TestTU31StateNeedUsesTheStateDirectory(t *testing.T) {
 		}
 		return statfs{blocks: 1000, bfree: 80, bavail: 80, unit: 4096}, bad
 	}
-	if n, err := g.stateNeed(); err != nil || n != 80*4096 {
+	if n, err := g.dbNeed(); err != nil || n != 80*4096 {
 		t.Fatalf("need %d, error %v; want %d", n, err, 80*4096)
 	}
 	bad = errors.New("statfs")
-	if _, err := g.stateNeed(); !errors.Is(err, bad) {
+	if _, err := g.dbNeed(); !errors.Is(err, bad) {
 		t.Fatalf("error %v, want the error of the read", err)
 	}
 }

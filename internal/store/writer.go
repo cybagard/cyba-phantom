@@ -144,6 +144,8 @@ type Writer struct {
 	paused        atomic.Bool   // the pause of the disk guard; not a stop
 	diskErrors    atomic.Uint64 // the failed measures
 	diskErrLogged atomic.Bool   // the first failed measure has a log line
+	pauseStarts   atomic.Uint64 // the pauses that have started
+	guard         *DiskGuard    // set before Run; the schedule reads it
 
 	// sessions holds the sessions of the batch in progress. The writer
 	// empties it at the start of each transaction.
