@@ -25,7 +25,7 @@ module github.com/cybagard/cyba-phantom
 // not in the release binaries. x/mod must stay at
 // v0.40.0 or later: earlier versions do not check every tile against its
 // parent in tlog.TileHashReader (GO-2026-6179). modernc.org/sqlite
-// v1.63.0 contains SQLite 3.54.1. The pull request that changes the
+// v1.64.0 contains SQLite 3.54.1. The pull request that changes the
 // modernc.org/sqlite version names the new SQLite version and its
 // sqlite.org CVE check. The second require block holds the indirect
 // modules.
@@ -37,10 +37,10 @@ require (
 	github.com/letsencrypt/pebble/v2 v2.10.3
 	go.uber.org/zap v1.28.0
 	go.yaml.in/yaml/v3 v3.0.6
-	golang.org/x/mod v0.43.0
-	golang.org/x/net v0.63.0
-	golang.org/x/sys v0.50.0
-	modernc.org/sqlite v1.63.0
+	golang.org/x/mod v0.44.0
+	golang.org/x/net v0.65.0
+	golang.org/x/sys v0.51.0
+	modernc.org/sqlite v1.64.0
 )
 
 require (
@@ -58,8 +58,8 @@ require (
 	github.com/zeebo/blake3 v0.2.4 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	go.uber.org/zap/exp v0.3.0 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
+	golang.org/x/crypto v0.61.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
