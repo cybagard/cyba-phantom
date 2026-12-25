@@ -122,24 +122,31 @@ type fenceSet struct {
 // serve makes, until the test ends. Each newACME call gets a fence of its own,
 // over the Storage of that call. Their close runs in a cleanup: call fenceCache
 // before the cleanup that waits for serve. Then the close runs after that wait
-// and before the removal of the temporary directory. A test that wraps newACME
-// itself sets its wrapper before the call. Take two launches in one test. The
-// fence of the first set over the second client closes after the second
-// temporary directory is removed. The fence of the second set below it closed
-// first.
+// and before the removal of the temporary directory.
+// The fence wraps the newACME field of seamsOf(t) as it is at the call.
+// So call fenceCache before the launch takes its copy of the seams.
+// A newACME wrapper that is set before the call runs inside the fence. It
+// gets the fenced Storage.
+// A wrapper that is set after the call and before the copy runs outside the
+// fence. To keep the fence, it calls the wrapper that it replaced, with
+// seams{newACME: prev}.orDefault().newACME.
+// A wrapper that is set after the copy does not run.
+// Take two launches in one test. The fence of the first set over the second
+// client closes after the second temporary directory is removed. The fence of
+// the second set below it closed first.
 func fenceCache(t *testing.T) *fenceSet {
 	t.Helper()
 	set := &fenceSet{}
-	old := newACME
-	newACME = func(ap listener.ACMEParams) (*listener.ACME, error) {
+	sm := seamsOf(t)
+	prev := sm.newACME
+	sm.newACME = func(ap listener.ACMEParams) (*listener.ACME, error) {
 		f := newCacheFence(ap.Storage)
 		set.mu.Lock()
 		set.fences = append(set.fences, f)
 		set.mu.Unlock()
 		ap.Storage = f
-		return old(ap)
+		return seams{newACME: prev}.orDefault().newACME(ap)
 	}
-	t.Cleanup(func() { newACME = old })
 	t.Cleanup(func() {
 		if set.atClose != nil {
 			set.atClose()
@@ -287,14 +294,17 @@ func TestTI03_FenceRefusesAfterClose(t *testing.T) {
 // state directory still exists.
 func TestTI03_LaunchGivesTheClientTheFence(t *testing.T) {
 	var got certmagic.Storage
-	oldNew := newACME
-	t.Cleanup(func() { newACME = oldNew })
-	newACME = func(ap listener.ACMEParams) (*listener.ACME, error) { got = ap.Storage; return oldNew(ap) }
 	for _, name := range []string{"launchServe", "launchViaServe"} {
 		got = nil
 		var closes int
 		var serveDone, rootExists bool
 		t.Run(name, func(t *testing.T) {
+			// The wrapper is set before the launch, so it runs inside the
+			// fence and sees the fenced Storage.
+			seamsOf(t).newACME = func(ap listener.ACMEParams) (*listener.ACME, error) {
+				got = ap.Storage
+				return seams{}.orDefault().newACME(ap)
+			}
 			https, plain, ca := openListeners(t)
 			cfg := serveCfg(t, https.Addr().String(), plain.Addr().String(), ca)
 			p := tempState(t, cfg)
@@ -334,9 +344,12 @@ func TestTI03_LaunchGivesTheClientTheFence(t *testing.T) {
 // client makes a file in the cache of that client only.
 func TestTI03_FenceForEachClient(t *testing.T) {
 	var got []certmagic.Storage
-	oldNew := newACME
-	t.Cleanup(func() { newACME = oldNew })
-	newACME = func(ap listener.ACMEParams) (*listener.ACME, error) { got = append(got, ap.Storage); return oldNew(ap) }
+	// The wrapper is set before the launches, so it runs inside the fence and
+	// sees the fenced Storage.
+	seamsOf(t).newACME = func(ap listener.ACMEParams) (*listener.ACME, error) {
+		got = append(got, ap.Storage)
+		return seams{}.orDefault().newACME(ap)
+	}
 	var dirs [2]string
 	for i := range dirs {
 		https, plain, ca := openListeners(t)
