@@ -169,6 +169,7 @@ internal/godebug
 internal/godebugs
 internal/goexperiment
 internal/goos
+internal/mediatype
 internal/msan
 internal/nettrace
 internal/oserror
