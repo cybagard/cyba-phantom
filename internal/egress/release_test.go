@@ -1483,10 +1483,10 @@ func transportForms(lit *ast.CompositeLit) []string {
 
 // TestTS21SourceHasNoDialerOutsideGuard scans the non-test files of the
 // module. The scan finds only the forms that the tables and cases of scanFile
-// list. A child process is not in the scan: os/exec, os.StartProcess or
-// syscall.ForkExec. A command can open a connection that the scan does not
-// see. The test also fails on each import from outside the module that is not
-// on release-imports.txt. It fails on each form problem of that file too.
+// list. A child process from os/exec or os.StartProcess is not in the scan. A
+// command can open a connection that the scan does not see. The test also
+// fails on each import from outside the module that is not on
+// release-imports.txt. It fails on each form problem of that file too.
 func TestTS21SourceHasNoDialerOutsideGuard(t *testing.T) {
 	checkImportList(t, moduleRoot(t), loadList(t, "release-imports.txt"))
 }
