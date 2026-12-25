@@ -109,6 +109,9 @@ func startLine(s *storePart, b *bundlePart, noAES bool, certLine string, acmeSet
 	if !s.Healthy() {
 		line += " — store not healthy"
 	}
+	if s.GuardClosed() {
+		line += " — disk guard not open"
+	}
 	if !b.Healthy() {
 		line += " — bundle not healthy"
 	}

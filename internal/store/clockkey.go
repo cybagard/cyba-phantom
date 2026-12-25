@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"math"
 	"time"
 
@@ -41,7 +42,10 @@ const (
 //
 // It refuses a writer with no state directory handle. Then it checks the stop
 // marker, as the start check of Run does. With a marker it returns that error,
-// and it reads and writes nothing.
+// and it reads and writes nothing. It does not stop the writer. It keeps the
+// marker in memory: the start check then fails with the marker error, also when
+// the operator removes the marker before the check. So the writer never runs
+// with no clock after a marker.
 //
 // A stored value that does not decode gives an *Error with a fixed rule. A
 // largest event or session rowid with no next rowid does the same. So does a
@@ -59,6 +63,9 @@ func (w *Writer) StartClock(src sensortime.Source) error {
 		return fail(writerName, ruleNoRecover)
 	}
 	if err := checkMarker(w.rec.State); err != nil {
+		if errors.Is(err, ErrStopMarker) {
+			w.markerSeen.Store(true)
+		}
 		return err
 	}
 	ctx := context.Background()
@@ -100,6 +107,29 @@ func (w *Writer) StartClock(src sensortime.Source) error {
 	}
 	w.lastCheck = res.State.BootClock
 	return nil
+}
+
+// StartCheck runs the start check of the writer one time and returns its error.
+// A stop marker or a failed check stops the writer, as Run does. Run then does
+// not run the check again. The caller must call StartCheck before Run, and not
+// at the same time as Run. A caller that wants a settled state when it reads
+// Healthy calls StartCheck after StartClock and before it starts Run.
+func (w *Writer) StartCheck() error {
+	err := w.runStart()
+	if err != nil {
+		w.stop(err)
+	}
+	w.startChecked.Store(true)
+	return err
+}
+
+// runStart is the start check. A marker that StartClock saw gives the marker
+// error also when the marker file is gone.
+func (w *Writer) runStart() error {
+	if w.markerSeen.Load() {
+		return ErrStopMarker
+	}
+	return w.start()
 }
 
 // writeKey writes the key of st in one transaction. A grace jump adds its
