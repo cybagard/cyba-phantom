@@ -63,17 +63,20 @@ func seedsIn(text []byte) [][]byte {
 // seed. The public key of the seed must be a key of class reference in the
 // trust set. The paths use "/" and are relative to root.
 //
-// The walk skips each entry named .git, a directory or a file. It holds the
-// object store of the version control, and no file of the tree. The walk also
-// skips each link and each file that is not regular. It does not follow links,
-// and a link has no bytes of its own. The build output, the test data and
-// the untracked files are in the scan. So a key cannot hide in a directory
-// that the version control ignores.
+// The walk skips each entry below root that is named .git, a directory or a
+// file. It holds the object store of the version control, and no file of the
+// tree. The walk also skips each link and each file below root that is not
+// regular. It does not follow these links, and a link has no bytes of its own.
+// The walk follows root when it is a link. It scans root also when it is
+// named .git. The build output, the test data and the untracked files are in
+// the scan. So a key cannot hide in a directory that the version control
+// ignores.
 //
 // An entry that is gone between the list and the read is not in the tree.
 // Tests in other packages make and remove temporary directories in the tree.
 // The scan skips such an entry. It stops with each other error. It stops with
-// the error of a root that does not exist.
+// the error of a root that does not exist. A file that moves during the walk
+// to a name that the walk has passed is not in that scan.
 //
 // The scan takes the trust set as a parameter. So a test can run it with the
 // trust set of a release build.
