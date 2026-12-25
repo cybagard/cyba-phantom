@@ -327,3 +327,87 @@ func TestTU31CapRunErrorCountsAsEarlyEnd(t *testing.T) {
 		t.Fatalf("%d early ends, want 1", s.EarlyEnds())
 	}
 }
+
+// idleRig makes a schedule with real cap steps. The cap is 10 % above the
+// database file. The run function counts the cap runs. A scheduled run does
+// nothing. bump rewrites each request row in place. The file stays the same.
+// The WAL gets larger than the 10 %. So the files are over the cap, but the
+// database file alone is not.
+func idleRig(t *testing.T) (r *rig, s *Schedule, f *fakeClock, runs *int, size int64, bump func()) {
+	t.Helper()
+	r = newRig(t, 8)
+	size = capFixture(t, r)
+	setMark(t, r.db, rollTDel.Add(-time.Hour))
+	s, f = fakeSchedule(t, r, time.UTC, rollTDel, nil)
+	s.limit = hangBound
+	check(t, s.SetMaxBytes(size*11/10, "events.db"))
+	runs = new(int)
+	serve := serveWithRun(r)
+	s.run = func(ctx context.Context, steps []retentionStep) error {
+		if len(steps) == fullSteps {
+			return nil
+		}
+		*runs++
+		return serve(ctx, steps)
+	}
+	s.begin(context.Background())
+	bump = func() {
+		mustExec(t, r.db, "UPDATE event SET body_prefix = randomblob(300) WHERE kind = 'request'")
+	}
+	return r, s, f, runs, size, bump
+}
+
+// T-U-31: a cap run that a check started finds the files at or below the cap.
+// It settled the WAL. The next 4 checks start no run, while only the WAL is
+// over the cap. So 5 checks give 1 cap run and 1 retention event. Then the
+// database file alone is over the cap, and the next check starts a cap run.
+func TestTU31CapRunWithNoWorkStartsNoRunForTheWALAlone(t *testing.T) {
+	r, s, f, runs, size, bump := idleRig(t)
+	for range 5 {
+		bump()
+		minutes(s, f, 1)
+	}
+	if n := retentionRows(t, r); *runs != 1 || n != 1 || s.CapUnmet() != (CapUnmet{}) || s.capLocked() {
+		t.Fatalf("%d cap runs, %d retention events, counts %+v; want 1, 1 and zero", *runs, n, s.CapUnmet())
+	}
+	s.maxBytes = size - 1
+	minutes(s, f, 1)
+	if *runs != 2 {
+		t.Fatalf("%d cap runs with the file over the cap, want 2", *runs)
+	}
+}
+
+// T-U-31: a cap run with work clears the state of the cap run with no work.
+// The file alone is over the cap, so the run has work. After it, the files are
+// over a new cap by the WAL alone. The next check starts a cap run.
+func TestTU31CapRunWithWorkClearsTheNoWorkState(t *testing.T) {
+	r, s, f, runs, size, bump := idleRig(t)
+	bump()
+	minutes(s, f, 1)
+	s.maxBytes = size * 8 / 10
+	minutes(s, f, 1)
+	if *runs != 2 || s.capIdle.Load() != 0 {
+		t.Fatalf("%d cap runs, state %d; want 2 and a clear state", *runs, s.capIdle.Load())
+	}
+	s.maxBytes = fileSize(filepath.Join(r.state, "events.db")) * 11 / 10
+	bump()
+	minutes(s, f, 1)
+	if *runs != 3 {
+		t.Fatalf("%d cap runs with the WAL over the new cap, want 3", *runs)
+	}
+}
+
+// T-U-31: a scheduled run clears the state of the cap run with no work. After
+// it, a check with only the WAL over the cap starts a cap run.
+func TestTU31ScheduledRunClearsTheNoWorkState(t *testing.T) {
+	_, s, f, runs, _, bump := idleRig(t)
+	bump()
+	minutes(s, f, 1)
+	f.advance(25 * time.Hour)
+	minutes(s, f, 1) // the scheduled run
+	bump()
+	minutes(s, f, 1)
+	if *runs != 2 {
+		t.Fatalf("%d cap runs after the scheduled run, want 2", *runs)
+	}
+}
