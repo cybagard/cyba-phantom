@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"net/http"
 	"runtime"
+	"runtime/metrics"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/cybagard/cyba-phantom/internal/bundle"
@@ -306,20 +309,145 @@ func callbackSpec() shapeSpec {
 // and a freed bundle would hide the cost of the site.
 func retainedOf(bd *bundle.Bundle) (uint64, *site) { return retainedBy(bd, buildSite) }
 
-// retainedBy is retainedOf for a site that build makes.
+// finalizerCounts gives the finalizers that the runtime queued and the ones
+// that have run. Both counts are for the whole process.
+func finalizerCounts() (queued, ran uint64) {
+	s := []metrics.Sample{
+		{Name: "/gc/finalizers/queued:finalizers"},
+		{Name: "/gc/finalizers/executed:finalizers"},
+	}
+	metrics.Read(s)
+	return s[0].Value.Uint64(), s[1].Value.Uint64()
+}
+
+// settleHeap frees the memory that is garbage now. After each collection, it
+// waits until each finalizer that the runtime queued has run. It has no time
+// limit. A finalizer can free an object or make another object garbage.
+// So it collects again until a collection queues no new finalizer. Then it
+// collects two more times. It does not wait for runtime.AddCleanup cleanups.
+func settleHeap() {
+	for {
+		was, _ := finalizerCounts()
+		runtime.GC()
+		queued, ran := finalizerCounts()
+		for ; ran < queued; _, ran = finalizerCounts() {
+			time.Sleep(time.Millisecond)
+		}
+		if queued == was {
+			break
+		}
+	}
+	runtime.GC()
+	runtime.GC()
+}
+
+// retainedBy is retainedOf for a site that build makes. Before each read,
+// settleHeap waits for the finalizers that its collections queue. A collection
+// during the build can queue one. That one can still change the result.
 func retainedBy(bd *bundle.Bundle, build func(*bundle.Bundle) *site) (uint64, *site) {
-	// Two collections free the memory of the pools, so it does not count.
 	var before, after runtime.MemStats
-	runtime.GC()
-	runtime.GC()
+	settleHeap()
 	runtime.ReadMemStats(&before)
 	s := build(bd)
-	runtime.GC()
-	runtime.GC()
+	settleHeap()
 	runtime.ReadMemStats(&after)
 	runtime.KeepAlive(bd)
 	runtime.KeepAlive(s)
 	return after.HeapAlloc - before.HeapAlloc, s
+}
+
+// lateFinalizer makes a 1 MiB object and sets a slow finalizer on it. The
+// channel closes when the finalizer has run. The object goes at the first
+// collection after the finalizer returns.
+func lateFinalizer() <-chan struct{} {
+	type held struct{ b []byte }
+	ran := make(chan struct{})
+	h := &held{make([]byte, 1<<20)}
+	runtime.SetFinalizer(h, func(*held) {
+		time.Sleep(200 * time.Millisecond)
+		close(ran)
+	})
+	return ran
+}
+
+// chainedFinalizers makes a 1 MiB object y with a slow finalizer. The
+// finalizer of a second object holds y. So y is garbage only after that
+// finalizer ran. The channel closes when the finalizer of y has run.
+func chainedFinalizers() <-chan struct{} {
+	type held struct{ b []byte }
+	ran := make(chan struct{})
+	y := &held{make([]byte, 1<<20)}
+	runtime.SetFinalizer(y, func(*held) {
+		time.Sleep(50 * time.Millisecond)
+		close(ran)
+	})
+	x := new([2]*int)
+	runtime.SetFinalizer(x, func(*[2]*int) {
+		time.Sleep(50 * time.Millisecond)
+		runtime.KeepAlive(y)
+	})
+	return ran
+}
+
+// manyFinalizers makes n small objects. Each finalizer sleeps 1 ms and holds
+// 8 KiB. The function gives a wait for the end of all finalizers.
+func manyFinalizers(n int) (wait func()) {
+	var ran atomic.Int32
+	spare := make([]*[2]*int, 0, 20*n)
+	for range n {
+		p, b := new([2]*int), make([]byte, 8<<10)
+		runtime.SetFinalizer(p, func(*[2]*int) {
+			time.Sleep(time.Millisecond)
+			runtime.KeepAlive(b)
+			ran.Add(1)
+		})
+		// The spare objects spread the finalizer objects over many spans.
+		for range 20 {
+			spare = append(spare, new([2]*int))
+		}
+	}
+	runtime.KeepAlive(spare)
+	return func() {
+		for int(ran.Load()) < n {
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
+// emptyBuildKeeps measures a build that keeps nothing. The build calls wait.
+// The test fails when retainedBy counts the memory that the finalizers free.
+func emptyBuildKeeps(t *testing.T, wait func()) {
+	t.Helper()
+	heap, _ := retainedBy(nil, func(*bundle.Bundle) *site {
+		wait()
+		return &site{}
+	})
+	// A fault is 1 MiB or more. A noise of a few KiB is not a fault.
+	if d := int64(heap); d < -16<<10 || d > 16<<10 {
+		t.Errorf("an empty build keeps %d bytes of heap", d)
+	}
+}
+
+// TestTS28RetainedByLateFinalizer makes its own finalizer on a 1 MiB object.
+// A sleep makes the finalizer late. Then it checks that retainedBy does not
+// count the memory that the finalizer frees.
+func TestTS28RetainedByLateFinalizer(t *testing.T) {
+	ran := lateFinalizer()
+	emptyBuildKeeps(t, func() { <-ran })
+}
+
+// TestTS28RetainedByManyFinalizers uses 200 small objects. Each one has a
+// finalizer that holds 8 KiB. The test fails when retainedBy reads the heap
+// before all of these finalizers ran.
+func TestTS28RetainedByManyFinalizers(t *testing.T) {
+	emptyBuildKeeps(t, manyFinalizers(200))
+}
+
+// TestTS28RetainedByFinalizerChain uses a finalizer that frees a 1 MiB object
+// only after a first finalizer ran. The object has a finalizer too.
+func TestTS28RetainedByFinalizerChain(t *testing.T) {
+	ran := chainedFinalizers()
+	emptyBuildKeeps(t, func() { <-ran })
 }
 
 // shape is a named route shape of a bundle at the route cap.
