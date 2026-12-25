@@ -2160,9 +2160,16 @@ func TestFillSendBufferIgnoresExpiredWriteDeadline(t *testing.T) {
 	}
 }
 
+// finalWriteBytes is the size of the last write of fillHandler. EAGAIN shows
+// that the send buffer is full at that moment only. Some systems grow the
+// buffer later, up to a maximum. The maximum of the send buffer and of the
+// receive buffer of the client is a few MiB each. This write is larger than
+// both together, so it cannot complete while the client does not read.
+const finalWriteBytes = 64 << 20
+
 // fillHandler hijacks its connection and fills the send buffer of the socket.
-// It sends on filled, and then it writes once more with no deadline. It sends
-// the error of this write on result.
+// It sends on filled, and then it writes finalWriteBytes with no deadline. It
+// sends the error of this write on result.
 // The connection is hijacked, so net/http does not close it at Close.
 type fillHandler struct{ filled, result chan error }
 
@@ -2183,7 +2190,7 @@ func (f fillHandler) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	f.filled <- nil
-	_, err = conn.Write(make([]byte, 32<<10))
+	_, err = conn.Write(make([]byte, finalWriteBytes))
 	f.result <- err
 }
 
