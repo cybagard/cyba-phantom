@@ -29,8 +29,9 @@ var errNeedRange = errors.New("store: the need of a pause run is out of range")
 // directory. It holds one open descriptor for each directory. A database file
 // in the state directory has no descriptor of its own. A measure calls Fstatfs
 // on these descriptors and does no path lookup. OpenDiskGuard sets all fields.
-// Nothing writes them later. So Use and the reads are safe for concurrent use,
-// until Close. dbName is the directory part of the database name.
+// After that, only tests change measure or fsRead. So Use and the reads are
+// safe for concurrent use, until Close. dbName is the directory part of the
+// database name.
 type DiskGuard struct {
 	dirs    []*os.File                      // state directory, log directory
 	dbDir   *os.File                        // nil: use dirs[0]
@@ -214,8 +215,9 @@ func fsUse(blocks, bfree, bavail, files, ffree uint64) float64 {
 // drops the events of both lanes with a count. The pause is not a stop.
 // Healthy and Err do not change, and no stop marker is made. A retention run
 // still runs. The caller calls SetDiskGuard one time, before Run. It calls it
-// before SetMaxBytes. If not, SetMaxBytes cannot check the directory of the
-// database name. A writer with no guard never pauses.
+// before SetMaxBytes. If not, SetMaxBytes does not check the directory of the
+// database name. Then a pause run can measure the file system of another
+// directory. A writer with no guard never pauses.
 func (w *Writer) SetDiskGuard(g *DiskGuard) {
 	if g != nil {
 		w.disk, w.guard = g.Use, g

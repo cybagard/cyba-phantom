@@ -97,7 +97,7 @@ type Schedule struct {
 var errCapName = errors.New("store: the cap needs the name of the database file in the state directory")
 
 // errCapDir is the refusal of SetMaxBytes for a database file that is not in
-// the directory of the disk guard.
+// the database directory that the disk guard opened.
 var errCapDir = errors.New("store: the database file is not in the directory of the disk guard")
 
 // mainFileSQL gives the file of the main database of a connection.
@@ -112,7 +112,8 @@ const mainFileSQL = "SELECT file FROM pragma_database_list WHERE name = 'main'"
 // it returns an error and sets nothing. With a disk guard, the directory of rel
 // must be the directory that the guard opened. If not, it returns errCapDir
 // and sets nothing. It writes no field of the guard. Call it before Run starts.
-// Call SetDiskGuard before it, so that the call sees the guard.
+// Call SetDiskGuard before it. If not, the call does not check the directory.
+// Then a pause run can measure the file system of another directory.
 func (s *Schedule) SetMaxBytes(n int64, rel string) error {
 	if n <= 0 {
 		s.maxBytes, s.dbRel = 0, ""
@@ -330,10 +331,10 @@ func (s *Schedule) checkCap(ctx context.Context, st time.Time) bool {
 // does not count. A pause starts no run while the block use of the database
 // file system is below the line. A run that ends with an error, or that counts
 // the reason fault, does not finish the pause. The next check starts a run
-// again. A pause that has had its finished run and still
-// holds writes one fixed log line for each pause. A resume and a new pause
-// start a new run, because the count of pause starts is not the same. The run
-// counts no cap reason and sets no lock.
+// again. A pause that has had its finished run and still holds writes one
+// fixed log line for each pause. A resume and a new pause start a new run,
+// because the count of pause starts is not the same. The run counts no cap
+// reason and sets no lock.
 func (s *Schedule) checkPause(ctx context.Context, st time.Time) {
 	g := s.w.guard
 	if s.maxBytes <= 0 || g == nil || !s.w.paused.Load() {

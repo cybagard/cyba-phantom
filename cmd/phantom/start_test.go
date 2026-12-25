@@ -1393,9 +1393,9 @@ func TestTI16_StartOpensTheGuard(t *testing.T) {
 	}
 }
 
-// T-I-16: start gives the store path to the guard. The guard then holds the
-// directory of a store path with a directory part. The cap accepts that path,
-// and the guard measures the directory.
+// T-I-16: start gives the store path to the guard. The test checks the name
+// that the guard gets, a guard that is not nil and a cap with no error. A
+// measure of the guard then gives no error.
 func TestTI16_StartGivesTheStorePathToTheGuard(t *testing.T) {
 	p := testParams(t, "db/events.db")
 	if err := os.Mkdir(filepath.Join(p.Root, "db"), 0o700); err != nil {
