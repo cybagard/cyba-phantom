@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -12,6 +13,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -384,14 +387,125 @@ func TestTP12CapFlood(t *testing.T) {
 	}
 }
 
-// settle waits until the writer has taken each event off the queue.
-func settle(t testing.TB, q *event.Queue) {
-	t.Helper()
-	for end := time.Now().Add(5 * time.Second); q.Bytes() != (event.Bytes{}); {
-		if time.Now().After(end) {
-			t.Fatal("the writer did not take the events")
+// startWriter runs the writer of rig until ctx ends or the queue is closed.
+// The first result tells why the writer is not running. That is the error
+// that stopped it, or the return of its Run. It is nil while the writer
+// runs. The channel gets the result of Run.
+func startWriter(ctx context.Context, rig storeRig) (func() error, <-chan error) {
+	done := make(chan error, 1)
+	var ended atomic.Pointer[error]
+	go func() {
+		err := rig.w.Run(ctx)
+		ended.Store(&err)
+		done <- err
+	}()
+	return func() error {
+		if err := rig.w.Err(); err != nil {
+			return fmt.Errorf("the writer stopped: %w", err)
+		}
+		if p := ended.Load(); p != nil {
+			return fmt.Errorf("the writer returned: %v", *p)
+		}
+		return nil
+	}, done
+}
+
+// settled waits until the writer has taken each event off the queue. It has
+// no time limit, so a slow writer is not a fault. It gives the error of
+// stopped at once when the writer is not running.
+func settled(q *event.Queue, stopped func() error) error {
+	for {
+		if err := stopped(); err != nil {
+			return err
+		}
+		if q.Bytes() == (event.Bytes{}) {
+			return nil
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// countAtLeast waits until count gives at least want, and gives that count. It
+// has no time limit. It gives the error of stopped at once when the writer is
+// not running.
+func countAtLeast(count func() int, want int, stopped func() error) (int, error) {
+	for {
+		if err := stopped(); err != nil {
+			return 0, err
+		}
+		if n := count(); n >= want {
+			return n, nil
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// settle fails the test when settled gives an error.
+func settle(t testing.TB, q *event.Queue, stopped func() error) {
+	t.Helper()
+	if err := settled(q, stopped); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestTP12SettleFailsWhenTheWriterStops checks the wait of T-P-12 for events on
+// the queue. A slow writer is waited for. A stopped writer fails the wait at
+// once with its error, while the queue still holds the events.
+func TestTP12SettleFailsWhenTheWriterStops(t *testing.T) {
+	rig := newStoreRig(t)
+	e := newCBEnv(t)
+	h := NewWithDayKey(e.h.src, &fallbackFn{}, rig.q, rig.dk)
+	h.SetRing(e.h.ring)
+	serve(t, h, cbReq(http.MethodGet, cbRoutePath, posQuery, e.mint(t, time.Now())))
+	if rig.q.Bytes() == (event.Bytes{}) {
+		t.Fatal("the queue holds no event")
+	}
+	// A slow writer takes the event late. The wait returns after that.
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		for ok := true; ok; _, ok = rig.q.TryTake() {
+		}
+	}()
+	if err := settled(rig.q, func() error { return nil }); err != nil || rig.q.Bytes() != (event.Bytes{}) {
+		t.Fatalf("a slow writer: error %v, queue %+v", err, rig.q.Bytes())
+	}
+	// A writer that stops while the event is on the queue fails the wait.
+	serve(t, h, cbReq(http.MethodGet, cbRoutePath, posQuery, e.mint(t, time.Now())))
+	calls, boom := 0, errors.New("the writer stopped: boom")
+	res := make(chan error, 1)
+	go func() {
+		res <- settled(rig.q, func() error {
+			if calls++; calls > 3 {
+				return boom
+			}
+			return nil
+		})
+	}()
+	var err error
+	select {
+	case err = <-res:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the wait did not end when the writer stopped")
+	}
+	if err != boom || rig.q.Bytes() == (event.Bytes{}) {
+		t.Fatalf("a writer that stops: error %v, queue %+v", err, rig.q.Bytes())
+	}
+	// The wait for leaves has the same two rules.
+	n := 0
+	slow := func() int { n++; return n }
+	if got, err := countAtLeast(slow, 5, func() error { return nil }); err != nil || got != 5 {
+		t.Fatalf("a slow count: %d, error %v", got, err)
+	}
+	if _, err := countAtLeast(func() int { return 0 }, 1, func() error { return boom }); err != boom {
+		t.Fatalf("a count with a stopped writer: error %v", err)
+	}
+	// A writer whose Run has returned is not running.
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped, done := startWriter(ctx, rig)
+	cancel()
+	<-done
+	if err := stopped(); err == nil || !strings.Contains(err.Error(), "the writer returned") {
+		t.Fatalf("a writer that returned: error %v", err)
 	}
 }
 
@@ -407,8 +521,7 @@ func TestTP12CapLeaves(t *testing.T) {
 	h.SetRing(e.h.ring)
 	var clock time.Duration
 	h.mono = func() time.Duration { return clock }
-	done := make(chan error, 1)
-	go func() { done <- rig.w.Run(context.Background()) }()
+	stopped, done := startWriter(context.Background(), rig)
 	const rate, keys, seconds = 100, 50, 5
 	const leafQuery = "SELECT count(*) FROM event WHERE kind = 'callback' AND leaf_index IS NOT NULL"
 	admitted, stored := 0, 0
@@ -421,16 +534,15 @@ func TestTP12CapLeaves(t *testing.T) {
 		before := h.capped.Load()
 		serve(t, h, r)
 		admitted += int(1 - (h.capped.Load() - before))
-		settle(t, rig.q)
+		settle(t, rig.q, stopped)
 		if i%rate != rate-1 {
 			continue
 		}
 		// The end of the second: wait for the leaves of the admitted events.
-		leaves := 0
-		for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-			if leaves = countOf(t, rig.db, leafQuery); leaves >= admitted || time.Now().After(end) {
-				break
-			}
+		// A slow writer is waited for. A writer that stops fails the test.
+		leaves, err := countAtLeast(func() int { return countOf(t, rig.db, leafQuery) }, admitted, stopped)
+		if err != nil {
+			t.Fatal(err)
 		}
 		perSecond[s], stored = leaves-stored, leaves
 	}
@@ -582,14 +694,13 @@ func BenchmarkCallbackRows(b *testing.B) {
 	h.SetRing(e.h.ring)
 	var clock time.Duration
 	h.mono = func() time.Duration { return clock }
-	done := make(chan error, 1)
-	go func() { done <- rig.w.Run(context.Background()) }()
+	stopped, done := startWriter(context.Background(), rig)
 	texts := make([]string, n)
 	for i := range n {
 		r := get("/t", "example.com")
 		r.RemoteAddr = addr4(i)
 		texts[i] = tokenRE.FindString(serve(b, h, r).Body.String())
-		settle(b, rig.q)
+		settle(b, rig.q, stopped)
 	}
 	for end := time.Now().Add(10 * time.Second); countOf(b, rig.db, "SELECT count(*) FROM mint") < n; time.Sleep(time.Millisecond) {
 		if time.Now().After(end) {
@@ -603,7 +714,7 @@ func BenchmarkCallbackRows(b *testing.B) {
 		r := cbReq(http.MethodGet, cbRoutePath, posQuery, tok)
 		r.RemoteAddr = addr4(i)
 		serve(b, h, r)
-		settle(b, rig.q)
+		settle(b, rig.q, stopped)
 	}
 	// The rows are the render requests, then a request and a callback row for
 	// each callback.
@@ -613,7 +724,7 @@ func BenchmarkCallbackRows(b *testing.B) {
 		r := cbReq(http.MethodGet, cbRoutePath, posQuery, refusedText(tok))
 		r.RemoteAddr = addr4(i)
 		serve(b, h, r)
-		settle(b, rig.q)
+		settle(b, rig.q, stopped)
 	}
 	rig.q.Close()
 	if err := <-done; err != nil || !rig.w.Healthy() {

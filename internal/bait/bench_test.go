@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/cybagard/cyba-phantom/internal/bundle"
@@ -306,20 +307,65 @@ func callbackSpec() shapeSpec {
 // and a freed bundle would hide the cost of the site.
 func retainedOf(bd *bundle.Bundle) (uint64, *site) { return retainedBy(bd, buildSite) }
 
-// retainedBy is retainedOf for a site that build makes.
+// settleHeap frees the memory that is garbage now. Two collections free the
+// memory of the pools. A finalizer that an earlier test left runs late under
+// load, and its object goes at a later collection. So the function waits for
+// the finalizers that the collections queued, twice, then collects again.
+func settleHeap() {
+	for range 2 {
+		ran := make(chan struct{})
+		func() {
+			p := new([2]*int)
+			runtime.SetFinalizer(p, func(*[2]*int) { close(ran) })
+		}()
+		runtime.GC()
+		<-ran
+	}
+	runtime.GC()
+	runtime.GC()
+}
+
+// retainedBy is retainedOf for a site that build makes. A finalizer that is
+// late does not change the result (see settleHeap).
 func retainedBy(bd *bundle.Bundle, build func(*bundle.Bundle) *site) (uint64, *site) {
-	// Two collections free the memory of the pools, so it does not count.
 	var before, after runtime.MemStats
-	runtime.GC()
-	runtime.GC()
+	settleHeap()
 	runtime.ReadMemStats(&before)
 	s := build(bd)
-	runtime.GC()
-	runtime.GC()
+	settleHeap()
 	runtime.ReadMemStats(&after)
 	runtime.KeepAlive(bd)
 	runtime.KeepAlive(s)
 	return after.HeapAlloc - before.HeapAlloc, s
+}
+
+// lateFinalizer makes a 1 MiB object that a slow finalizer holds. The channel
+// closes when the finalizer has run. The object goes at the next collection.
+func lateFinalizer() <-chan struct{} {
+	type held struct{ b []byte }
+	ran := make(chan struct{})
+	h := &held{make([]byte, 1<<20)}
+	runtime.SetFinalizer(h, func(*held) {
+		time.Sleep(200 * time.Millisecond)
+		close(ran)
+	})
+	return ran
+}
+
+// TestTS28RetainedByLateFinalizer checks that retainedBy does not count the
+// memory that a finalizer of an earlier test frees. Under host load such a
+// finalizer runs late. So the memory went at the second read, and the heap
+// of the build seemed lower than its count.
+func TestTS28RetainedByLateFinalizer(t *testing.T) {
+	ran := lateFinalizer()
+	heap, _ := retainedBy(nil, func(*bundle.Bundle) *site {
+		<-ran
+		return &site{}
+	})
+	// The finalizer holds 1 MiB. A few bytes of noise are not a fault.
+	if d := int64(heap); d < -1<<10 || d > 1<<10 {
+		t.Errorf("an empty build keeps %d bytes of heap", d)
+	}
 }
 
 // shape is a named route shape of a bundle at the route cap.
