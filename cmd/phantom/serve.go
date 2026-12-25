@@ -102,8 +102,9 @@ func startCerts(ctx context.Context, sm seams, cfg *config.Config, c content, p 
 }
 
 // startLine gives the start line. It adds one part for each state that is
-// not healthy. certLine is the line that startCerts gave. acmeSet is true when
-// the certificate client exists.
+// not healthy, and one when the disk guard did not open. certLine is
+// the line that startCerts gave. acmeSet is true when the certificate client
+// exists.
 func startLine(s *storePart, b *bundlePart, noAES bool, certLine string, acmeSet bool) string {
 	line := "phantom: started"
 	if !s.Healthy() {

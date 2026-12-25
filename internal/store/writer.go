@@ -232,8 +232,9 @@ func NewWriterWithDayKey(db *sql.DB, q *event.Queue, bodyPrefix bool, log *slog.
 // The two other places that take the tick do the same. A shutdown writes the
 // key after its last batch, when the writer has not stopped.
 //
-// Before the first write, Run does the start check (see start). A stop marker or
-// a failed check stops the writer, and Run goes to the stopped state at once.
+// Before the first write, Run does the start check (see StartCheck). A stop
+// marker or a failed check stops the writer, and Run goes to the stopped state
+// at once.
 // When StartCheck has run before Run, Run does not run the check again. It goes
 // to the stopped state if StartCheck stopped the writer.
 //

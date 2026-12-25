@@ -43,9 +43,8 @@ const (
 // It refuses a writer with no state directory handle. Then it checks the stop
 // marker, as the start check of Run does. With a marker it returns that error,
 // and it reads and writes nothing. It does not stop the writer. It keeps the
-// marker in memory. The start check then fails with the marker error. This
-// holds also when the operator removes the marker before the check. So the
-// writer never runs with no clock after a marker.
+// marker in memory. A later start check then fails with the marker error.
+// This holds also when the operator removes the marker before the check.
 //
 // A stored value that does not decode gives an *Error with a fixed rule. A
 // largest event or session rowid with no next rowid does the same. So does a
