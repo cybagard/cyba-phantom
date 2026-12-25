@@ -59,9 +59,10 @@ type PublishTarget struct {
 
 // publishOption changes the publisher. Only the tests use it, through
 // newPublisher. It sets the clock, the jitter, the timeout, the trusted roots,
-// the dial address, and the dialers. NewPublisher takes no option, so no caller
-// outside the package can change a dialer. The dialer of each target in
-// NewPublisher is egress.ItemDialer with the list of that target.
+// the dial address, the dialers, and the request context. NewPublisher takes no
+// option, so no caller outside the package can change a dialer. The dialer of
+// each target in NewPublisher is egress.ItemDialer with the list of that
+// target.
 type publishOption func(*publishConfig)
 
 type publishConfig struct {
@@ -98,12 +99,13 @@ type Publisher struct {
 	clients  []*http.Client // one for each target, each with its own transport
 	interval time.Duration
 	timeout  time.Duration
-	// Only the tests set reqCtx. If it is nil, Send uses a timeout context.
-	reqCtx func(int, time.Duration) (context.Context, context.CancelFunc)
-	log    *slog.Logger
-	now    func() time.Time
-	jitter func() float64
-	wake   chan struct{}
+	// Only the tests set requestCtx. If it is nil, Send makes a timeout
+	// context.
+	requestCtx func(int, time.Duration) (context.Context, context.CancelFunc)
+	log        *slog.Logger
+	now        func() time.Time
+	jitter     func() float64
+	wake       chan struct{}
 }
 
 // NewPublisher makes the publisher for the targets of spool, in the same order.
@@ -139,7 +141,7 @@ func newPublisher(spool *Spool, targets []PublishTarget, interval time.Duration,
 	if len(targets) != len(spool.targets) {
 		return nil, refuse("the targets are not the targets of the spool")
 	}
-	p := &Publisher{spool: spool, interval: interval, timeout: cfg.timeout, reqCtx: cfg.requestCtx, log: log, now: cfg.now, jitter: cfg.jitter,
+	p := &Publisher{spool: spool, interval: interval, timeout: cfg.timeout, requestCtx: cfg.requestCtx, log: log, now: cfg.now, jitter: cfg.jitter,
 		state: make([]backoffState, len(targets)), wake: make(chan struct{}, 1)}
 	seen := make(map[string]bool, len(targets))
 	for i, t := range targets {
@@ -230,8 +232,8 @@ func (p *Publisher) Send(target string, _ uint64, note []byte) error {
 		ctx    context.Context
 		cancel context.CancelFunc
 	)
-	if p.reqCtx != nil {
-		ctx, cancel = p.reqCtx(i, p.timeout)
+	if p.requestCtx != nil {
+		ctx, cancel = p.requestCtx(i, p.timeout)
 	} else {
 		ctx, cancel = context.WithTimeout(context.Background(), p.timeout)
 	}

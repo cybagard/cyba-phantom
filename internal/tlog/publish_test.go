@@ -924,8 +924,8 @@ func TestTS13_TokenAndErrors(t *testing.T) {
 	checkTokenAndErrors(t)
 }
 
-// slowSetup makes each connect of each target wait 100 ms before it starts. The
-// wait is in the control function, so it comes before the connect.
+// slowSetup makes each connection of each target wait 100 ms before it
+// starts. The wait is in the control function, so it comes before the dial.
 func slowSetup(c *publishConfig) {
 	c.dialerFor = func(_ int, d *net.Dialer) *net.Dialer {
 		slow := *d
@@ -942,9 +942,49 @@ func slowSetup(c *publishConfig) {
 	}
 }
 
-// T-S-13: the checks of the test above, with a slow connect for each target.
+// T-S-13: the checks of the test above, with a slow start of each connection.
 func TestTS13_TokenAndErrorsSlowSetup(t *testing.T) {
 	checkTokenAndErrors(t, slowSetup)
+}
+
+// T-S-13: the stall target sends no response bytes when its request context
+// ends. The client half-closes the TLS connection after the request arrived.
+// A handler that returns would write a 200 response before it closes.
+func TestTS13_StallTargetSendsNoResponse(t *testing.T) {
+	f := newTarget(t)
+	f.stall = make(chan struct{})
+	f.arrived = make(chan struct{}, 1)
+	t.Cleanup(func() { close(f.stall) })
+	pool := x509.NewCertPool()
+	pool.AddCert(f.Certificate())
+	conn, err := tls.Dial("tcp", f.Listener.Addr().String(), &tls.Config{RootCAs: pool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "PUT /put HTTP/1.1\r\nHost: "+f.Listener.Addr().String()+"\r\nContent-Length: 1\r\n\r\n1"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-f.arrived:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the request did not reach the handler")
+	}
+	if err := conn.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	// The deadline only bounds a hang. The check is on the bytes that we read.
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(conn)
+	if len(got) != 0 {
+		t.Fatalf("read %d bytes %q, want none", len(got), got)
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		t.Fatalf("the server did not end the request: %v", err)
+	}
 }
 
 func checkTokenAndErrors(t *testing.T, opts ...publishOption) {
@@ -959,7 +999,9 @@ func checkTokenAndErrors(t *testing.T, opts ...publishOption) {
 	t.Cleanup(func() { close(stall.stall) })
 	linkLocal.alias = "https://169.254.169.254:8443/put"
 	// The default timeout bounds the targets that answer. The deadline of the
-	// stall target ends after its request reached the handler.
+	// stall target ends after its request reached the handler. The channel
+	// fired closes just before that end.
+	fired := make(chan struct{})
 	stallDeadline := func(i int, timeout time.Duration) (context.Context, context.CancelFunc) {
 		if i != 3 {
 			return context.WithTimeout(context.Background(), timeout)
@@ -968,6 +1010,7 @@ func checkTokenAndErrors(t *testing.T, opts ...publishOption) {
 		go func() {
 			select {
 			case <-stall.arrived:
+				close(fired)
 				cancel(context.DeadlineExceeded)
 			case <-ctx.Done():
 			}
@@ -982,6 +1025,13 @@ func checkTokenAndErrors(t *testing.T, opts ...publishOption) {
 		err := e.spool.Publish(i, e.pub)
 		if (err == nil) != (i == 0) {
 			t.Fatalf("target %d: err = %v", i, err)
+		}
+		if i == 3 {
+			select {
+			case <-fired:
+			default:
+				t.Error("the stall deadline did not end because the request arrived")
+			}
 		}
 		if err != nil {
 			e.assertClean(t, "error of target "+strconv.Itoa(i), err.Error())
