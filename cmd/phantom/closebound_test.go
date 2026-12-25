@@ -122,13 +122,25 @@ func TestTU18_CloseTimeIsBound(t *testing.T) {
 	}
 }
 
-// TestTU18_DefaultServedStep checks that a nil served field gives the served
-// package variable. No test sets that variable, so this test reads it only.
+// TestTU18_DefaultServedStep checks that a nil served field gives a step that
+// is not nil and returns within netWait. It also checks that a set step stays
+// in place.
 func TestTU18_DefaultServedStep(t *testing.T) {
-	got := reflect.ValueOf(seams{}.orDefault().served).Pointer()
-	want := reflect.ValueOf(served).Pointer()
-	if got != want {
-		t.Errorf("the default served step is at %#x, want the served variable at %#x", got, want)
+	step := seams{}.orDefault().served
+	if step == nil {
+		t.Fatal("the default served step is nil")
+	}
+	done := make(chan struct{})
+	go func() { step(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(netWait):
+		t.Fatalf("the default served step did not return in %v", netWait)
+	}
+	var calls int
+	seams{served: func() { calls++ }}.orDefault().served()
+	if calls != 1 {
+		t.Errorf("the set served step ran %d times, want 1", calls)
 	}
 }
 

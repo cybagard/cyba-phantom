@@ -33,7 +33,20 @@
 #
 # The marker "nostmts" is for a package with no statements. It passes when
 # the package has no Go files and no cgo files in both builds. With no
-# argument, it also passes when the profile has no line for the package.
+# argument, it can also pass when the package has Go files or cgo files.
+# Then go tool cover must find 0 cover blocks in each of these files in the
+# -race build. Also, the profile must have no line for the package. The gate
+# takes the block count from the source, not from the profile. It reads only
+# the declaration that go tool cover adds after the last source line. Thus
+# text in a string or comment does not count. A file with only an empty
+# function has a block, so the package fails.
+#
+# Test code runs as the same user as the gate. It can change the profile
+# file after go test ends and before the gate reads it. A child process that
+# waits for go to exit can do this, for example. Test code can also change
+# the source files that the gate reads after go test. The gate does not find
+# these changes. The control is the review of test code. Such code could
+# also change this script.
 #
 # The gate fails, with one line that names the package, when:
 #   - a package is below its floor;
@@ -46,6 +59,11 @@
 #   - a package with a number as its floor has no coverage data;
 #   - a nostmts row names a package that has Go files, with an argument;
 #   - a nostmts row names a package that has a profile line, with no argument;
+#   - a nostmts row names a package with a cover block in a Go file or cgo
+#     file, with no argument. This holds also with no profile line for it;
+#   - go tool cover fails on a file of a nostmts package, with no argument;
+#   - the gate has no cover result for a nostmts package with Go files or
+#     cgo files, with no argument;
 #   - a package of the 07 §1 set has a floor below 80 or the marker;
 #   - a floor is not nostmts or a number from 0 to 100.
 # It also fails when the test run fails, the profile file cannot be read,
@@ -131,6 +149,31 @@ go list -race -f "$fmt" ./... >"$work/mlist" || exit 1
 go list -race -f "$one" ./... >"$work/mfiles" || exit 1
 printf '%s\n' "$floors" >"$work/floors"
 
+# With no argument, count the cover blocks of each Go file and cgo file of a
+# nostmts package. The count is on the last "Count" line of the output of go
+# tool cover. That line is in the declaration that the tool adds after the
+# source. A line "<package> <count or error> <file name>" is the result for a
+# file.
+: >"$work/blocks"
+if [ "$given" = 0 ]; then
+  awk '$1 !~ /^#/ && $2 == "nostmts" { print $1 }' "$work/floors" >"$work/nostmts"
+  paths='{{range .GoFiles}}{{$.ImportPath}}{{"\t"}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}{{range .CgoFiles}}{{$.ImportPath}}{{"\t"}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}'
+  go list -race -f "$paths" ./... >"$work/mpaths" || exit 1
+  while IFS=$'\t' read -r ip path; do
+    rp="${ip#"$module"}"
+    rp="${rp#/}"
+    [ -n "$rp" ] || rp="."
+    grep -qxF -- "$rp" "$work/nostmts" || continue
+    n=error
+    if out="$(go tool cover -mode=set -var=GoCover "$path" 2>/dev/null)"; then
+      n="$(printf '%s\n' "$out" | awk '
+        /^\tCount     \[[0-9]+\]uint32$/ { l = $0 }
+        END { if (l == "") print "error"; else { sub(/^\tCount     \[/, "", l); sub(/\].*/, "", l); print l } }')"
+    fi
+    printf '%s %s %s\n' "$rp" "$n" "${path##*/}" >>"$work/blocks"
+  done <"$work/mpaths"
+fi
+
 awk -v module="$module" -v required="$required" -v given="$given" '
   BEGIN {
     n = split(required, r, " ")
@@ -179,6 +222,13 @@ awk -v module="$module" -v required="$required" -v given="$given" '
   }
   FILENAME == ARGV[6] {                      # measured build: one file a line
     allow[rel($1) SUBSEP rest($0, $1)] = 1
+    next
+  }
+  FILENAME == ARGV[7] {                      # cover blocks of a nostmts file
+    name = $0; sub(/^[^ ]+ [^ ]+ /, "", name)
+    nfile[$1]++
+    if ($2 == "error") { if (!($1 in cbad)) cbad[$1] = "go tool cover fails on " name }
+    else if ($2 + 0 > 0 && !($1 in cbad)) cbad[$1] = "has a cover block in " name
     next
   }
   {                                          # the profile
@@ -236,11 +286,20 @@ awk -v module="$module" -v required="$required" -v given="$given" '
         continue
       }
       if (f == "nostmts") {
-        if (mfiles[p] == "[] []" || (!given && !(p in hasline))) {
+        if (mfiles[p] == "[] []") {
           print "coverage: " p " has no statements"; continue
         }
-        if (given) fail(p " is marked nostmts but has Go files")
-        else fail(p " is marked nostmts but the profile has a line for it")
+        if (given) { fail(p " is marked nostmts but has Go files"); continue }
+        if (p in hasline) {
+          fail(p " is marked nostmts but the profile has a line for it")
+          continue
+        }
+        if (p in cbad) { fail(p " is marked nostmts but " cbad[p]); continue }
+        if (!(p in nfile)) {
+          fail(p " is marked nostmts but the gate has no cover result for it")
+          continue
+        }
+        print "coverage: " p " has no statements"
         continue
       }
       if (total[p] == 0) {
@@ -258,4 +317,4 @@ awk -v module="$module" -v required="$required" -v given="$given" '
       if (!(rows[i] in mlist)) fail("stale row " rows[i])
     exit bad
   }
-' "$work/floors" "$work/rdeps" "$work/mdeps" "$work/rlist" "$work/mlist" "$work/mfiles" "$profile"
+' "$work/floors" "$work/rdeps" "$work/mdeps" "$work/rlist" "$work/mlist" "$work/mfiles" "$work/blocks" "$profile"
