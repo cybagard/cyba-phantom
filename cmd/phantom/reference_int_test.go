@@ -81,8 +81,8 @@ func keyFilesIn(root string, trust bundle.TrustSet) ([]string, error) {
 	return scanTree(os.DirFS(root), trust)
 }
 
-// goneEntry gives nil when err says that the entry at p does not exist and p
-// is not the root ("."). It gives err in each other case.
+// goneEntry gives nil when err says that the entry at p does not exist. The
+// root (".") is not such an entry. It gives err in each other case.
 func goneEntry(p string, err error) error {
 	if p != "." && errors.Is(err, fs.ErrNotExist) {
 		return nil
