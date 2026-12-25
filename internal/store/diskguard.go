@@ -216,8 +216,9 @@ func fsUse(blocks, bfree, bavail, files, ffree uint64) float64 {
 // Healthy and Err do not change, and no stop marker is made. A retention run
 // still runs. The caller calls SetDiskGuard one time, before Run. It calls it
 // before SetMaxBytes. If not, SetMaxBytes does not check the directory of the
-// database name. Then a pause run can measure the file system of another
-// directory. A writer with no guard never pauses.
+// database name. Then a guard for another directory starts no pause run, and
+// one line shows it. A guard for the same directory starts the pause run. A
+// writer with no guard never pauses.
 func (w *Writer) SetDiskGuard(g *DiskGuard) {
 	if g != nil {
 		w.disk, w.guard = g.Use, g

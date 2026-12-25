@@ -57,9 +57,16 @@ func newPauseTrig(t *testing.T, capBytes int64) *pauseTrig {
 // before SetMaxBytes, as the start of the process does.
 func newPauseTrigAt(t *testing.T, capBytes int64, rel string) *pauseTrig {
 	t.Helper()
+	return newPauseTrigOrder(t, capBytes, rel, rel, false)
+}
+
+// newPauseTrigOrder opens the guard for guardRel and puts the database at rel.
+// With capFirst, it calls SetMaxBytes before SetDiskGuard.
+func newPauseTrigOrder(t *testing.T, capBytes int64, rel, guardRel string, capFirst bool) *pauseTrig {
+	t.Helper()
 	r := newRigAt(t, rel)
 	check(t, r.root.Mkdir("tlog", 0o700))
-	g, err := OpenDiskGuard(r.root, "tlog", rel)
+	g, err := OpenDiskGuard(r.root, "tlog", guardRel)
 	check(t, err)
 	t.Cleanup(func() { g.Close() })
 	p := &pauseTrig{r: r, g: g, fs: &fsFake{blocks: map[*os.File]uint64{}, inodes: map[*os.File]uint64{}}}
@@ -67,8 +74,13 @@ func newPauseTrigAt(t *testing.T, capBytes int64, rel string) *pauseTrig {
 	start := time.Date(2027, 2, 11, 12, 0, 0, 0, time.UTC)
 	setMark(t, r.db, start.Add(-time.Hour))
 	p.s, p.f = fakeSchedule(t, r, time.UTC, start, slog.New(slog.NewTextHandler(&p.log, nil)))
+	if capFirst {
+		check(t, p.s.SetMaxBytes(capBytes, rel))
+	}
 	r.w.SetDiskGuard(g)
-	check(t, p.s.SetMaxBytes(capBytes, rel))
+	if !capFirst {
+		check(t, p.s.SetMaxBytes(capBytes, rel))
+	}
 	// SetDiskGuard sets disk, so this goes after it.
 	r.w.disk = func() (float64, error) { return p.use, nil }
 	kind := ""
@@ -182,6 +194,38 @@ func TestTU31SetMaxBytesWiresTheDirectoryOfTheDatabaseFile(t *testing.T) {
 	q.want(t)
 }
 
+// T-U-31: a cap set before the guard, for a name in another directory than the
+// guard opened, starts no pause run. One fixed line shows it, with no path. The
+// counts stay zero. Both file systems are at 95 %.
+func TestTU31CapBeforeTheGuardForAnotherDirectoryStartsNoPauseRun(t *testing.T) {
+	p := newPauseTrigOrder(t, 1<<40, "sub/events.db", "events.db", true)
+	p.fsUse(p.g.dbFS(), 950, 0)
+	p.fsUse(p.g.dirs[0], 950, 0)
+	p.pause(true)
+	minutes(p.s, p.f, 5)
+	p.want(t)
+	line := "retention pause run is off: cap name not in guard dir"
+	if n := strings.Count(p.log.String(), line); n != 1 || strings.Contains(p.log.String(), p.r.state) {
+		t.Fatalf("%d lines, log %q; want 1 with no state path", n, p.log.String())
+	}
+	if p.s.CapUnmet() != (CapUnmet{}) || p.s.EarlyEnds() != 0 || p.r.w.DiskCheckErrors() != 0 || retentionRows(t, p.r) != 0 {
+		t.Fatalf("counts %+v, early ends %d, disk errors %d; want zero", p.s.CapUnmet(), p.s.EarlyEnds(), p.r.w.DiskCheckErrors())
+	}
+}
+
+// T-U-31: a cap set before the guard, for a name in the directory of the guard,
+// still starts one pause run.
+func TestTU31CapBeforeTheGuardForTheSameDirectoryStartsOnePauseRun(t *testing.T) {
+	p := newPauseTrigOrder(t, 1<<40, "sub/events.db", "sub/events.db", true)
+	p.fsUse(p.g.dbFS(), 950, 0)
+	p.pause(true)
+	minutes(p.s, p.f, 5)
+	p.want(t, "12:01 pause")
+	if strings.Contains(p.log.String(), "retention pause run is off") {
+		t.Fatalf("the off line is in the log: %q", p.log.String())
+	}
+}
+
 // T-U-31: the need of a pause run reads the file system of the database file.
 // The database directory is at 95.0 % and the state directory at 50 %. The need
 // is the bytes down to 84 %: (950 - 840) blocks of 512 bytes.
@@ -223,6 +267,16 @@ func TestTI16_SetMaxBytesRefusesADirectoryThatTheGuardDidNotOpen(t *testing.T) {
 	}
 	if strings.Contains(errCapDir.Error(), p.r.state) {
 		t.Fatal("the error has a path")
+	}
+}
+
+// T-I-16: a guard with no directory of its own refuses a name that has one. It
+// sets no cap.
+func TestTI16_BareNameGuardRefusesADatabaseInADirectory(t *testing.T) {
+	p := newPauseTrigOrder(t, 1<<40, "sub/events.db", "events.db", true)
+	check(t, p.s.SetMaxBytes(0, ""))
+	if err := p.s.SetMaxBytes(5, "sub/events.db"); !errors.Is(err, errCapDir) || p.s.maxBytes != 0 {
+		t.Fatalf("error %v, cap %d; want the directory error and cap 0", err, p.s.maxBytes)
 	}
 }
 

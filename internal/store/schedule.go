@@ -91,6 +91,9 @@ type Schedule struct {
 	// diskLog makes the disk fault line write one time for each process, as
 	// Writer.diskErrLogged does.
 	diskLog atomic.Bool
+	// dirLog makes the line for a cap name outside the guard directory write
+	// one time for each process.
+	dirLog atomic.Bool
 }
 
 // errCapName is the refusal of SetMaxBytes for a bad database name.
@@ -113,7 +116,8 @@ const mainFileSQL = "SELECT file FROM pragma_database_list WHERE name = 'main'"
 // must be the directory that the guard opened. If not, it returns errCapDir
 // and sets nothing. It writes no field of the guard. Call it before Run starts.
 // Call SetDiskGuard before it. If not, the call does not check the directory.
-// Then a pause run can measure the file system of another directory.
+// Then a guard for another directory starts no pause run, and one line shows
+// it. A guard for the same directory starts the pause run.
 func (s *Schedule) SetMaxBytes(n int64, rel string) error {
 	if n <= 0 {
 		s.maxBytes, s.dbRel = 0, ""
@@ -325,9 +329,11 @@ func (s *Schedule) checkCap(ctx context.Context, st time.Time) bool {
 	return false
 }
 
-// checkPause starts a pause run (SEC-45) when four things hold. The writer is
-// paused. A cap is set. This pause has had no finished pause run. The block use
-// of the file system of the database file is at resumeAt or more. The inode use
+// checkPause starts a pause run (SEC-45) when five things hold. The writer is
+// paused. A cap is set. The cap name is in the directory of the guard. This
+// pause has had no finished pause run. The block use of the file system of the
+// database file is at resumeAt or more. If the cap name is in another
+// directory, no run starts, and one fixed line is logged. The inode use
 // does not count. A pause starts no run while the block use of the database
 // file system is below the line. A run that ends with an error, or that counts
 // the reason fault, does not finish the pause. The next check starts a run
@@ -338,6 +344,12 @@ func (s *Schedule) checkCap(ctx context.Context, st time.Time) bool {
 func (s *Schedule) checkPause(ctx context.Context, st time.Time) {
 	g := s.w.guard
 	if s.maxBytes <= 0 || g == nil || !s.w.paused.Load() {
+		return
+	}
+	if !g.inDBDir(s.dbRel) {
+		if s.dirLog.CompareAndSwap(false, true) {
+			s.lg.Error("retention pause run is off: cap name not in guard dir")
+		}
 		return
 	}
 	n := s.w.pauseStarts.Load() // after paused: a count that is not new is old
