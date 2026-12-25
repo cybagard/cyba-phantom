@@ -1,6 +1,6 @@
 # Phantom — build, test, and check targets.
 #
-# Toolchain: Go 1.27.3, pinned exactly via GOTOOLCHAIN (below; go.mod sets
+# Toolchain: Go 1.27.5, pinned exactly via GOTOOLCHAIN (below; go.mod sets
 # the minimum, the env var the exact release). CI and .devcontainer run the
 # same pinned toolchain, so local runs and CI runs agree.
 
@@ -14,7 +14,7 @@ BINDIR := bin
 # Exact toolchain pin (T-P-07 reproducibility): every go command runs the
 # same Go release everywhere — downloaded with Go's checksum verification
 # when the local toolchain differs from the pinned one.
-GOTOOLCHAIN := go1.27.3
+GOTOOLCHAIN := go1.27.5
 export GOTOOLCHAIN
 
 # sha256sum is absent on macOS; shasum -a 256 is the BSD fallback. Both
