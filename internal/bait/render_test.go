@@ -206,7 +206,7 @@ func TestTU20RenderSlots(t *testing.T) {
 		}
 		for _, host := range hosts {
 			w := serve(t, h, get("/"+c.slot, host))
-			want := http.Header{"Content-Type": {html}, "X-Content-Type-Options": {"nosniff"}}
+			want := http.Header{"Content-Type": {html}, "X-Content-Type-Options": {"nosniff"}, "Content-Security-Policy": {wantCSP}}
 			dropCookie(t, c.slot+" on "+host, w.Header())
 			if w.Code != 200 || w.Body.String() != c.page || !reflect.DeepEqual(w.Header(), want) {
 				t.Errorf("%s on %s: code %d body %q header %v, want body %q", c.slot, host, w.Code, w.Body.String(), w.Header(), c.page)

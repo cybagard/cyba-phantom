@@ -37,6 +37,9 @@ var (
 	htmlType = []string{"text/html; charset=utf-8"}
 	nosniff  = []string{"nosniff"}
 	allow    = []string{"GET, HEAD"}
+	// csp is the Content-Security-Policy value of each bait response (SEC-50).
+	// No bundle or config value changes it.
+	csp = []string{"default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"}
 	// connClose is the Connection header value of a callback route and of the
 	// beacon post path.
 	connClose = []string{"close"}
@@ -353,8 +356,10 @@ func replyAllow(w http.ResponseWriter, code int, body []byte, allowVal []string)
 // ServeHTTP reads the running bundle one time. A request then uses only that
 // bundle. With no bundle, the fallback serves and writes its own event, and
 // sets no cookie. Else the handler resolves the session one time and writes one
-// event for the request, with that session.
+// event for the request, with that session. The handler sets the CSP header
+// first, by assignment, so each response has exactly one.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header()["Content-Security-Policy"] = csp
 	b := h.src.Current()
 	if b == nil {
 		h.fallback.ServeHTTP(w, r)
