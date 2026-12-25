@@ -451,7 +451,8 @@ func TestTU31PauseRunCountsNoCapReasonAndSetsNoLock(t *testing.T) {
 // T-U-31: a need that is out of range is no disk fault. The read of the block
 // use in the trigger works. In the run it gives a unit of 0, so the need gives
 // errNeedRange. The run evicts nothing. It adds nothing to the disk check
-// errors and writes no fault line.
+// errors and writes no fault line. The run does not use up the pause, so the
+// next check starts the run again.
 func TestTU31PauseRunWithANeedOutOfRangeCountsNoFault(t *testing.T) {
 	r, db, fake := pauseRig(t)
 	check(t, r.root.Mkdir("tlog", 0o700))
@@ -474,10 +475,14 @@ func TestTU31PauseRunWithANeedOutOfRangeCountsNoFault(t *testing.T) {
 	s, f := fakeSchedule(t, r, time.UTC, rollTDel, slog.New(slog.NewTextHandler(&out, nil)))
 	s.limit = hangBound
 	check(t, s.SetMaxBytes(db*11/10, "events.db"))
-	s.run = serveWithRun(r)
+	runs, run := 0, serveWithRun(r)
+	s.run = func(ctx context.Context, steps []retentionStep) error { runs++; return run(ctx, steps) }
 	s.begin(context.Background())
 	r.w.diskPaused()
 	minutes(s, f, 5)
+	if runs != 5 {
+		t.Fatalf("%d pause runs in 5 checks, want 5", runs)
+	}
 	if reads < 2 {
 		t.Fatalf("%d reads, want the trigger read and the need read", reads)
 	}
