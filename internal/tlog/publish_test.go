@@ -87,6 +87,8 @@ func newTarget(t *testing.T) *fakeTarget {
 			select {
 			case <-stall:
 			case <-r.Context().Done():
+				// No response: a return would make net/http write a 200.
+				panic(http.ErrAbortHandler)
 			}
 		case status != 0:
 			if f.location != "" {
@@ -919,15 +921,61 @@ func TestTS13_ResponseBodyLimit(t *testing.T) {
 // start. The token, the URLs, and the response text are in no log line and no
 // error, and a log line has the target index, the status, and the error class.
 func TestTS13_TokenAndErrors(t *testing.T) {
+	checkTokenAndErrors(t)
+}
+
+// slowSetup makes each connect of each target wait 100 ms before it starts. The
+// wait is in the control function, so it comes before the connect.
+func slowSetup(c *publishConfig) {
+	c.dialerFor = func(_ int, d *net.Dialer) *net.Dialer {
+		slow := *d
+		guard := d.ControlContext
+		slow.ControlContext = func(ctx context.Context, network, address string, rc syscall.RawConn) error {
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return guard(ctx, network, address, rc)
+		}
+		return &slow
+	}
+}
+
+// T-S-13: the checks of the test above, with a slow connect for each target.
+func TestTS13_TokenAndErrorsSlowSetup(t *testing.T) {
+	checkTokenAndErrors(t, slowSetup)
+}
+
+func checkTokenAndErrors(t *testing.T, opts ...publishOption) {
+	t.Helper()
 	t.Setenv(tokenVar, tokenMarker)
 	ok, status500, redirect, stall, linkLocal := newTarget(t), newTarget(t), newTarget(t), newTarget(t), newTarget(t)
 	status500.setStatus(http.StatusInternalServerError)
 	redirect.setStatus(http.StatusFound)
 	redirect.location = ok.URL
 	stall.stall = make(chan struct{})
+	stall.arrived = make(chan struct{}, 1)
 	t.Cleanup(func() { close(stall.stall) })
 	linkLocal.alias = "https://169.254.169.254:8443/put"
-	e := newPub(t, time.Minute, []*fakeTarget{ok, status500, redirect, stall, linkLocal}, withTimeout(50*time.Millisecond))
+	// The default timeout bounds the targets that answer. The deadline of the
+	// stall target ends after its request reached the handler.
+	stallDeadline := func(i int, timeout time.Duration) (context.Context, context.CancelFunc) {
+		if i != 3 {
+			return context.WithTimeout(context.Background(), timeout)
+		}
+		ctx, cancel := context.WithCancelCause(context.Background())
+		go func() {
+			select {
+			case <-stall.arrived:
+				cancel(context.DeadlineExceeded)
+			case <-ctx.Done():
+			}
+		}()
+		return ctx, func() { cancel(context.Canceled) }
+	}
+	e := newPub(t, time.Minute, []*fakeTarget{ok, status500, redirect, stall, linkLocal},
+		append([]publishOption{func(c *publishConfig) { c.requestCtx = stallDeadline }}, opts...)...)
 	t.Setenv(tokenVar, "changed-after-start")
 	e.add(t, 1)
 	for i := range e.urls {

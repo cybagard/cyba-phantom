@@ -74,6 +74,9 @@ type publishConfig struct {
 	// not nil, changes the dialer of target i.
 	dialer    *net.Dialer
 	dialerFor func(int, *net.Dialer) *net.Dialer
+	// A request context that is not nil replaces the timeout context of Send.
+	// It gets the target index and the timeout.
+	requestCtx func(int, time.Duration) (context.Context, context.CancelFunc)
 }
 
 // endpoint is a target with the token that NewPublisher read.
@@ -95,10 +98,12 @@ type Publisher struct {
 	clients  []*http.Client // one for each target, each with its own transport
 	interval time.Duration
 	timeout  time.Duration
-	log      *slog.Logger
-	now      func() time.Time
-	jitter   func() float64
-	wake     chan struct{}
+	// Only the tests set reqCtx. If it is nil, Send uses a timeout context.
+	reqCtx func(int, time.Duration) (context.Context, context.CancelFunc)
+	log    *slog.Logger
+	now    func() time.Time
+	jitter func() float64
+	wake   chan struct{}
 }
 
 // NewPublisher makes the publisher for the targets of spool, in the same order.
@@ -134,7 +139,7 @@ func newPublisher(spool *Spool, targets []PublishTarget, interval time.Duration,
 	if len(targets) != len(spool.targets) {
 		return nil, refuse("the targets are not the targets of the spool")
 	}
-	p := &Publisher{spool: spool, interval: interval, timeout: cfg.timeout, log: log, now: cfg.now, jitter: cfg.jitter,
+	p := &Publisher{spool: spool, interval: interval, timeout: cfg.timeout, reqCtx: cfg.requestCtx, log: log, now: cfg.now, jitter: cfg.jitter,
 		state: make([]backoffState, len(targets)), wake: make(chan struct{}, 1)}
 	seen := make(map[string]bool, len(targets))
 	for i, t := range targets {
@@ -221,7 +226,15 @@ func (p *Publisher) Send(target string, _ uint64, note []byte) error {
 	if i < 0 { // only the configured URLs are contacted
 		return p.fail(-1, 0, errPublishNotConfig)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), p.timeout)
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	if p.reqCtx != nil {
+		ctx, cancel = p.reqCtx(i, p.timeout)
+	} else {
+		ctx, cancel = context.WithTimeout(context.Background(), p.timeout)
+	}
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target, bytes.NewReader(note))
 	if err != nil {
