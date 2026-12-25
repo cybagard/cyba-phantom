@@ -75,8 +75,8 @@ func seedsIn(text []byte) [][]byte {
 // An entry that is gone between the list and the read is not in the tree.
 // Tests in other packages make and remove temporary directories in the tree.
 // The scan skips such an entry. It stops with each other error. It stops with
-// the error of a root that does not exist. A file that moves during the walk
-// to a name that the walk has passed is not in that scan.
+// the error of a root that does not exist. The scan can miss a file that
+// moves during the walk to a name that it has passed.
 //
 // The scan takes the trust set as a parameter. So a test can run it with the
 // trust set of a release build.
