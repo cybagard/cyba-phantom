@@ -62,8 +62,8 @@
 #   - a nostmts row names a package with a cover block in a Go file or cgo
 #     file, with no argument. This holds also with no profile line for it;
 #   - go tool cover fails on a file of a nostmts package, with no argument;
-#   - the gate has no cover result for a nostmts package with Go files, with
-#     no argument;
+#   - the gate has no cover result for a nostmts package with Go files or
+#     cgo files, with no argument;
 #   - a package of the 07 §1 set has a floor below 80 or the marker;
 #   - a floor is not nostmts or a number from 0 to 100.
 # It also fails when the test run fails, the profile file cannot be read,
