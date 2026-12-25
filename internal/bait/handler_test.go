@@ -488,7 +488,8 @@ func TestTS42_CSPOnEachResponse(t *testing.T) {
 		for _, m := range []string{http.MethodGet, http.MethodHead} {
 			r := get("/", "example.com")
 			r.Method = m
-			csp42(t, m+" "+name, serve(t, h, r), false)
+			// The stub sets no nosniff. The hello page does.
+			csp42(t, m+" "+name, serve(t, h, r), name == "hello fallback")
 		}
 	}
 }
