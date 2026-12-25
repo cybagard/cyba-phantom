@@ -69,8 +69,8 @@ type Schedule struct {
 	// Both are atomic and in memory only. While the lock holds, a check
 	// starts no cap run.
 	capGen, capLock atomic.Uint64
-	// capIdle is set as capLock is. A cap run that a check started sets it to
-	// the count plus 1. It does so when its files are not over the cap. The
+	// capIdle uses the count plus 1, as capLock does. A cap run that a check
+	// started sets it to that value when its files are not over the cap. The
 	// state holds while capIdle is capGen plus 1. A cap run with work clears
 	// it. A scheduled run clears it as it does the lock. While it holds, a
 	// check starts a cap run only when the database file alone is over the
@@ -305,13 +305,13 @@ func (s *Schedule) check(ctx context.Context) {
 }
 
 // checkCap starts a cap run when the bytes of the database file and its WAL are
-// above the cap. It reads them as the cap step does. No cap, or a lock from an
-// earlier cap run that did not meet the cap, starts no run. Take a cap run that
-// found the files at or below the cap. After it, only the database file alone
-// above the cap starts a run. Then the WAL does not count. A read that fails
-// starts no run, and it counts nothing. The scheduled run measures the files
-// again and counts the fault, one time for each run. Writer.diskBytes does the
-// read. It tells if it started a run.
+// above the cap. Writer.diskBytes reads them as the cap step does. No cap, or a
+// lock from an earlier cap run that did not meet the cap, starts no run. A cap
+// run that a check started can find the files at or below the cap. After it,
+// only the database file alone above the cap starts a run. Writer.fileBytes
+// then reads that file, and the WAL does not count. A read that fails starts no
+// run, and it counts nothing. The scheduled run measures the files again and
+// counts the fault, one time for each run. It tells if it started a run.
 func (s *Schedule) checkCap(ctx context.Context, st time.Time) bool {
 	if s.maxBytes <= 0 || s.capLocked() {
 		return false
