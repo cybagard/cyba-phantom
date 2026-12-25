@@ -275,7 +275,7 @@ func TestTU31NewPauseAfterAResumeStartsANewRun(t *testing.T) {
 // T-U-31: a pause that does not come from the file system of the database file
 // starts no run. This holds for a pause of the log directory and a pause from
 // inodes. It holds also when the state directory is above the line and the
-// database directory is below it. The line is 90 % of the blocks.
+// database directory is below it. The line is 85 % of the blocks.
 func TestTU31PauseOutsideTheDatabaseFileSystemStartsNoRun(t *testing.T) {
 	p := newPauseTrigAt(t, 1<<40, "sub/events.db", true)
 	state, db := p.g.dirs[0], p.g.dbFS()
@@ -289,10 +289,10 @@ func TestTU31PauseOutsideTheDatabaseFileSystemStartsNoRun(t *testing.T) {
 	p.fsUse(db, 500, 99)
 	minutes(p.s, p.f, 20)
 	p.want(t)
-	p.fsUse(db, 899, 99)
+	p.fsUse(db, 849, 99)
 	minutes(p.s, p.f, 1)
 	p.want(t)
-	p.fsUse(db, 900, 0)
+	p.fsUse(db, 850, 0)
 	minutes(p.s, p.f, 1)
 	p.want(t, "12:22 pause") // the first check at or above the line
 	if n := p.r.w.DiskCheckErrors(); n != 0 {
@@ -439,7 +439,7 @@ func TestTU31PauseRunCountsNoCapReasonAndSetsNoLock(t *testing.T) {
 	s.run = serveWithRun(r)
 	s.begin(context.Background())
 	r.w.diskPaused()
-	minutes(s, f, 5)
+	minutes(s, f, 1) // a run with a fault starts again at the next check
 	if left := count(t, r.db, requests); left != 3000 || s.CapUnmet() != (CapUnmet{}) || s.capLocked() {
 		t.Fatalf("%d rows left, counts %+v, lock %v; want 3000, zero and no lock", left, s.CapUnmet(), s.capLocked())
 	}
@@ -524,4 +524,105 @@ func TestTU31GuardCloseClosesTheDirectoryOfTheDatabaseFile(t *testing.T) {
 	if err := dir.Close(); err == nil {
 		t.Fatal("the descriptor of the directory is still open after Close")
 	}
+}
+
+// T-U-31: a pause run that ends with an error does not finish its pause. Each
+// check starts a run again while the runs fail. Each failed run is an early
+// end. One run that works finishes the pause. After it, the pause has no new
+// run and one fixed log line.
+func TestTU31PauseRunThatEndsWithAnErrorStartsAgain(t *testing.T) {
+	p := newPauseTrig(t, 1<<40)
+	p.fsUse(p.g.dbFS(), 950, 0)
+	p.pause(true)
+	fail, ran := true, p.s.run
+	p.s.run = func(ctx context.Context, steps []retentionStep) error {
+		err := ran(ctx, steps)
+		if fail {
+			return errors.New("run limit")
+		}
+		return err
+	}
+	minutes(p.s, p.f, 3)
+	p.want(t, "12:01 pause", "12:02 pause", "12:03 pause")
+	if n := p.s.EarlyEnds(); n != 3 {
+		t.Fatalf("%d early ends, want 3", n)
+	}
+	fail = false
+	minutes(p.s, p.f, 10)
+	p.want(t, "12:01 pause", "12:02 pause", "12:03 pause", "12:04 pause")
+	line := "retention pause run did not end the pause"
+	if got := strings.Count(p.log.String(), line); got != 1 {
+		t.Fatalf("%d lines about the pause that stays, want 1", got)
+	}
+}
+
+// T-U-31: a pause run that counts the reason fault does not finish its pause.
+// Only the second read of the database file system fails, one time: the read
+// of the need. The next check starts a run again, and it evicts rows. The disk
+// check errors stay at 1. The next checks start no run.
+func TestTU31PauseRunWithAFaultStartsAgain(t *testing.T) {
+	r, db, fake := pauseRig(t)
+	check(t, r.root.Mkdir("tlog", 0o700))
+	g, err := OpenDiskGuard(r.root, "tlog")
+	check(t, err)
+	defer g.Close()
+	reads := 0
+	g.fsRead = func(*os.File) (statfs, error) {
+		if reads++; reads == 2 { // the read of the trigger is the first
+			return statfs{}, errors.New("statfs")
+		}
+		b := fake.block()
+		return statfs{blocks: b.used + b.avail, bfree: b.avail, bavail: b.avail, unit: 1}, nil
+	}
+	r.w.SetDiskGuard(g)
+	r.w.disk = func() (float64, error) { return 0.92, nil }
+	setMark(t, r.db, rollTDel.Add(-time.Hour))
+	s, f := fakeSchedule(t, r, time.UTC, rollTDel, nil)
+	s.limit = hangBound
+	check(t, s.SetMaxBytes(db*11/10, "events.db"))
+	runs, run := 0, serveWithRun(r)
+	s.run = func(ctx context.Context, steps []retentionStep) error { runs++; return run(ctx, steps) }
+	s.begin(context.Background())
+	r.w.diskPaused()
+	minutes(s, f, 1)
+	if left := count(t, r.db, requests); runs != 1 || left != 3000 {
+		t.Fatalf("%d runs, %d rows left after the fault; want 1 and 3000", runs, left)
+	}
+	minutes(s, f, 3)
+	if left := count(t, r.db, requests); runs != 2 || left >= 3000 {
+		t.Fatalf("%d runs, %d rows left; want 2 and fewer than 3000", runs, left)
+	}
+	if n := r.w.DiskCheckErrors(); n != 1 || s.CapUnmet() != (CapUnmet{}) {
+		t.Fatalf("%d disk check errors, counts %+v; want 1 and zero", n, s.CapUnmet())
+	}
+}
+
+// T-U-31: a pause run that ends with no error and no fault finishes its pause.
+// This holds when the run counts another reason, such as stuck. The next checks
+// start no run.
+func TestTU31PauseRunWithTheReasonStuckFinishesThePause(t *testing.T) {
+	p := newPauseTrig(t, 1<<40)
+	p.fsUse(p.g.dbFS(), 950, 0)
+	p.pause(true)
+	tune := p.s.tune
+	p.s.tune = func(c *capRun) {
+		tune(c)
+		c.note(reasonStuck)
+	}
+	minutes(p.s, p.f, 5)
+	p.want(t, "12:01 pause")
+}
+
+// T-U-31: a pause run starts at the resume line while the writer is paused. The
+// use below 85 % gives no run. The use of 88 % with the writer still paused
+// gives one run.
+func TestTU31PauseRunStartsAtTheResumeLine(t *testing.T) {
+	p := newPauseTrig(t, 1<<40)
+	p.pause(true)
+	p.fsUse(p.g.dbFS(), 849, 0)
+	minutes(p.s, p.f, 5)
+	p.want(t)
+	p.fsUse(p.g.dbFS(), 880, 0)
+	minutes(p.s, p.f, 5)
+	p.want(t, "12:06 pause")
 }

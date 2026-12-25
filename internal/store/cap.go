@@ -109,6 +109,10 @@ type capRun struct {
 	// reason ends the run, so it is called one time at most. It can be nil.
 	unmet func(reason string)
 
+	// scanned is called one time in a cap run, after the first read of the disk
+	// bytes. It gets true when the files are over the cap. It can be nil.
+	scanned func(over bool)
+
 	// seenDay is the UTC date of a day whose last request row tier 1 evicted.
 	// Its seen rows go in the next calls. keptKnown and kept hold the one read
 	// of the kept bytes in a run. kept is the reason or "".
@@ -544,6 +548,9 @@ func (c *capRun) evict(ctx context.Context, tx *sql.Tx, limit int) (int, error) 
 			return 0, nil
 		} else {
 			c.over = n > c.limit
+			if c.scanned != nil {
+				c.scanned(c.over)
+			}
 		}
 	}
 	if !c.over || c.done {
