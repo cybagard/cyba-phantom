@@ -125,15 +125,15 @@ type fenceSet struct {
 // and before the removal of the temporary directory.
 // The fence wraps the newACME field of seamsOf(t) as it is at the call.
 // So call fenceCache before the launch takes its copy of the seams.
-// A test wrapper of newACME that is set before the call runs inside the
-// fence. It gets the fenced Storage and passes the call on to the real step.
-// A wrapper that is set after the call runs outside the fence. It must pass
-// the call to the wrapper that it replaced, with
-// seams{newACME: prev}.orDefault().newACME. Else the client gets no fence.
-// Take two launches in one test. The
-// fence of the first set over the second client closes after the second
-// temporary directory is removed. The fence of the second set below it closed
-// first.
+// A newACME wrapper that is set before the call runs inside the fence. It
+// gets the fenced Storage.
+// A wrapper that is set after the call and before the copy runs outside the
+// fence. To keep the fence, it calls the wrapper that it replaced, with
+// seams{newACME: prev}.orDefault().newACME.
+// A wrapper that is set after the copy does not run.
+// Take two launches in one test. The fence of the first set over the second
+// client closes after the second temporary directory is removed. The fence of
+// the second set below it closed first.
 func fenceCache(t *testing.T) *fenceSet {
 	t.Helper()
 	set := &fenceSet{}

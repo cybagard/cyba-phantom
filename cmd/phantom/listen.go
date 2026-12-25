@@ -70,7 +70,7 @@ type seams struct {
 }
 
 // orDefault returns s with the real step in each nil field. No package
-// variable holds a step, so a test sets a field of its own seams value.
+// variable holds a seam step, so a test sets a field of its own seams value.
 func (s seams) orDefault() seams {
 	if s.newServer == nil {
 		s.newServer = listener.New

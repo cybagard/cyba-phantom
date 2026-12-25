@@ -123,8 +123,8 @@ func TestTU18_CloseTimeIsBound(t *testing.T) {
 }
 
 // TestTU18_DefaultServedStep checks that a nil served field gives a step that
-// returns at once and has no other effect. It also checks that a set step
-// stays in place.
+// is not nil and returns within netWait. It also checks that a set step stays
+// in place.
 func TestTU18_DefaultServedStep(t *testing.T) {
 	step := seams{}.orDefault().served
 	if step == nil {
