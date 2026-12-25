@@ -1,5 +1,5 @@
 {
-  "name": "cyba-phantom (Go 1.27.3, matching CI)",
+  "name": "cyba-phantom (Go 1.27.5, matching CI)",
   "build": {
     "dockerfile": "Dockerfile"
   },

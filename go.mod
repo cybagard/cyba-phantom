@@ -1,6 +1,6 @@
 module github.com/cybagard/cyba-phantom
 
-// The build pins the exact release via GOTOOLCHAIN=go1.27.3 (Makefile,
+// The build pins the exact release via GOTOOLCHAIN=go1.27.5 (Makefile,
 // CI env). When the local toolchain differs, Go downloads that release
 // with checksum verification. Thus every build uses the same Go, and the
 // two-build hash compare (T-P-07) is meaningful. The first require block
@@ -29,7 +29,7 @@ module github.com/cybagard/cyba-phantom
 // modernc.org/sqlite version names the new SQLite version and its
 // sqlite.org CVE check. The second require block holds the indirect
 // modules.
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/caddyserver/certmagic v0.25.6
