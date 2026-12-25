@@ -132,6 +132,18 @@ func clientStop(sm seams, acme *listener.ACME) func() {
 	return func() { sm.stopACME(acme) }
 }
 
+// closeSteps runs the close steps of closeBounded in their order, with no time
+// bound. It skips the client and the cache when they are nil.
+func closeSteps(stopClient func(), cache *listener.Store, s *storePart) {
+	if stopClient != nil {
+		stopClient()
+	}
+	if cache != nil {
+		cache.Close()
+	}
+	s.Stop()
+}
+
 // closeBounded stops the certificate client, closes the cache, and stops the
 // store part, in this order. stopClient is the step that stops the client. It
 // skips the client and the cache when they are nil. These close steps run in
@@ -143,13 +155,7 @@ func closeBounded(stderr io.Writer, stopClient func(), cache *listener.Store, s 
 	closed := make(chan struct{})
 	go func() {
 		defer close(closed)
-		if stopClient != nil {
-			stopClient()
-		}
-		if cache != nil {
-			cache.Close()
-		}
-		s.Stop()
+		closeSteps(stopClient, cache, s)
 	}()
 	timer := time.NewTimer(closeTime)
 	defer timer.Stop()

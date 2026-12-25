@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/ed25519"
 	"encoding/base64"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -62,16 +63,38 @@ func seedsIn(text []byte) [][]byte {
 // seed. The public key of the seed must be a key of class reference in the
 // trust set. The paths use "/" and are relative to root.
 //
-// The walk skips each entry named .git, a directory or a file. It holds the
-// object store of the version control, and no file of the tree. The walk also
-// skips each link and each file that is not regular. It does not follow links,
-// and a link has no bytes of its own. It skips no other path. The build
-// output, the test data and the untracked files are in the scan. So a key
-// cannot hide in a directory that the version control ignores.
+// The walk skips each entry below root that is named .git, a directory or a
+// file. It holds the object store of the version control, and no file of the
+// tree. The walk also skips each link and each file below root that is not
+// regular. It does not follow these links, and a link has no bytes of its own.
+// The walk follows root when it is a link. It scans root also when it is
+// named .git. The build output, the test data and the untracked files are in
+// the scan. So a key cannot hide in a directory that the version control
+// ignores.
+//
+// An entry that is gone between the list and the read is not in the tree.
+// Tests in other packages make and remove temporary directories in the tree.
+// The scan skips such an entry. It stops with each other error. It stops with
+// the error of a root that does not exist. The scan can miss a file that
+// moves during the walk to a name that it has passed.
 //
 // The scan takes the trust set as a parameter. So a test can run it with the
 // trust set of a release build.
 func keyFilesIn(root string, trust bundle.TrustSet) ([]string, error) {
+	return scanTree(os.DirFS(root), trust)
+}
+
+// goneEntry gives nil when err says that the entry at p does not exist. The
+// root (".") is not such an entry. It gives err in each other case.
+func goneEntry(p string, err error) error {
+	if p != "." && errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// scanTree is keyFilesIn for the tree in fsys. The paths are relative to it.
+func scanTree(fsys fs.FS, trust bundle.TrustSet) ([]string, error) {
 	var keys [][32]byte
 	for _, k := range trust {
 		if k.Class == bundle.ClassReference {
@@ -79,9 +102,9 @@ func keyFilesIn(root string, trust bundle.TrustSet) ([]string, error) {
 		}
 	}
 	var found []string
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			return goneEntry(p, err)
 		}
 		if d.Name() == ".git" {
 			if d.IsDir() {
@@ -92,15 +115,17 @@ func keyFilesIn(root string, trust bundle.TrustSet) ([]string, error) {
 		if !d.Type().IsRegular() {
 			return nil
 		}
-		text, err := os.ReadFile(p)
+		text, err := fs.ReadFile(fsys, p)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
 		for _, seed := range seedsIn(text) {
 			pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
 			if slices.Contains(keys, [32]byte(pub)) {
-				rel, _ := filepath.Rel(root, p)
-				found = append(found, filepath.ToSlash(rel))
+				found = append(found, p)
 				break
 			}
 		}
@@ -178,5 +203,96 @@ func TestTU29_KeyScanFindsPlantedSeed(t *testing.T) {
 	proprietary := bundle.TrustSet{{KeyID: "p1", PublicKey: [32]byte(priv.Public().(ed25519.PublicKey)), Class: bundle.ClassProprietary}}
 	if got, err := keyFilesIn(root, proprietary); err != nil || len(got) != 0 {
 		t.Errorf("scan with a key of class proprietary: %q, %v; want none", got, err)
+	}
+}
+
+// plantSeedTree makes a tree with a seed in a.txt, b.txt, sub/c.txt and
+// gone/d.txt. It gives the root and the trust set of the seed.
+func plantSeedTree(t *testing.T) (string, bundle.TrustSet) {
+	t.Helper()
+	seed := devKey(t).Seed()
+	root := t.TempDir()
+	text := []byte(base64.StdEncoding.EncodeToString(seed))
+	for _, name := range []string{"a.txt", "b.txt", "sub/c.txt", "gone/d.txt"} {
+		p := filepath.Join(root, name)
+		mustOK(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		mustOK(t, os.WriteFile(p, text, 0o644))
+	}
+	pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	return root, refTrustOf(pub)
+}
+
+// failFS is a file system that fails to open the file openName and to list the
+// directory listName with err. It acts as the real tree in each other case.
+type failFS struct {
+	fs.FS
+	openName, listName string
+	err                error
+}
+
+func (f failFS) Open(name string) (fs.File, error) {
+	if name == f.openName {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: f.err}
+	}
+	return f.FS.Open(name)
+}
+
+func (f failFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	if name == f.listName {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: f.err}
+	}
+	return fs.ReadDir(f.FS, name)
+}
+
+// TestTU29_KeyScanSkipsGoneEntry checks that the scan treats an entry that is
+// gone as not in the tree (T-U-29, SEC-42). A file that the read cannot open
+// with a "not exist" error is skipped. A directory with such an error is
+// skipped. The scan finds the seed in the other files.
+func TestTU29_KeyScanSkipsGoneEntry(t *testing.T) {
+	root, trust := plantSeedTree(t)
+	fsys := failFS{FS: os.DirFS(root), openName: "a.txt", listName: "gone", err: fs.ErrNotExist}
+	got, err := scanTree(fsys, trust)
+	mustOK(t, err)
+	if want := []string{"b.txt", "sub/c.txt"}; !slices.Equal(got, want) {
+		t.Errorf("files with the seed: %q; want %q", got, want)
+	}
+}
+
+// TestTU29_KeyScanStopsOnOtherError checks that each other error ends the scan
+// (T-U-29, SEC-42). A read error that is not "not exist" ends it. So does a
+// file or a directory that the test user cannot read.
+func TestTU29_KeyScanStopsOnOtherError(t *testing.T) {
+	root, trust := plantSeedTree(t)
+	boom := errors.New("read failed")
+	for _, fsys := range []failFS{
+		{FS: os.DirFS(root), openName: "a.txt", err: boom},
+		{FS: os.DirFS(root), listName: "gone", err: boom},
+	} {
+		if _, err := scanTree(fsys, trust); !errors.Is(err, boom) {
+			t.Errorf("scan with a read error: %v; want %v", err, boom)
+		}
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root reads each file and directory, so permission denied cannot happen")
+	}
+	locked := filepath.Join(root, "locked")
+	mustOK(t, os.Mkdir(locked, 0o755))
+	for _, p := range []string{filepath.Join(root, "a.txt"), locked} {
+		mustOK(t, os.Chmod(p, 0))
+		t.Cleanup(func() { _ = os.Chmod(p, 0o755) })
+		if _, err := keyFilesIn(root, trust); !errors.Is(err, fs.ErrPermission) {
+			t.Errorf("scan with %s unreadable: %v; want permission denied", filepath.Base(p), err)
+		}
+		mustOK(t, os.Chmod(p, 0o755))
+	}
+}
+
+// TestTU29_KeyScanFailsOnMissingRoot checks that a root that does not exist is
+// an error and not an empty tree (T-U-29, SEC-42).
+func TestTU29_KeyScanFailsOnMissingRoot(t *testing.T) {
+	_, trust := plantSeedTree(t)
+	got, err := keyFilesIn(filepath.Join(t.TempDir(), "absent"), trust)
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("scan of a missing root: %q, %v; want a not exist error", got, err)
 	}
 }
