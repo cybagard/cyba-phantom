@@ -53,21 +53,6 @@ const shutdownTime = 5 * time.Second
 // The wait starts after the servers stopped.
 const closeTime = 1500 * time.Millisecond
 
-// The default seams of serveWith. Some test files set them.
-// seams.orDefault reads them at each call.
-var (
-	newServer = listener.New
-	newACME   = listener.NewACME
-	startACME = func(ctx context.Context, a *listener.ACME) error { return a.Start(ctx) }
-	stopACME  = (*listener.ACME).Stop
-	warnCerts = (*listener.CertSource).WarnExpiry
-	served    = func() {} // runs after Serve or ServePlain returned
-	listen    = net.Listen
-	waitStop  = func(ctx context.Context) { <-ctx.Done() } // serve waits here until the stop
-	// serveSetup gives serve the start values and the parts of the store start. A test sets another state directory.
-	serveSetup = func(p startParams) (startParams, startDeps) { return p, realDeps }
-)
-
 // seams holds the steps of serveWith that a test replaces. A test replaces
 // them to see the order of the start and the stop. A nil field gives the
 // default step (see orDefault).
@@ -84,35 +69,36 @@ type seams struct {
 	serveSetup func(startParams) (startParams, startDeps)
 }
 
-// orDefault returns s with the default step in each nil field. It reads the
-// package variables at the time of the call, not before.
+// orDefault returns s with the real step in each nil field. No package
+// variable holds a step of seams, so a test sets a field of its own seams
+// value.
 func (s seams) orDefault() seams {
 	if s.newServer == nil {
-		s.newServer = newServer
+		s.newServer = listener.New
 	}
 	if s.newACME == nil {
-		s.newACME = newACME
+		s.newACME = listener.NewACME
 	}
 	if s.startACME == nil {
-		s.startACME = startACME
+		s.startACME = func(ctx context.Context, a *listener.ACME) error { return a.Start(ctx) }
 	}
 	if s.stopACME == nil {
-		s.stopACME = stopACME
+		s.stopACME = (*listener.ACME).Stop
 	}
 	if s.warnCerts == nil {
-		s.warnCerts = warnCerts
+		s.warnCerts = (*listener.CertSource).WarnExpiry
 	}
 	if s.served == nil {
-		s.served = served
+		s.served = func() {}
 	}
 	if s.listen == nil {
-		s.listen = listen
+		s.listen = net.Listen
 	}
 	if s.waitStop == nil {
-		s.waitStop = waitStop
+		s.waitStop = func(ctx context.Context) { <-ctx.Done() }
 	}
 	if s.serveSetup == nil {
-		s.serveSetup = serveSetup
+		s.serveSetup = func(p startParams) (startParams, startDeps) { return p, realDeps }
 	}
 	return s
 }
