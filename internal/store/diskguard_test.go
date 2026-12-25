@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -105,6 +106,34 @@ func TestTI16_RealUseReadsTheDatabaseDirectory(t *testing.T) {
 	slices.Sort(seen)
 	if want := []string{".", "db", "tlog"}; !slices.Equal(seen, want) {
 		t.Fatalf("measured %v, want %v", seen, want)
+	}
+}
+
+// T-I-16: a database directory that does not open is an error of
+// OpenDiskGuard. The guard closes the descriptors that it opened before. The
+// test counts the open descriptors of the process, so it runs only on Linux.
+func TestTI16_OpenDiskGuardClosesWhatItOpenedOnAnError(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the test counts the entries of /proc/self/fd, a Linux path")
+	}
+	root, _, _ := newState(t)
+	if err := root.Mkdir("tlog", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	count := func() int {
+		ents, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(ents)
+	}
+	before := count()
+	if g, err := OpenDiskGuard(root, "tlog", "missing/events.db"); err == nil {
+		g.Close()
+		t.Fatal("a guard opened with no database directory")
+	}
+	if after := count(); after != before {
+		t.Fatalf("%d descriptors open, want %d", after, before)
 	}
 }
 
