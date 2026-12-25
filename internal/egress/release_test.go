@@ -1072,6 +1072,10 @@ var banned = map[string][]string{
 // allowedNames lists, for an import path, the only names that module code may
 // use. Any other name of the package is a finding. A new name fails by default.
 var allowedNames = map[string][]string{
+	"syscall": {"EACCES", "EINTR", "ELOOP", "EMLINK", "ENOENT", "ENOTDIR",
+		"EWOULDBLOCK", "Errno", "Flock", "Fstatfs", "Getwd", "LOCK_EX", "LOCK_NB",
+		"O_CLOEXEC", "O_DIRECTORY", "O_NOCTTY", "O_NOFOLLOW", "O_NONBLOCK",
+		"RawConn", "SIGHUP", "SIGPIPE", "SIGTERM", "Stat_t", "Statfs_t"},
 	"golang.org/x/sys/unix": {"ClockGettime", "Timespec", "CLOCK_BOOTTIME",
 		"CLOCK_MONOTONIC", "Sysctl"},
 }
@@ -1820,7 +1824,24 @@ func TestTS21ScanFindsPlantedFiles(t *testing.T) {
 	plantWant("internal/egress/unix_sendto.go",
 		file(unixImp, "var _ = unix.Sendto"), "unix.Sendto")
 
+	// A name of syscall that is not on the allow list, even a new one.
+	const sysImp = "\t\"syscall\"\n"
+	for _, name := range []string{"LsfSocket", "Sendto", "Syscall9",
+		"RawSyscallNoError", "NoSuchName"} {
+		plantWant("syscall_new_"+name+".go", file(sysImp, "var _ = syscall."+name),
+			"syscall."+name)
+	}
+	plantWant("syscall_alias.go",
+		file("\ts \"syscall\"\n", "var _ = s.Sendto"), "syscall.Sendto")
+	plantWant("internal/egress/syscall_sendto.go",
+		file(sysImp, "var _ = syscall.Sendto"), "syscall.Sendto")
+
 	// The scan finds nothing in these files.
+	var sysOK strings.Builder
+	for i, name := range allowedNames["syscall"] {
+		fmt.Fprintf(&sysOK, "var v%d = syscall.%s\n", i, name)
+	}
+	plant("syscall_ok.go", file(sysImp, sysOK.String()))
 	plant("unix_ok.go", file(unixImp,
 		"var ts unix.Timespec\n"+
 			"var _ = unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts)\n"+
