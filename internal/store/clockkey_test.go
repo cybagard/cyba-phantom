@@ -574,8 +574,8 @@ func TestTU30StartClockRefusals(t *testing.T) {
 }
 
 // T-U-30: StartClock sees the stop marker and the marker is removed. The start
-// check still fails with the marker rule: StartCheck stops the writer, and Run
-// does not run with no clock. This also holds without a StartCheck call.
+// check still fails with the marker rule. StartCheck stops the writer. Run does
+// not run with no clock. This also holds without a StartCheck call.
 func TestTU30MarkerSeenByStartClockIsSticky(t *testing.T) {
 	for _, withCheck := range []bool{true, false} {
 		r := newRig(t, 8)

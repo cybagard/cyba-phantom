@@ -1393,12 +1393,12 @@ func TestTI16_StartOpensTheGuard(t *testing.T) {
 	if s.guard != nil || !s.Healthy() || !strings.Contains(buf.String(), "disk guard does not open") || strings.Contains(buf.String(), "secret") {
 		t.Fatalf("guard %v, healthy %v, log %q", s.guard, s.Healthy(), buf.String())
 	}
-	// The start line says that the guard is not open, and the store stays healthy.
+	// The start line says that the guard is not open. The store stays healthy.
 	want := "phantom: started — disk guard not open — bundle not healthy"
 	if got := startLine(s, &bundlePart{}, false, "", false); got != want {
 		t.Errorf("start line %q, want %q", got, want)
 	}
-	// No suffix without an openGuard function, and none when the store did not open.
+	// No suffix without an openGuard function. No suffix without a store.
 	s, _ = launch(t, testParams(t, "events.db"), realDeps)
 	if got := startLine(s, &bundlePart{}, false, "", false); strings.Contains(got, "disk guard") {
 		t.Errorf("start line %q with no openGuard", got)
@@ -1410,9 +1410,9 @@ func TestTI16_StartOpensTheGuard(t *testing.T) {
 	}
 }
 
-// holdRunLog is a log whose root read fails in a call from the start check, and
-// waits in a call from Run. So the result of a start check that runs in the Run
-// goroutine does not exist until the test lets it go.
+// holdRunLog is a log whose root read fails in a call from the start check.
+// It waits in a call from Run. So a start check that runs in the Run
+// goroutine has no result until the test lets it go.
 type holdRunLog struct {
 	*tlog.Log
 	release chan struct{}
