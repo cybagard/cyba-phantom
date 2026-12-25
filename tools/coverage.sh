@@ -33,17 +33,20 @@
 #
 # The marker "nostmts" is for a package with no statements. It passes when
 # the package has no Go files and no cgo files in both builds. With no
-# argument, it also passes when go tool cover finds no cover block in each Go
-# file and cgo file of the package in the -race build, and the profile has no
-# line for the package. The gate takes the block count from the source, not
-# from the profile. It reads only the declaration that go tool cover adds
-# after the last source line, so text in a string or comment does not count.
-# A file with only an empty function has a block, so the package fails.
+# argument, it can also pass when the package has Go files or cgo files.
+# Then go tool cover must find 0 cover blocks in each of these files in the
+# -race build. Also, the profile must have no line for the package. The gate
+# takes the block count from the source, not from the profile. It reads only
+# the declaration that go tool cover adds after the last source line. Thus
+# text in a string or comment does not count. A file with only an empty
+# function has a block, so the package fails.
 #
 # Test code runs as the same user as the gate. It can change the profile
-# file after go test ends and before the gate reads it, for example in a
-# child process that waits for go to exit. The gate does not find this. The
-# control is the review of test code. Such code could also change this script.
+# file after go test ends and before the gate reads it. A child process that
+# waits for go to exit can do this, for example. Test code can also change
+# the source files that the gate reads after go test. The gate does not find
+# these changes. The control is the review of test code. Such code could
+# also change this script.
 #
 # The gate fails, with one line that names the package, when:
 #   - a package is below its floor;
@@ -57,8 +60,10 @@
 #   - a nostmts row names a package that has Go files, with an argument;
 #   - a nostmts row names a package that has a profile line, with no argument;
 #   - a nostmts row names a package with a cover block in a Go file or cgo
-#     file, with no argument, also when the profile has no line for it;
+#     file, with no argument. This holds also with no profile line for it;
 #   - go tool cover fails on a file of a nostmts package, with no argument;
+#   - the gate has no cover result for a nostmts package with Go files, with
+#     no argument;
 #   - a package of the 07 §1 set has a floor below 80 or the marker;
 #   - a floor is not nostmts or a number from 0 to 100.
 # It also fails when the test run fails, the profile file cannot be read,
@@ -145,9 +150,10 @@ go list -race -f "$one" ./... >"$work/mfiles" || exit 1
 printf '%s\n' "$floors" >"$work/floors"
 
 # With no argument, count the cover blocks of each Go file and cgo file of a
-# nostmts package. The count is the last "Count" line of the output of go
-# tool cover: it is the declaration that the tool adds after the source.
-# A line "<package> <count or error> <file name>" is the result for a file.
+# nostmts package. The count is on the last "Count" line of the output of go
+# tool cover. That line is in the declaration that the tool adds after the
+# source. A line "<package> <count or error> <file name>" is the result for a
+# file.
 : >"$work/blocks"
 if [ "$given" = 0 ]; then
   awk '$1 !~ /^#/ && $2 == "nostmts" { print $1 }' "$work/floors" >"$work/nostmts"
