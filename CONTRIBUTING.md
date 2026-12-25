@@ -120,7 +120,7 @@ surface.
 
 ## Developing locally
 
-The build runs Go 1.27.3 exactly. `go.mod` sets the minimum, and the
+The build runs Go 1.27.5 exactly. `go.mod` sets the minimum, and the
 `Makefile` and CI pin the release via `GOTOOLCHAIN`. When your local
 toolchain differs, Go downloads that release with checksum verification.
 If you do not have Go at all, use the devcontainer — it runs the same
