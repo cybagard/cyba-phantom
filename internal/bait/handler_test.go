@@ -427,9 +427,9 @@ func bench(b *testing.B, target, host string) {
 	}
 }
 
-// csp42 checks one response of T-S-42 (SEC-50). It must have one
-// Content-Security-Policy header with the exact bytes. With sniff, it must also
-// have nosniff.
+// csp42 checks one response of T-S-42 (SEC-50). It reads the canonical
+// Content-Security-Policy key. That key must have one value with the exact
+// bytes. With sniff, the response must also have nosniff.
 func csp42(t *testing.T, name string, w *httptest.ResponseRecorder, sniff bool) {
 	t.Helper()
 	hd := w.Result().Header

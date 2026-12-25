@@ -480,7 +480,8 @@ func TestTI02_StartServesBait(t *testing.T) {
 
 // TestTS42_NoLoaderCSP starts a sensor with no bundle loader (SEC-50). The TLS
 // socket serves the hello page with exactly one Content-Security-Policy header
-// with the exact bytes, also for HEAD. The :80 redirect has no such header.
+// with the exact bytes, also for HEAD. The 308 that the :80 redirect sends for
+// HEAD has no such header.
 func TestTS42_NoLoaderCSP(t *testing.T) {
 	const want = "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
 	s := startBait(t, baitOpt{refuse: true})
