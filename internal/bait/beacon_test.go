@@ -130,7 +130,8 @@ func TestTU25BeaconScript(t *testing.T) {
 			wantBody = ""
 		}
 		hd := http.Header{"Content-Type": {"text/javascript; charset=utf-8"}, "Cache-Control": {"no-store"},
-			"X-Content-Type-Options": {"nosniff"}, "Content-Length": {strconv.Itoa(len(want))}}
+			"X-Content-Type-Options": {"nosniff"}, "Content-Length": {strconv.Itoa(len(want))},
+			"Content-Security-Policy": {wantCSP}}
 		if w.Code != 200 || w.Body.String() != wantBody || !reflect.DeepEqual(w.Header(), hd) {
 			t.Errorf("%s: code %d body %q header %v, want body %q header %v", c.name, w.Code, w.Body.String(), w.Header(), wantBody, hd)
 		}
@@ -166,7 +167,8 @@ func TestTU25BeaconMethods(t *testing.T) {
 				if got != 0 {
 					t.Errorf("%s %s: the handler read %d body bytes", m, c.path, got)
 				}
-				want := http.Header{"Content-Type": {text}, "X-Content-Type-Options": {"nosniff"}, "Allow": {c.allow}}
+				want := http.Header{"Content-Type": {text}, "X-Content-Type-Options": {"nosniff"}, "Allow": {c.allow},
+					"Content-Security-Policy": {wantCSP}}
 				if w.Code != 405 || w.Body.String() != string(methodBody) || !reflect.DeepEqual(w.Header(), want) {
 					t.Errorf("%s %s: code %d body %q header %v, want the fixed 405 page", m, c.path, w.Code, w.Body.String(), w.Header())
 				}
@@ -225,7 +227,7 @@ func TestTS32BeaconPost(t *testing.T) {
 	} {
 		e.now = testDay.Add(c.at)
 		w, got := e.do("POST", bcPost, c.host, bcAddr, c.cookie, c.body, c.length)
-		hd := http.Header{"X-Content-Type-Options": {"nosniff"}, "Connection": {"close"}}
+		hd := http.Header{"X-Content-Type-Options": {"nosniff"}, "Connection": {"close"}, "Content-Security-Policy": {wantCSP}}
 		if w.Code != 204 || w.Body.Len() != 0 || !reflect.DeepEqual(w.Header(), hd) {
 			t.Errorf("%s: code %d body %q header %v, want 204, no body, %v", c.name, w.Code, w.Body.String(), w.Header(), hd)
 		}

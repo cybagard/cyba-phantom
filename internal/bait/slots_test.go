@@ -213,7 +213,7 @@ func TestTU20NotFound(t *testing.T) {
 		r := get("/nope", "EXAMPLE.com")
 		r.Method = m
 		w := serve(t, h, r)
-		want := http.Header{"Content-Type": {html}, "X-Content-Type-Options": {"nosniff"}}
+		want := http.Header{"Content-Type": {html}, "X-Content-Type-Options": {"nosniff"}, "Content-Security-Policy": {wantCSP}}
 		dropCookie(t, m, w.Header())
 		// The recorder keeps the body of HEAD. A real server drops it.
 		if w.Code != 404 || w.Body.String() != page || !reflect.DeepEqual(w.Header(), want) {
