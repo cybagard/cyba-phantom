@@ -504,6 +504,50 @@ func TestTS17OptionsStarGoesToHandler(t *testing.T) {
 	}
 }
 
+// wantCSP is the Content-Security-Policy value of SEC-50, as literal bytes.
+const wantCSP = "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
+
+// T-S-42 (SEC-50): the hello handler alone has exactly one CSP header with the
+// exact bytes on the 200, 404 and 405 pages, for GET and HEAD. The :80
+// redirect has none on the 308, the 404 page and the 405 page.
+func TestTS42_HelloCSP(t *testing.T) {
+	hello, _, _ := newHelloQueue(t, 8)
+	redirect := NewRedirect(helloNames)
+	cases := []struct {
+		name, method, host string
+		code               int
+	}{
+		{"200 GET", "GET", "decoy.test", 200}, {"200 HEAD", "HEAD", "decoy.test", 200},
+		{"404 GET", "GET", "none.test", 404}, {"404 HEAD", "HEAD", "none.test", 404},
+		{"405 POST", "POST", "decoy.test", 405}, {"405 PUT", "PUT", "decoy.test", 405},
+	}
+	for _, c := range cases {
+		mk := func() *http.Request {
+			r := httptest.NewRequest(c.method, "/", nil)
+			r.Host = c.host
+			return r
+		}
+		w := httptest.NewRecorder()
+		hello.ServeHTTP(w, mk())
+		got := w.Result().Header.Values("Content-Security-Policy")
+		if w.Code != c.code || len(got) != 1 || got[0] != wantCSP {
+			t.Errorf("hello %s: code %d, CSP %q; want %d and one header with the SEC-50 bytes", c.name, w.Code, got, c.code)
+		}
+		if nosniff := w.Result().Header.Get("X-Content-Type-Options"); nosniff != "nosniff" {
+			t.Errorf("hello %s: X-Content-Type-Options %q", c.name, nosniff)
+		}
+		w = httptest.NewRecorder()
+		redirect.ServeHTTP(w, mk())
+		wantCode := c.code
+		if c.code == 200 {
+			wantCode = 308
+		}
+		if got := w.Result().Header.Values("Content-Security-Policy"); w.Code != wantCode || len(got) != 0 {
+			t.Errorf("redirect %s: code %d, CSP %q; want %d and no CSP header", c.name, w.Code, got, wantCode)
+		}
+	}
+}
+
 // T-U-19: BenchmarkHelloHandler measures one request on the TLS handler: the
 // reply and the request event. The figure includes the httptest recorder.
 func BenchmarkHelloHandler(b *testing.B) {
