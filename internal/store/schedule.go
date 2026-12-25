@@ -69,14 +69,22 @@ type Schedule struct {
 	// Both are atomic and in memory only. While the lock holds, a check
 	// starts no cap run.
 	capGen, capLock atomic.Uint64
+	// capIdle uses the count plus 1, as capLock does. A cap run that a check
+	// started sets it to that value when its files are not over the cap. The
+	// state holds while capIdle is capGen plus 1. A cap run with work clears
+	// it. A scheduled run clears it as it does the lock. While it holds, a
+	// check starts a cap run only when the database file alone is over the
+	// cap.
+	capIdle atomic.Uint64
 	// The runs that did not meet the cap, for each reason.
 	capKept, capSlow, capStuck, capFaults atomic.Uint64
 	// tune changes the cap state of each run. A test sets it. It is nil in
 	// production.
 	tune func(*capRun)
 	// pauseRun is the count of pause starts (Writer.pauseStarts) at the last
-	// pause run. A pause that has the same count has had its run. Only the
-	// schedule goroutine uses it.
+	// finished pause run. A run that ends with an error or with the reason
+	// fault is not finished. A pause that has the same count has had its run.
+	// Only the schedule goroutine uses it.
 	pauseRun uint64
 	// pauseLogged is the pause start count that got its "pause stays" line. So
 	// each pause has one line. Only the schedule goroutine uses it.
@@ -273,9 +281,10 @@ func (s *Schedule) readMark(ctx context.Context) time.Time {
 // repeat gives an earlier day, and that day has run. The start of a scheduled
 // run clears the lock of the cap run. After that start, the last chunk of an
 // older cap run can no longer set it. With no scheduled run due, check starts
-// a cap run when the files are above the cap (SEC-45): see checkCap. If it
-// starts none, a paused writer can get a pause run: see checkPause. A check
-// starts at most one run. A clock error starts no run.
+// a cap run when the files are above the cap (SEC-45): see checkCap. A
+// scheduled run clears the state of a cap run with no work. If check starts
+// none, a paused writer can get a pause run: see checkPause. A check starts at
+// most one run. A clock error starts no run.
 func (s *Schedule) check(ctx context.Context) {
 	st, now, err := s.read()
 	if err != nil {
@@ -296,16 +305,24 @@ func (s *Schedule) check(ctx context.Context) {
 }
 
 // checkCap starts a cap run when the bytes of the database file and its WAL are
-// above the cap. It reads them as the cap step does. No cap, or a lock from an
-// earlier cap run that did not meet the cap, starts no run. A read that fails
-// starts no run, and it counts nothing. The scheduled run measures the files
-// again and counts the fault, one time for each run. Writer.diskBytes does the
-// read. It tells if it started a run.
+// above the cap. Writer.diskBytes reads them as the cap step does. No cap, or a
+// lock from an earlier cap run that did not meet the cap, starts no run. A cap
+// run that a check started can find the files at or below the cap. After it,
+// only the database file alone above the cap starts a run. Writer.fileBytes
+// then reads that file, and the WAL does not count. A read that fails starts no
+// run, and it counts nothing. The scheduled run measures the files again and
+// counts the fault, one time for each run. It tells if it started a run.
 func (s *Schedule) checkCap(ctx context.Context, st time.Time) bool {
 	if s.maxBytes <= 0 || s.capLocked() {
 		return false
 	}
-	if n, ok := s.w.diskBytes(s.dbRel); ok && n > s.maxBytes {
+	n, ok := s.w.diskBytes(s.dbRel)
+	if ok && s.capIdle.Load() == s.capGen.Load()+1 {
+		var err error
+		n, err = s.w.fileBytes(s.dbRel)
+		ok = err == nil
+	}
+	if ok && n > s.maxBytes {
 		s.runKind(ctx, st, true)
 		return true
 	}
@@ -313,15 +330,17 @@ func (s *Schedule) checkCap(ctx context.Context, st time.Time) bool {
 }
 
 // checkPause starts a pause run (SEC-45) when four things hold. The writer is
-// paused. A cap is set. This pause has had no pause run. The block use of the
-// file system of the database file is at pauseAt or more. The inode use does
-// not count. A pause starts no run while the block use of the database file
-// system is below the line. A database name with a directory part starts no
-// run when the guard has no descriptor of that directory. It writes one fixed
-// log line for that, one time for each process. A pause that has had its run
-// and still holds writes one fixed log line for each pause. A resume and a new
-// pause start a new run, because the count of pause starts is not the same.
-// The run counts no reason and sets no lock.
+// paused. A cap is set. This pause has had no finished pause run. The block use
+// of the file system of the database file is at resumeAt or more. The inode use
+// does not count. A pause starts no run while the block use of the database
+// file system is below the line. A database name with a directory part starts
+// no run when the guard has no descriptor of that directory. It writes one
+// fixed log line for that, one time for each process. A run that ends with an
+// error, or that counts the reason fault, does not finish the pause. The next
+// check starts a run again. A pause that has had its finished run and still
+// holds writes one fixed log line for each pause. A resume and a new pause
+// start a new run, because the count of pause starts is not the same. The run
+// counts no cap reason and sets no lock.
 func (s *Schedule) checkPause(ctx context.Context, st time.Time) {
 	g := s.w.guard
 	if s.maxBytes <= 0 || g == nil || !s.w.paused.Load() {
@@ -346,10 +365,15 @@ func (s *Schedule) checkPause(ctx context.Context, st time.Time) {
 		s.diskFault()
 		return
 	}
-	if fsys.block().use() < pauseAt {
+	if fsys.block().use() < resumeAt {
 		return
 	}
-	s.pauseRun = n
+	var fault atomic.Bool
+	unmet := func(reason string) {
+		if reason == reasonFault {
+			fault.Store(true)
+		}
+	}
 	need := func() (int64, error) {
 		v, err := g.dbNeed()
 		if err != nil && !errors.Is(err, errNeedRange) {
@@ -358,7 +382,10 @@ func (s *Schedule) checkPause(ctx context.Context, st time.Time) {
 		return v, err
 	}
 	run := &retentionRun{}
-	s.exec(ctx, run, pauseSteps(run, s.w, s.maxBytes, s.dbRel, st, need, nil, s.tune))
+	err = s.exec(ctx, run, pauseSteps(run, s.w, s.maxBytes, s.dbRel, st, need, unmet, s.tune))
+	if err == nil && !fault.Load() {
+		s.pauseRun = n
+	}
 }
 
 // diskFault counts a failed read of the file system of the database file. It
@@ -440,7 +467,20 @@ func (s *Schedule) runKind(stop context.Context, st time.Time, capOnly bool) {
 	run := &retentionRun{}
 	var steps []retentionStep
 	if capOnly {
-		steps = capSteps(run, s.w, s.maxBytes, s.dbRel, st, s.lockFor(s.capGen.Load()), s.tune)
+		gen := s.capGen.Load()
+		tune := func(c *capRun) {
+			if s.tune != nil {
+				s.tune(c)
+			}
+			c.scanned = func(over bool) {
+				if over {
+					s.capIdle.Store(0)
+				} else {
+					s.capIdle.Store(gen + 1)
+				}
+			}
+		}
+		steps = capSteps(run, s.w, s.maxBytes, s.dbRel, st, s.lockFor(gen), tune)
 	} else {
 		run.counts.CutoffIP, _ = retentionCutoff(st, s.ip, 7)
 		run.counts.CutoffRaw, _ = rollupCutoff(st, s.raw)
@@ -452,12 +492,13 @@ func (s *Schedule) runKind(stop context.Context, st time.Time, capOnly bool) {
 		steps = runStepsKnown(st, st, st, s.ip, s.raw, s.events, known)
 		steps = withCap(steps, run, s.w, s.maxBytes, s.dbRel, st, s.capUnmet, s.tune)
 	}
-	s.exec(stop, run, steps)
+	_ = s.exec(stop, run, steps)
 }
 
 // exec makes one run of steps with the run limit. A run that ends with an error
-// that is not the stop of the schedule counts as an early end.
-func (s *Schedule) exec(stop context.Context, run *retentionRun, steps []retentionStep) {
+// that is not the stop of the schedule counts as an early end. It returns the
+// error of the run.
+func (s *Schedule) exec(stop context.Context, run *retentionRun, steps []retentionStep) error {
 	ctx, cancel := context.WithTimeout(stop, s.limit)
 	defer cancel()
 	err := s.run(withRun(ctx, run), steps)
@@ -467,6 +508,7 @@ func (s *Schedule) exec(stop context.Context, run *retentionRun, steps []retenti
 			s.lg.Warn("retention run ended early")
 		}
 	}
+	return err
 }
 
 // eventTime returns the time that the event step takes in place of tDel. The
