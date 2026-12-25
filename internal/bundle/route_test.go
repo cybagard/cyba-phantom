@@ -1,6 +1,7 @@
 package bundle
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -418,5 +419,48 @@ func TestTU08RouteCap(t *testing.T) {
 			}
 			loadRaw(t, ErrContentInvalid, nil, capEnts(maxBundleRoutes+1, members)...)
 		})
+	}
+}
+
+// jsMIMETypes is the JavaScript MIME type list of the WHATWG MIME Sniffing
+// standard.
+var jsMIMETypes = []string{
+	"application/ecmascript", "application/javascript", "application/x-ecmascript",
+	"application/x-javascript", "text/ecmascript", "text/javascript", "text/javascript1.0",
+	"text/javascript1.1", "text/javascript1.2", "text/javascript1.3", "text/javascript1.4",
+	"text/javascript1.5", "text/jscript", "text/livescript", "text/x-ecmascript", "text/x-javascript",
+}
+
+// T-S-42 (SEC-50): no route type is a JavaScript MIME type. The compare uses
+// the essence of the type: the part before ";", trimmed, in lower case.
+func TestTS42_NoJavaScriptRouteType(t *testing.T) {
+	for _, rtype := range routeTypes {
+		essence, _, _ := strings.Cut(rtype, ";")
+		essence = strings.ToLower(strings.TrimSpace(essence))
+		if slices.Contains(jsMIMETypes, essence) {
+			t.Errorf("route type %q has the JavaScript MIME type %q", rtype, essence)
+		}
+	}
+}
+
+// T-S-42 (SEC-50): a header slot named Content-Security-Policy, in any case, is
+// content_invalid.
+func TestTS42_CSPHeaderSlotRefused(t *testing.T) {
+	for _, n := range []string{"Content-Security-Policy", "content-security-policy", "CONTENT-SECURITY-POLICY", "Content-security-policy"} {
+		refuse(t, doc(pa, ti, ty, slotsOf(n)))
+	}
+}
+
+// T-S-42 (SEC-50): a beacon path with a byte outside A-Z a-z 0-9 / . _ - is
+// content_invalid, for the script path and for the post path.
+func TestTS42_BeaconPathAlphabet(t *testing.T) {
+	route := `{` + pa + `,` + ti + `,` + ty + `}`
+	for _, bad := range []string{`/b"x`, `/b\x`, `/b<x`, `/b x`, `/b>x`, `/b'x`, "/b\nx", `/b;x`} {
+		q, err := json.Marshal(bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refuse(t, beaconDoc(`{"script":`+string(q)+`,"post":"/c"}`, route),
+			beaconDoc(`{"script":"/c","post":`+string(q)+`}`, route))
 	}
 }
