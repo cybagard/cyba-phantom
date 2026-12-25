@@ -1047,8 +1047,8 @@ func fillShape(vhostShape func(int, string, string) map[string]string, kinds []r
 // escape growth, the most cuts and a fill. The count of the plans is at most
 // 4 MiB. The heap of the plans is at most 4 MiB, with no margin. The templates
 // past the budget have no plan. The size of a plan is the count of the test.
-// The measure uses two collections before each read, so the memory of a pool
-// does not count. The heap is near the count, and it can differ by a few KB.
+// The measure runs settleHeap before each read, so the memory of a pool does
+// not count. The heap is near the count, and it can differ by a few KB.
 func TestTS28PlanBudget(t *testing.T) {
 	kinds, dense := make([]rune, pageActions), make([]trapSpec, pageActions)
 	for i := range kinds {
