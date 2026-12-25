@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"golang.org/x/mod/sumdb/note"
+	xtlog "golang.org/x/mod/sumdb/tlog"
 
 	"github.com/cybagard/cyba-phantom/internal/config"
 	"github.com/cybagard/cyba-phantom/internal/event"
@@ -1390,6 +1392,69 @@ func TestTI16_StartOpensTheGuard(t *testing.T) {
 	s, _ = launchLog(t, testParams(t, "events.db"), d, slog.New(slog.NewTextHandler(&buf, nil)))
 	if s.guard != nil || !s.Healthy() || !strings.Contains(buf.String(), "disk guard does not open") || strings.Contains(buf.String(), "secret") {
 		t.Fatalf("guard %v, healthy %v, log %q", s.guard, s.Healthy(), buf.String())
+	}
+	// The start line says that the guard is not open. The store stays healthy.
+	want := "phantom: started — disk guard not open — bundle not healthy"
+	if got := startLine(s, &bundlePart{}, false, "", false); got != want {
+		t.Errorf("start line %q, want %q", got, want)
+	}
+	// No suffix without an openGuard function. No suffix without a store.
+	s, _ = launch(t, testParams(t, "events.db"), realDeps)
+	if got := startLine(s, &bundlePart{}, false, "", false); strings.Contains(got, "disk guard") {
+		t.Errorf("start line %q with no openGuard", got)
+	}
+	d.openStore = func(*os.Root, string, store.Options) (*sql.DB, error) { return nil, errors.New("no store") }
+	s, _ = launch(t, testParams(t, "events.db"), d)
+	if got := startLine(s, &bundlePart{}, false, "", false); strings.Contains(got, "disk guard") || !strings.Contains(got, "store not healthy") {
+		t.Errorf("start line %q with no store", got)
+	}
+}
+
+// holdRunLog is a log whose root read fails in a call from the start check.
+// It waits in a call from Run. So a start check that runs in the Run
+// goroutine has no result until the test lets it go.
+type holdRunLog struct {
+	*tlog.Log
+	release chan struct{}
+}
+
+func (l *holdRunLog) RootAt(n int64) (xtlog.Hash, error) {
+	if strings.Contains(string(debug.Stack()), "(*Writer).Run(") {
+		<-l.release
+		return l.Log.RootAt(n)
+	}
+	return xtlog.Hash{}, errors.New("no root")
+}
+
+// T-U-30: start runs the start check before it returns, not in the goroutine of
+// Run. A check that fails in start is a stopped writer at once. The test holds
+// Run in its own check, so a check that only Run runs would not have a result.
+func TestTU30_StartRunsTheStartCheckBeforeItReturns(t *testing.T) {
+	release := make(chan struct{})
+	d := realDeps
+	d.newWriter = func(db *sql.DB, q *event.Queue, b bool, lg *slog.Logger, r store.Recovery, dk *session.DayKey) *store.Writer {
+		r.Log = &holdRunLog{Log: r.Log.(*tlog.Log), release: release}
+		return realDeps.newWriter(db, q, b, lg, r, dk)
+	}
+	s, _ := launch(t, testParams(t, "events.db"), d)
+	t.Cleanup(func() { close(release) })
+	if s.Healthy() || s.writer.Err() == nil {
+		t.Errorf("healthy %v, writer error %v; want a stopped writer when start returns", s.Healthy(), s.writer.Err())
+	}
+}
+
+// T-U-30: with writer.stop present, the store part is not healthy as soon as
+// start returns. The start check has run: no wait, no poll. The marker stays.
+func TestTU30_StartSettledWithStopMarker(t *testing.T) {
+	p := testParams(t, "events.db")
+	startAndStop(t, p)
+	mustOK(t, os.WriteFile(filepath.Join(p.Root, "writer.stop"), nil, 0o600))
+	s, _ := launch(t, p, realDeps)
+	if s.Healthy() || !errors.Is(s.writer.Err(), store.ErrStopMarker) {
+		t.Errorf("healthy %v, writer error %v; want a stop with the marker rule", s.Healthy(), s.writer.Err())
+	}
+	if got := startLine(s, &bundlePart{}, false, "", false); !strings.Contains(got, "store not healthy") {
+		t.Errorf("start line %q", got)
 	}
 }
 

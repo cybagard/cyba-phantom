@@ -573,6 +573,75 @@ func TestTU30StartClockRefusals(t *testing.T) {
 	}
 }
 
+// T-U-30: StartClock sees the stop marker and the marker is removed. The start
+// check still fails with the marker rule. StartCheck stops the writer. Run does
+// not run with no clock. This also holds without a StartCheck call.
+func TestTU30MarkerSeenByStartClockIsSticky(t *testing.T) {
+	for _, withCheck := range []bool{true, false} {
+		r := newRig(t, 8)
+		if err := makeMarker(r.root); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.w.StartClock((&fakeSrc{}).source()); !errors.Is(err, ErrStopMarker) {
+			t.Fatalf("StartClock error %v", err)
+		}
+		if err := r.root.Remove(markerName); err != nil {
+			t.Fatal(err)
+		}
+		if withCheck {
+			if err := r.w.StartCheck(); !errors.Is(err, ErrStopMarker) || !errors.Is(r.w.Err(), ErrStopMarker) {
+				t.Errorf("StartCheck error %v, stop %v", err, r.w.Err())
+			}
+		}
+		r.add(event.KindRequest, 1)
+		r.q.Close()
+		r.run(context.Background())
+		if !errors.Is(r.w.Err(), ErrStopMarker) || r.rows() != 0 || r.w.clk != nil {
+			t.Errorf("withCheck %v: stop %v, %d rows", withCheck, r.w.Err(), r.rows())
+		}
+	}
+}
+
+// T-U-30: Run does not run the start check again after StartCheck passed. A
+// marker that appears between the two calls does not stop the writer at the
+// start of Run.
+func TestTU30RunSkipsTheStartCheckAfterStartCheck(t *testing.T) {
+	r := newRig(t, 8)
+	if err := r.w.StartCheck(); err != nil || r.w.Err() != nil {
+		t.Fatalf("StartCheck error %v, stop %v", err, r.w.Err())
+	}
+	if err := makeMarker(r.root); err != nil {
+		t.Fatal(err)
+	}
+	r.add(event.KindRequest, 1)
+	r.q.Close()
+	r.run(context.Background())
+	if r.w.Err() != nil || r.rows() != 1 {
+		t.Errorf("stop %v, %d rows; want a writer that ran", r.w.Err(), r.rows())
+	}
+}
+
+// T-U-30: when StartCheck failed, Run goes to the stopped state: it writes no
+// row, also when the marker is gone.
+func TestTU30RunStopsAfterAFailedStartCheck(t *testing.T) {
+	r := newRig(t, 8)
+	if err := makeMarker(r.root); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.w.StartCheck(); !errors.Is(err, ErrStopMarker) {
+		t.Fatalf("StartCheck error %v", err)
+	}
+	if err := r.root.Remove(markerName); err != nil {
+		t.Fatal(err)
+	}
+	r.add(event.KindRequest, 1)
+	r.q.Close()
+	r.run(context.Background())
+	if !errors.Is(r.w.Err(), ErrStopMarker) || r.rows() != 0 {
+		t.Errorf("stop %v, %d rows; want a stopped writer with no rows", r.w.Err(), r.rows())
+	}
+}
+
 // T-U-30: a stored key with the last jump id has no next jump id, also with no
 // clock_jump row. StartClock gives the fixed error and writes nothing.
 func TestTU30StoredLastJumpIdRefusesTheStart(t *testing.T) {
