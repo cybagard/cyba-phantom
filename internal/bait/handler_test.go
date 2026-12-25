@@ -427,9 +427,9 @@ func bench(b *testing.B, target, host string) {
 	}
 }
 
-// csp42 checks one response of T-S-42 (SEC-50): exactly one
-// Content-Security-Policy header with the exact bytes, and nosniff when sniff
-// is true.
+// csp42 checks one response of T-S-42 (SEC-50). It must have one
+// Content-Security-Policy header with the exact bytes. With sniff, it must also
+// have nosniff.
 func csp42(t *testing.T, name string, w *httptest.ResponseRecorder, sniff bool) {
 	t.Helper()
 	hd := w.Result().Header
@@ -442,10 +442,11 @@ func csp42(t *testing.T, name string, w *httptest.ResponseRecorder, sniff bool) 
 }
 
 // TestTS42_CSPOnEachResponse checks each response class of the bait handler
-// (SEC-50): a template page, a 404 template, an asset, a callback response with
-// and with no asset, the fixed 404 and 405 pages, the beacon script, the beacon
-// post and the fallback page with no bundle. A HEAD request to each GET class
-// gets the same header.
+// (SEC-50). The classes are a template page, a 404 template and an asset. They
+// are also a callback response with an asset and one with no asset. The fixed
+// 404 and 405 pages, the beacon script, the beacon post and the fallback page
+// with no bundle are classes too. A HEAD request to each GET class gets the
+// same header.
 func TestTS42_CSPOnEachResponse(t *testing.T) {
 	bc := newBC(t, bcPost)
 	cb := newCBEnv(t)
@@ -480,8 +481,8 @@ func TestTS42_CSPOnEachResponse(t *testing.T) {
 		}
 		csp42(t, c.name, w, true)
 	}
-	// The fallback with no bundle: the handler sets the header, also when the
-	// fallback sets none, and the hello page does not add a second one.
+	// The fallback with no bundle. The handler sets the header, also when the
+	// fallback sets none. The hello page does not add a second one.
 	for name, fb := range map[string]http.Handler{"fallback": &fallbackFn{}, "hello fallback": helloHandler(t)} {
 		h := New(&swap{}, fb, testQueue(t))
 		for _, m := range []string{http.MethodGet, http.MethodHead} {
@@ -492,9 +493,9 @@ func TestTS42_CSPOnEachResponse(t *testing.T) {
 	}
 }
 
-// TestTS42_BeaconScriptBytes checks that the beacon script is exactly the fixed
-// head, the post path, the fixed middle, a ticket of 26 bytes and the fixed
-// tail (SEC-50).
+// TestTS42_BeaconScriptBytes checks the beacon script (SEC-50). Its bytes are
+// the fixed head, the post path, the fixed middle, a ticket of 26 bytes and the
+// fixed tail.
 func TestTS42_BeaconScriptBytes(t *testing.T) {
 	bc := newBC(t, bcPost)
 	r := httptest.NewRequest(http.MethodGet, bcScript, nil)

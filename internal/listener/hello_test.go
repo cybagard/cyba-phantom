@@ -507,9 +507,9 @@ func TestTS17OptionsStarGoesToHandler(t *testing.T) {
 // wantCSP is the Content-Security-Policy value of SEC-50, as literal bytes.
 const wantCSP = "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
 
-// T-S-42 (SEC-50): the hello handler alone has exactly one CSP header with the
-// exact bytes on the 200, 404 and 405 pages, for GET and HEAD. The :80
-// redirect has none on the 308, the 404 page and the 405 page.
+// T-S-42 (SEC-50): the hello handler alone has one CSP header with the exact
+// bytes on the 200, 404 and 405 pages, for GET and HEAD. The :80 redirect has
+// none on the 308, the 404 page and the 405 page.
 func TestTS42_HelloCSP(t *testing.T) {
 	hello, _, _ := newHelloQueue(t, 8)
 	redirect := NewRedirect(helloNames)
