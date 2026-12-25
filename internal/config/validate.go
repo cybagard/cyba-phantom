@@ -790,7 +790,7 @@ func tlogConflict(root string, vals map[string]Value, p string) string {
 // other keys must not use.
 var (
 	stateDirs  = []string{"keys", "checkpoints"}
-	stateFiles = []string{"checkpoint.state", "checkpoint.state.tmp", "writer.stop"}
+	stateFiles = []string{"checkpoint.state", "checkpoint.state.tmp", "writer.stop", "store.lock"}
 )
 
 // keyClash returns the name of the first key in names with a value in vals
