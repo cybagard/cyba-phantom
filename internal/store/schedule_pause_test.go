@@ -196,7 +196,8 @@ func TestTU31SetMaxBytesWiresTheDirectoryOfTheDatabaseFile(t *testing.T) {
 
 // T-U-31: a cap is set before the guard. Its name is in another directory than
 // the guard opened. It starts no pause run. One fixed line shows it, with no
-// path. The counts stay zero. Both file systems are at 95 %.
+// state path. The counts stay zero. The state file system, which a pause run
+// reads, is at 95 %.
 func TestTU31CapBeforeTheGuardForAnotherDirectoryStartsNoPauseRun(t *testing.T) {
 	p := newPauseTrigOrder(t, 1<<40, "sub/events.db", "events.db", true)
 	p.fsUse(p.g.dbFS(), 950, 0)

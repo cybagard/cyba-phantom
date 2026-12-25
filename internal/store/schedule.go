@@ -116,8 +116,8 @@ const mainFileSQL = "SELECT file FROM pragma_database_list WHERE name = 'main'"
 // must be the directory that the guard opened. If not, it returns errCapDir
 // and sets nothing. It writes no field of the guard. Call it before Run starts.
 // Call SetDiskGuard before it. If not, the call does not check the directory.
-// Then a guard for another directory starts no pause run, and one line shows
-// it. A guard for the same directory starts the pause run.
+// Then a guard for another directory starts no pause run. One line shows it at
+// the first pause. A guard for the same directory starts the pause run.
 func (s *Schedule) SetMaxBytes(n int64, rel string) error {
 	if n <= 0 {
 		s.maxBytes, s.dbRel = 0, ""
@@ -332,9 +332,9 @@ func (s *Schedule) checkCap(ctx context.Context, st time.Time) bool {
 // checkPause starts a pause run (SEC-45) when five things hold. The writer is
 // paused. A cap is set. The cap name is in the directory of the guard. This
 // pause has had no finished pause run. The block use of the file system of the
-// database file is at resumeAt or more. If the cap name is in another
-// directory, no run starts, and one fixed line is logged. The inode use
-// does not count. A pause starts no run while the block use of the database
+// database file is at resumeAt or more. The inode use does not count. If the
+// cap name is in another directory, no run starts, and one fixed line is
+// logged. A pause starts no run while the block use of the database
 // file system is below the line. A run that ends with an error, or that counts
 // the reason fault, does not finish the pause. The next check starts a run
 // again. A pause that has had its finished run and still holds writes one
