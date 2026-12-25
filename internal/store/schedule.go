@@ -96,8 +96,8 @@ type Schedule struct {
 // errCapName is the refusal of SetMaxBytes for a bad database name.
 var errCapName = errors.New("store: the cap needs the name of the database file in the state directory")
 
-// errCapDir is the refusal of SetMaxBytes for a database file that is not in
-// the database directory that the disk guard opened.
+// errCapDir is the refusal of SetMaxBytes for a database file outside the
+// database directory of the disk guard.
 var errCapDir = errors.New("store: the database file is not in the directory of the disk guard")
 
 // mainFileSQL gives the file of the main database of a connection.

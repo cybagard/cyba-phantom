@@ -62,8 +62,9 @@ type startDeps struct {
 		*os.Root, string, time.Duration, *slog.Logger) (*tlog.Checkpointer, error)
 	runCheckpointer func(context.Context, *tlog.Checkpointer)
 	// openGuard opens the disk guard of the writer (SEC-40). It gets tlog.dir
-	// and store.path, both relative to the root. Nil means no guard. A test that is not about the pause sets nil. Then a full host
-	// disk does not pause its writer.
+	// and store.path, both relative to the root. Nil means no guard. A test
+	// that is not about the pause sets nil. Then a full host disk does not
+	// pause its writer.
 	openGuard func(root *os.Root, tlogDir, dbRel string) (*store.DiskGuard, error)
 	// schedule makes the nightly retention schedule (SEC-40). It returns the
 	// run function, which runs until its context ends. The schedule gets the
