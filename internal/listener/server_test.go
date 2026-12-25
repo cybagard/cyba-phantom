@@ -2122,7 +2122,7 @@ func fillSendBuffer(conn net.Conn) (bool, error) {
 }
 
 // tcpPair gives the two ends of a TCP connection on the loopback address. The
-// test closes both ends and the listener at its end.
+// cleanup functions of the test close both ends and the listener.
 func tcpPair(t *testing.T) (client, server net.Conn) {
 	t.Helper()
 	l := listenLoopback(t)
@@ -2151,7 +2151,7 @@ func tcpPair(t *testing.T) (client, server net.Conn) {
 
 // T-S-17: an expired write deadline is not a full send buffer. Such a write
 // gives a timeout error with no system call. fillSendBuffer gives false and
-// that error, and it gives true again once the deadline is cleared.
+// that error. When the test clears the deadline, fillSendBuffer gives true.
 func TestFillSendBufferDoesNotCountAnExpiredDeadlineAsFull(t *testing.T) {
 	_, server := tcpPair(t)
 	if err := server.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
@@ -2171,7 +2171,7 @@ func TestFillSendBufferDoesNotCountAnExpiredDeadlineAsFull(t *testing.T) {
 	}
 }
 
-// A peer that resets the connection is a write error, not a full buffer.
+// T-S-17: a reset from the peer gives a write error, not a full buffer.
 func TestFillSendBufferReportsAResetConnectionAsAnError(t *testing.T) {
 	client, server := tcpPair(t)
 	if err := client.(*net.TCPConn).SetLinger(0); err != nil {
@@ -2187,9 +2187,10 @@ func TestFillSendBufferReportsAResetConnectionAsAnError(t *testing.T) {
 
 // finalWriteBytes is the size of the last write of fillHandler. EAGAIN shows
 // that the send buffer is full at that moment only. Some systems grow the
-// buffer later, up to a maximum. On Linux the maximum is at most 4 MiB for the
-// send buffer and 32 MiB for the receive buffer. This write is larger than
-// both together, so it cannot complete while the client does not read.
+// buffer later, up to a maximum. In the devcontainer, the Linux maxima are
+// 4 MiB for the send buffer and 32 MiB for the receive buffer. This write is
+// larger than both together, so it cannot complete while the client does not
+// read. The T-S-17 client also asks for a receive buffer of 2048 bytes.
 const finalWriteBytes = 64 << 20
 
 // fillHandler hijacks its connection and fills the send buffer of the socket.
