@@ -75,10 +75,13 @@ func helloHandler(tb testing.TB) *listener.HelloHandler {
 
 const notFoundPage = "not found\n"
 
+// wantCSP is the Content-Security-Policy value of SEC-50, as literal bytes.
+const wantCSP = "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
+
 // wantFixed checks the fixed 404 page: bytes and the exact header map.
 func wantFixed(t *testing.T, name string, w *httptest.ResponseRecorder) {
 	t.Helper()
-	want := http.Header{"Content-Type": {text}, "X-Content-Type-Options": {"nosniff"}}
+	want := http.Header{"Content-Type": {text}, "X-Content-Type-Options": {"nosniff"}, "Content-Security-Policy": {wantCSP}}
 	if w.Code != 404 || w.Body.String() != notFoundPage || !reflect.DeepEqual(w.Header(), want) {
 		t.Errorf("%s: code %d body %q header %v, want the fixed 404 page", name, w.Code, w.Body.String(), w.Header())
 	}
@@ -260,9 +263,10 @@ func TestTU20Assets(t *testing.T) {
 				body = ""
 			}
 			want := http.Header{
-				"Content-Type":           {rt.typ},
-				"X-Content-Type-Options": {"nosniff"},
-				"Content-Length":         {strconv.Itoa(len(rt.body))},
+				"Content-Type":            {rt.typ},
+				"X-Content-Type-Options":  {"nosniff"},
+				"Content-Length":          {strconv.Itoa(len(rt.body))},
+				"Content-Security-Policy": {wantCSP},
 			}
 			dropCookie(t, m+" "+rt.path, w.Header())
 			if w.Code != 200 || w.Body.String() != body || !reflect.DeepEqual(w.Header(), want) {
@@ -397,7 +401,8 @@ func TestTS02Method(t *testing.T) {
 	r.Method = http.MethodPost
 	wantFixed(t, "unknown host", serve(t, h, r))
 	w := serve(t, h, raw(t, "OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n"))
-	want := http.Header{"Content-Type": {text}, "X-Content-Type-Options": {"nosniff"}, "Allow": {"GET, HEAD"}}
+	want := http.Header{"Content-Type": {text}, "X-Content-Type-Options": {"nosniff"}, "Allow": {"GET, HEAD"},
+		"Content-Security-Policy": {wantCSP}}
 	if w.Code != 405 || w.Body.String() != "method not allowed\n" || !reflect.DeepEqual(w.Header(), want) {
 		t.Errorf("OPTIONS *: code %d body %q header %v, want the fixed 405 page", w.Code, w.Body.String(), w.Header())
 	}
@@ -419,6 +424,91 @@ func bench(b *testing.B, target, host string) {
 		clear(w.h)
 		h.ServeHTTP(w, r)
 		h.q.TryTake()
+	}
+}
+
+// csp42 checks one response of T-S-42 (SEC-50). It reads the canonical
+// Content-Security-Policy key. That key must have one value with the exact
+// bytes. With sniff, the response must also have nosniff.
+func csp42(t *testing.T, name string, w *httptest.ResponseRecorder, sniff bool) {
+	t.Helper()
+	hd := w.Result().Header
+	if got := hd.Values("Content-Security-Policy"); len(got) != 1 || got[0] != wantCSP {
+		t.Errorf("%s: code %d, CSP %q; want one header with the SEC-50 bytes", name, w.Code, got)
+	}
+	if sniff && hd.Get("X-Content-Type-Options") != "nosniff" {
+		t.Errorf("%s: X-Content-Type-Options %q, want nosniff", name, hd.Get("X-Content-Type-Options"))
+	}
+}
+
+// TestTS42_CSPOnEachResponse checks each response class of the bait handler
+// (SEC-50). The classes are a template page, a 404 template and an asset. They
+// are also a callback response with an asset and one with no asset. The fixed
+// 404 and 405 pages are classes. The beacon script, the beacon post and the
+// fallback page with no bundle are classes too. A HEAD request to each GET
+// class gets the same header.
+func TestTS42_CSPOnEachResponse(t *testing.T) {
+	bc := newBC(t, bcPost)
+	cb := newCBEnv(t)
+	for _, c := range []struct {
+		name, path, host string
+		h                http.Handler
+	}{
+		{"template page", "/t", "example.com", bc.h},
+		{"404 template", "/nope", "zulu.example", bc.h},
+		{"asset", "/style.css", "example.com", bc.h},
+		{"fixed 404", "/", "other.example", bc.h},
+		{"beacon script", bcScript, "example.com", bc.h},
+		{"callback with asset", cbRoutePath, "example.com", cb.h},
+		{"callback with no asset", "/nc", "example.com", cb.h},
+	} {
+		for _, m := range []string{http.MethodGet, http.MethodHead} {
+			r := httptest.NewRequest(m, c.path, nil)
+			r.Host, r.RemoteAddr = c.host, bcAddr
+			csp42(t, m+" "+c.name, serve(t, c.h, r), true)
+		}
+	}
+	// The fixed 405 page and the beacon post.
+	for _, c := range []struct {
+		name, path string
+		code       int
+	}{{"fixed 405", "/t", 405}, {"beacon post", bcPost, 204}} {
+		r := httptest.NewRequest(http.MethodPost, c.path, nil)
+		r.Host, r.RemoteAddr = "example.com", bcAddr
+		w := serve(t, bc.h, r)
+		if w.Code != c.code {
+			t.Errorf("%s: code %d, want %d", c.name, w.Code, c.code)
+		}
+		csp42(t, c.name, w, true)
+	}
+	// The fallback with no bundle. The handler sets the header, also when the
+	// fallback sets none. The hello page does not add a second one.
+	for name, fb := range map[string]http.Handler{"fallback": &fallbackFn{}, "hello fallback": helloHandler(t)} {
+		h := New(&swap{}, fb, testQueue(t))
+		for _, m := range []string{http.MethodGet, http.MethodHead} {
+			r := get("/", "example.com")
+			r.Method = m
+			// The stub sets no nosniff. The hello page does.
+			csp42(t, m+" "+name, serve(t, h, r), name == "hello fallback")
+		}
+	}
+}
+
+// TestTS42_BeaconScriptBytes checks the beacon script (SEC-50). Its bytes are
+// the fixed head and the post path. Then come the fixed middle and a ticket of
+// 26 bytes. The fixed tail is last.
+func TestTS42_BeaconScriptBytes(t *testing.T) {
+	bc := newBC(t, bcPost)
+	r := httptest.NewRequest(http.MethodGet, bcScript, nil)
+	r.Host, r.RemoteAddr = "example.com", bcAddr
+	body := serve(t, bc.h, r).Body.String()
+	const head, mid, tail = `navigator.sendBeacon("`, `","`, `")`
+	pre := head + bcPost + mid
+	if len(body) != len(pre)+26+len(tail) || body[:len(pre)] != pre || body[len(body)-len(tail):] != tail {
+		t.Errorf("script %q, want %q + a ticket of 26 bytes + %q", body, pre, tail)
+	}
+	if scriptHead != head || scriptMid != mid || scriptTail != tail {
+		t.Errorf("fixed parts %q %q %q, want %q %q %q", scriptHead, scriptMid, scriptTail, head, mid, tail)
 	}
 }
 

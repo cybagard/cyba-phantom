@@ -15,6 +15,10 @@ const (
 	methodBody   = "method not allowed\n"
 )
 
+// csp is the Content-Security-Policy value of the hello pages (SEC-50). Do not
+// change an element. The bait handler holds the same bytes.
+var csp = []string{"default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"}
+
 // maxLocation is the largest size in bytes of a Location value.
 const maxLocation = 2048
 
@@ -115,10 +119,13 @@ func (h *HelloHandler) EventErrors() uint64 { return h.rec.errs.Load() }
 
 // ServeHTTP writes the fixed page for the Host and method of r: 200 for a
 // configured name with GET or HEAD, 405 for another method, else 404. It
-// records one request event with the status code that it writes.
+// records one request event with the status code that it writes. It sets the
+// CSP header (SEC-50) by assignment. reply does not set it, because Redirect
+// uses reply and its pages have no such header.
 func (h *HelloHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name, code, body := h.names.decide(r)
 	h.rec.record(r, name, code)
+	w.Header()["Content-Security-Policy"] = csp
 	reply(w, code, body)
 }
 

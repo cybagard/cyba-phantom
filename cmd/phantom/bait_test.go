@@ -478,6 +478,39 @@ func TestTI02_StartServesBait(t *testing.T) {
 	}
 }
 
+// TestTS42_NoLoaderCSP starts a sensor with no bundle loader (SEC-50). The TLS
+// socket serves the hello page with exactly one Content-Security-Policy header
+// with the exact bytes, also for HEAD. The 308 that the :80 redirect sends for
+// HEAD has no such header.
+func TestTS42_NoLoaderCSP(t *testing.T) {
+	const want = "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
+	s := startBait(t, baitOpt{refuse: true})
+	defer s.stop(t)
+	if r := fetch(t, s.https, decoyName, "/page", ""); r.status != 200 || r.body != "hello\n" ||
+		len(r.header.Values("Content-Security-Policy")) != 1 || r.header.Get("Content-Security-Policy") != want {
+		t.Errorf("GET: status %d, body %q, CSP %q; want the hello page with one SEC-50 header", r.status, r.body, r.header.Values("Content-Security-Policy"))
+	}
+	tr := &http.Transport{DisableKeepAlives: true, TLSClientConfig: &tls.Config{ServerName: decoyName, InsecureSkipVerify: true}}
+	defer tr.CloseIdleConnections()
+	cl := &http.Client{Transport: tr, Timeout: netWait, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	do := func(base string) *http.Response {
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodHead, base+"/page", nil)
+		req.Host = decoyName
+		resp, err := cl.Do(req)
+		if err != nil {
+			t.Fatalf("HEAD %s: %v", base, err)
+		}
+		resp.Body.Close()
+		return resp
+	}
+	if r := do(s.https); r.StatusCode != 200 || len(r.Header.Values("Content-Security-Policy")) != 1 || r.Header.Get("Content-Security-Policy") != want {
+		t.Errorf("HEAD: status %d, CSP %q; want one SEC-50 header", r.StatusCode, r.Header.Values("Content-Security-Policy"))
+	}
+	if r := do(s.plain); r.StatusCode != http.StatusPermanentRedirect || len(r.Header.Values("Content-Security-Policy")) != 0 {
+		t.Errorf(":80 HEAD: status %d, CSP %q; want 308 and no CSP header", r.StatusCode, r.Header.Values("Content-Security-Policy"))
+	}
+}
+
 // TestTU24_SessionCookieSwitch starts a sensor with privacy.session_cookie
 // false and with true (SEC-35). newServer serves one request to its handler
 // before it returns. With false, that response and each later bait response
