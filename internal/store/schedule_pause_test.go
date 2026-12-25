@@ -50,16 +50,16 @@ type pauseTrig struct {
 
 func newPauseTrig(t *testing.T, capBytes int64) *pauseTrig {
 	t.Helper()
-	return newPauseTrigAt(t, capBytes, "events.db", true)
+	return newPauseTrigAt(t, capBytes, "events.db")
 }
 
-// newPauseTrigAt puts the database at the name rel. With guardFirst it calls
-// SetDiskGuard before SetMaxBytes, as the start of the process does.
-func newPauseTrigAt(t *testing.T, capBytes int64, rel string, guardFirst bool) *pauseTrig {
+// newPauseTrigAt puts the database at the name rel. It calls SetDiskGuard
+// before SetMaxBytes, as the start of the process does.
+func newPauseTrigAt(t *testing.T, capBytes int64, rel string) *pauseTrig {
 	t.Helper()
 	r := newRigAt(t, rel)
 	check(t, r.root.Mkdir("tlog", 0o700))
-	g, err := OpenDiskGuard(r.root, "tlog")
+	g, err := OpenDiskGuard(r.root, "tlog", rel)
 	check(t, err)
 	t.Cleanup(func() { g.Close() })
 	p := &pauseTrig{r: r, g: g, fs: &fsFake{blocks: map[*os.File]uint64{}, inodes: map[*os.File]uint64{}}}
@@ -67,13 +67,8 @@ func newPauseTrigAt(t *testing.T, capBytes int64, rel string, guardFirst bool) *
 	start := time.Date(2027, 2, 11, 12, 0, 0, 0, time.UTC)
 	setMark(t, r.db, start.Add(-time.Hour))
 	p.s, p.f = fakeSchedule(t, r, time.UTC, start, slog.New(slog.NewTextHandler(&p.log, nil)))
-	if guardFirst {
-		r.w.SetDiskGuard(g)
-		check(t, p.s.SetMaxBytes(capBytes, rel))
-	} else {
-		check(t, p.s.SetMaxBytes(capBytes, rel))
-		r.w.SetDiskGuard(g)
-	}
+	r.w.SetDiskGuard(g)
+	check(t, p.s.SetMaxBytes(capBytes, rel))
 	// SetDiskGuard sets disk, so this goes after it.
 	r.w.disk = func() (float64, error) { return p.use, nil }
 	kind := ""
@@ -160,11 +155,11 @@ func TestTU31EachPauseThatStaysGetsOneLine(t *testing.T) {
 	}
 }
 
-// T-U-31: SetMaxBytes opens the directory of the database file in the guard.
-// The guard comes first, as at the start of the process. A pause run starts at
-// the use of that directory, and not at the use of the state directory.
+// T-U-31: the guard holds the directory of the database file. A pause run
+// starts at the use of that directory, and not at the use of the state
+// directory.
 func TestTU31SetMaxBytesWiresTheDirectoryOfTheDatabaseFile(t *testing.T) {
-	p := newPauseTrigAt(t, 1<<40, "sub/events.db", true)
+	p := newPauseTrigAt(t, 1<<40, "sub/events.db")
 	state, db := p.g.dirs[0], p.g.dbFS()
 	sub, err := p.r.root.Stat("sub")
 	check(t, err)
@@ -179,7 +174,7 @@ func TestTU31SetMaxBytesWiresTheDirectoryOfTheDatabaseFile(t *testing.T) {
 	minutes(p.s, p.f, 1)
 	p.want(t, "12:01 pause")
 
-	q := newPauseTrigAt(t, 1<<40, "sub/events.db", true)
+	q := newPauseTrigAt(t, 1<<40, "sub/events.db")
 	q.pause(true)
 	q.fsUse(q.g.dbFS(), 500, 0)
 	q.fsUse(q.g.dirs[0], 990, 0)
@@ -191,7 +186,7 @@ func TestTU31SetMaxBytesWiresTheDirectoryOfTheDatabaseFile(t *testing.T) {
 // The database directory is at 95.0 % and the state directory at 50 %. The need
 // is the bytes down to 84 %: (950 - 840) blocks of 512 bytes.
 func TestTU31PauseRunNeedReadsTheDatabaseFileSystem(t *testing.T) {
-	p := newPauseTrigAt(t, 1<<40, "sub/events.db", true)
+	p := newPauseTrigAt(t, 1<<40, "sub/events.db")
 	var need int64
 	var needErr error
 	tune := p.s.tune
@@ -211,40 +206,20 @@ func TestTU31PauseRunNeedReadsTheDatabaseFileSystem(t *testing.T) {
 	}
 }
 
-// T-U-31: SetMaxBytes before SetDiskGuard gives a guard with no descriptor of
-// the directory of the database file. A name with a directory part then starts
-// no pause run, also at 95 % use. It writes one fixed line with no path, one
-// time for each process.
-func TestTU31SetMaxBytesBeforeTheGuardStartsNoPauseRun(t *testing.T) {
-	p := newPauseTrigAt(t, 1<<40, "sub/events.db", false)
-	if p.g.dbDir != nil {
-		t.Fatal("the guard holds a directory")
-	}
-	p.pause(true)
-	p.fsUse(p.g.dbFS(), 950, 0)
-	p.fsUse(p.g.dirs[0], 950, 0)
-	minutes(p.s, p.f, 5)
-	p.want(t)
-	line := "retention pause run off: no descriptor of the database directory"
-	if got := strings.Count(p.log.String(), line); got != 1 || strings.Contains(p.log.String(), "sub") || strings.Contains(p.log.String(), p.r.state) {
-		t.Fatalf("log %q; want %q one time and no path", p.log.String(), line)
-	}
-	if p.s.pauseRun != 0 || p.s.pauseLogged != 0 {
-		t.Fatalf("counts %d and %d, want zero", p.s.pauseRun, p.s.pauseLogged)
-	}
-}
-
-// T-U-11: a directory of the database file that does not open is an error of
-// SetMaxBytes. It sets no cap. No real input makes the open fail after the
-// Lstat passes: the Lstat opens the same directory first. A real directory that
-// does not open fails the Lstat (errCapName). So the test uses the hook openDir
-// of the guard.
-func TestTU11SetMaxBytesRefusesADirectoryThatDoesNotOpen(t *testing.T) {
-	p := newPauseTrigAt(t, 1<<40, "sub/events.db", true)
+// T-I-16: with a guard, SetMaxBytes refuses a name in another directory than
+// the one that the guard opened. It sets no cap and changes no guard field. The
+// error has no path.
+func TestTI16_SetMaxBytesRefusesADirectoryThatTheGuardDidNotOpen(t *testing.T) {
+	p := newPauseTrigAt(t, 1<<40, "sub/events.db")
 	check(t, p.s.SetMaxBytes(0, ""))
-	p.g.openDir = func(*os.Root, string) (*os.File, error) { return nil, errors.New("open") }
-	if err := p.s.SetMaxBytes(5, "sub/events.db"); !errors.Is(err, errCapDir) || p.s.maxBytes != 0 {
-		t.Fatalf("error %v, cap %d; want the directory error and cap 0", err, p.s.maxBytes)
+	dir, name := p.g.dbDir, p.g.dbName
+	for _, rel := range []string{"events.db", "other/events.db", "sub/deeper/events.db"} {
+		if err := p.s.SetMaxBytes(5, rel); !errors.Is(err, errCapDir) || p.s.maxBytes != 0 {
+			t.Fatalf("%s: error %v, cap %d; want the directory error and cap 0", rel, err, p.s.maxBytes)
+		}
+	}
+	if p.g.dbDir != dir || p.g.dbName != name {
+		t.Fatal("SetMaxBytes changed the guard")
 	}
 	if strings.Contains(errCapDir.Error(), p.r.state) {
 		t.Fatal("the error has a path")
@@ -277,7 +252,7 @@ func TestTU31NewPauseAfterAResumeStartsANewRun(t *testing.T) {
 // inodes. It holds also when the state directory is above the line and the
 // database directory is below it. The line is 85 % of the blocks.
 func TestTU31PauseOutsideTheDatabaseFileSystemStartsNoRun(t *testing.T) {
-	p := newPauseTrigAt(t, 1<<40, "sub/events.db", true)
+	p := newPauseTrigAt(t, 1<<40, "sub/events.db")
 	state, db := p.g.dirs[0], p.g.dbFS()
 	if db == state {
 		t.Fatal("the database directory is the state directory")
@@ -366,7 +341,7 @@ func TestTU31FailedBlockReadInTheTriggerCountsAndLogsOnce(t *testing.T) {
 func TestTU31PauseRunEndsThePauseAndTheWriterWritesAgain(t *testing.T) {
 	r, db, fake := pauseRig(t)
 	check(t, r.root.Mkdir("tlog", 0o700))
-	g, err := OpenDiskGuard(r.root, "tlog")
+	g, err := OpenDiskGuard(r.root, "tlog", "events.db")
 	check(t, err)
 	defer g.Close()
 	g.fsRead = func(*os.File) (statfs, error) {
@@ -418,7 +393,7 @@ func TestTU31PauseRunEndsThePauseAndTheWriterWritesAgain(t *testing.T) {
 func TestTU31PauseRunCountsNoCapReasonAndSetsNoLock(t *testing.T) {
 	r, db, fake := pauseRig(t)
 	check(t, r.root.Mkdir("tlog", 0o700))
-	g, err := OpenDiskGuard(r.root, "tlog")
+	g, err := OpenDiskGuard(r.root, "tlog", "events.db")
 	check(t, err)
 	defer g.Close()
 	reads := 0
@@ -456,7 +431,7 @@ func TestTU31PauseRunCountsNoCapReasonAndSetsNoLock(t *testing.T) {
 func TestTU31PauseRunWithANeedOutOfRangeCountsNoFault(t *testing.T) {
 	r, db, fake := pauseRig(t)
 	check(t, r.root.Mkdir("tlog", 0o700))
-	g, err := OpenDiskGuard(r.root, "tlog")
+	g, err := OpenDiskGuard(r.root, "tlog", "events.db")
 	check(t, err)
 	defer g.Close()
 	reads := 0
@@ -494,33 +469,32 @@ func TestTU31PauseRunWithANeedOutOfRangeCountsNoFault(t *testing.T) {
 	}
 }
 
-// T-U-31: the guard holds a descriptor of the directory of the database file. A
-// name with no directory part uses the state directory. A directory that does
-// not exist is an error and keeps the old descriptor. SetMaxBytes with a guard
-// keeps the state directory for a name in it.
-func TestTU31GuardHoldsTheDirectoryOfTheDatabaseFile(t *testing.T) {
-	p := newPauseTrig(t, 1<<40)
-	if p.g.dbDir != nil || p.g.dbFS() != p.g.dirs[0] {
+// T-I-16: OpenDiskGuard holds a descriptor of the directory of the database
+// file. A name with no directory part uses the state directory. A directory
+// that does not exist is an error.
+func TestTI16_OpenDiskGuardHoldsTheDirectoryOfTheDatabaseFile(t *testing.T) {
+	r := newRigAt(t, "a/events.db")
+	check(t, r.root.Mkdir("tlog", 0o700))
+	g, err := OpenDiskGuard(r.root, "tlog", "events.db")
+	check(t, err)
+	defer g.Close()
+	if g.dbDir != nil || g.dbFS() != g.dirs[0] {
 		t.Fatal("a name with no directory part does not use the state directory")
 	}
-	check(t, p.r.root.MkdirAll("a/b", 0o700))
-	check(t, p.g.openDB(p.r.root, "a/b/events.db"))
-	first := p.g.dbDir
-	if first == nil || p.g.dbFS() != first {
-		t.Fatal("no descriptor of the directory a/b")
+	h, err := OpenDiskGuard(r.root, "tlog", "a/events.db")
+	check(t, err)
+	defer h.Close()
+	if h.dbDir == nil || h.dbFS() != h.dbDir {
+		t.Fatal("no descriptor of the directory a")
 	}
-	if err := p.g.openDB(p.r.root, "none/events.db"); err == nil || p.g.dbDir != first {
-		t.Fatalf("error %v, descriptor kept %v; want an error and the old descriptor", err, p.g.dbDir == first)
-	}
-	check(t, p.g.openDB(p.r.root, "events.db"))
-	if p.g.dbDir != nil || first.Close() == nil {
-		t.Fatal("the old descriptor stays open, or the state directory is not used")
+	if _, err := OpenDiskGuard(r.root, "tlog", "none/events.db"); err == nil {
+		t.Fatal("a guard opened with no database directory")
 	}
 }
 
 // T-U-31: Close closes the descriptor of the directory of the database file.
 func TestTU31GuardCloseClosesTheDirectoryOfTheDatabaseFile(t *testing.T) {
-	p := newPauseTrigAt(t, 1<<40, "sub/events.db", true)
+	p := newPauseTrigAt(t, 1<<40, "sub/events.db")
 	dir := p.g.dbDir
 	if dir == nil {
 		t.Fatal("no descriptor of the directory sub")
@@ -568,7 +542,7 @@ func TestTU31PauseRunThatEndsWithAnErrorStartsAgain(t *testing.T) {
 func TestTU31PauseRunWithAFaultStartsAgain(t *testing.T) {
 	r, db, fake := pauseRig(t)
 	check(t, r.root.Mkdir("tlog", 0o700))
-	g, err := OpenDiskGuard(r.root, "tlog")
+	g, err := OpenDiskGuard(r.root, "tlog", "events.db")
 	check(t, err)
 	defer g.Close()
 	reads := 0

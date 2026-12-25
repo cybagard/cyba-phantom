@@ -1386,10 +1386,34 @@ func TestTI16_StartOpensTheGuard(t *testing.T) {
 	until(t, "failed disk check", func() bool { return s.writer.DiskCheckErrors() > 0 })
 	var buf bytes.Buffer
 	d := realDeps
-	d.openGuard = func(*os.Root, string) (*store.DiskGuard, error) { return nil, errors.New("/secret/path") }
+	d.openGuard = func(*os.Root, string, string) (*store.DiskGuard, error) { return nil, errors.New("/secret/path") }
 	s, _ = launchLog(t, testParams(t, "events.db"), d, slog.New(slog.NewTextHandler(&buf, nil)))
 	if s.guard != nil || !s.Healthy() || !strings.Contains(buf.String(), "disk guard does not open") || strings.Contains(buf.String(), "secret") {
 		t.Fatalf("guard %v, healthy %v, log %q", s.guard, s.Healthy(), buf.String())
+	}
+}
+
+// T-I-16: start gives the store path to the guard. The guard then holds the
+// directory of a store path with a directory part. The cap accepts that path,
+// and the guard measures the directory.
+func TestTI16_StartGivesTheStorePathToTheGuard(t *testing.T) {
+	p := testParams(t, "db/events.db")
+	if err := os.Mkdir(filepath.Join(p.Root, "db"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	d := guarded(realDeps)
+	open := d.openGuard
+	d.openGuard = func(r *os.Root, tlogDir, dbRel string) (*store.DiskGuard, error) {
+		got = dbRel
+		return open(r, tlogDir, dbRel)
+	}
+	s, _ := launch(t, p, d)
+	if got != "db/events.db" || s.guard == nil || s.capErr != nil {
+		t.Fatalf("store path %q, guard %v, cap error %v", got, s.guard, s.capErr)
+	}
+	if _, err := s.guard.Use(); err != nil {
+		t.Fatal(err)
 	}
 }
 
