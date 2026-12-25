@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"os"
 	"testing"
@@ -10,8 +9,9 @@ import (
 	"github.com/cybagard/cyba-phantom/internal/listener"
 )
 
-// closeBounded stops the certificate client before it closes the cache. The
-// client writes to the cache until it stops.
+// The close steps stop the certificate client before they close the cache. The
+// client writes to the cache until it stops. The test has no time bound: the
+// bound is in the TestTU18 tests.
 func TestCloseBoundedStopsClientBeforeCacheCloses(t *testing.T) {
 	root, err := os.OpenRoot(t.TempDir())
 	if err != nil {
@@ -38,10 +38,7 @@ func TestCloseBoundedStopsClientBeforeCacheCloses(t *testing.T) {
 		calls++
 		openAtStop = cache.Store(context.Background(), "probe", []byte("x")) == nil
 	}
-	var stderr bytes.Buffer
-	if !closeBounded(&stderr, stopClient, cache, s) {
-		t.Fatalf("close did not end in time; stderr %q", stderr.String())
-	}
+	closeSteps(stopClient, cache, s)
 	if calls != 1 {
 		t.Fatalf("the client stop step ran %d times, want 1", calls)
 	}
