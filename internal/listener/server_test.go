@@ -2086,9 +2086,118 @@ func BenchmarkMarkRequest(b *testing.B) {
 	}
 }
 
-// fillHandler hijacks its connection and writes to it until a write times out.
-// Then the send buffer of the socket is full. It sends on filled, and then it
-// writes once more with no deadline. It sends the error of this write on result.
+// fillSendBuffer writes to conn until the kernel refuses a write with EAGAIN.
+// Then the send buffer of the socket is full, and it gives true. Each write is
+// one system call that does not wait. A delay of the goroutine cannot fake
+// EAGAIN. The caller must not set a write deadline. RawWrite checks the
+// deadline before the first write, so an expired deadline gives false and the
+// timeout error. A write that fails for another reason gives false and the
+// error.
+func fillSendBuffer(conn net.Conn) (bool, error) {
+	sc, ok := conn.(syscall.Conn)
+	if !ok {
+		return false, fmt.Errorf("%T has no raw connection", conn)
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		return false, err
+	}
+	chunk := make([]byte, 32<<10)
+	for {
+		var werr error
+		if err := raw.Write(func(fd uintptr) bool {
+			_, werr = syscall.Write(int(fd), chunk)
+			return true
+		}); err != nil {
+			return false, err
+		}
+		switch werr {
+		case nil, syscall.EINTR:
+		case syscall.EAGAIN:
+			return true, nil
+		default:
+			return false, werr
+		}
+	}
+}
+
+// tcpPair gives the two ends of a TCP connection on the loopback address. The
+// cleanup functions of the test close both ends and the listener.
+func tcpPair(t *testing.T) (client, server net.Conn) {
+	t.Helper()
+	l := listenLoopback(t)
+	t.Cleanup(func() { _ = l.Close() })
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			close(accepted)
+			return
+		}
+		accepted <- c
+	}()
+	client, err := dialTCP(l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	server, ok := <-accepted
+	if !ok {
+		t.Fatal("accept failed")
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	return client, server
+}
+
+// T-S-17: an expired write deadline is not a full send buffer. Such a write
+// gives a timeout error with no system call. fillSendBuffer gives false and
+// that error. When the test clears the deadline, fillSendBuffer gives true.
+func TestFillSendBufferDoesNotCountAnExpiredDeadlineAsFull(t *testing.T) {
+	_, server := tcpPair(t)
+	if err := server.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.Write([]byte("x")); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("write after the deadline gave %v, want a timeout", err)
+	}
+	if full, err := fillSendBuffer(server); full || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("fillSendBuffer gave %v, %v after the deadline; want false, a timeout", full, err)
+	}
+	if err := server.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if full, err := fillSendBuffer(server); !full || err != nil {
+		t.Fatalf("fillSendBuffer gave %v, %v with a client that does not read; want true, nil", full, err)
+	}
+}
+
+// T-S-17: a reset from the peer gives a write error, not a full buffer.
+func TestFillSendBufferReportsAResetConnectionAsAnError(t *testing.T) {
+	client, server := tcpPair(t)
+	if err := client.(*net.TCPConn).SetLinger(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if full, err := fillSendBuffer(server); full || err == nil {
+		t.Fatalf("fillSendBuffer gave %v, %v after a reset; want false, an error", full, err)
+	}
+}
+
+// finalWriteBytes is the size of the last write of fillHandler. EAGAIN shows
+// that the send buffer is full at that moment only. Some systems grow the
+// buffer later, up to a maximum. In the devcontainer, the Linux maxima are
+// 4 MiB for the send buffer and 32 MiB for the receive buffer. This write is
+// larger than both together, so it cannot complete while the client does not
+// read. The T-S-17 client also asks for a receive buffer of 2048 bytes.
+const finalWriteBytes = 64 << 20
+
+// fillHandler hijacks its connection and fills the send buffer of the socket.
+// It sends on filled, and then it writes finalWriteBytes with no deadline. It
+// sends the error of this write on result.
+// The fill makes the buffer full before Shutdown starts. The size of the last
+// write keeps that write blocked even when the buffer grows later.
 // The connection is hijacked, so net/http does not close it at Close.
 type fillHandler struct{ filled, result chan error }
 
@@ -2099,20 +2208,17 @@ func (f fillHandler) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	defer conn.Close()
-	chunk := make([]byte, 32<<10)
-	for {
-		_ = conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-		if _, err := conn.Write(chunk); err != nil {
-			if !errors.Is(err, os.ErrDeadlineExceeded) {
-				f.filled <- err
-				return
-			}
-			break
-		}
+	// The limitConn hides the raw connection of its TCP connection.
+	tcp := conn
+	if lc := limitConnOf(conn); lc != nil {
+		tcp = lc.Conn
 	}
-	_ = conn.SetWriteDeadline(time.Time{})
+	if full, err := fillSendBuffer(tcp); !full {
+		f.filled <- err
+		return
+	}
 	f.filled <- nil
-	_, err = conn.Write(chunk)
+	_, err = conn.Write(make([]byte, finalWriteBytes))
 	f.result <- err
 }
 
