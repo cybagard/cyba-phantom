@@ -444,9 +444,9 @@ func csp42(t *testing.T, name string, w *httptest.ResponseRecorder, sniff bool) 
 // TestTS42_CSPOnEachResponse checks each response class of the bait handler
 // (SEC-50). The classes are a template page, a 404 template and an asset. They
 // are also a callback response with an asset and one with no asset. The fixed
-// 404 and 405 pages, the beacon script, the beacon post and the fallback page
-// with no bundle are classes too. A HEAD request to each GET class gets the
-// same header.
+// 404 and 405 pages are classes. The beacon script, the beacon post and the
+// fallback page with no bundle are classes too. A HEAD request to each GET
+// class gets the same header.
 func TestTS42_CSPOnEachResponse(t *testing.T) {
 	bc := newBC(t, bcPost)
 	cb := newCBEnv(t)
@@ -494,8 +494,8 @@ func TestTS42_CSPOnEachResponse(t *testing.T) {
 }
 
 // TestTS42_BeaconScriptBytes checks the beacon script (SEC-50). Its bytes are
-// the fixed head, the post path, the fixed middle, a ticket of 26 bytes and the
-// fixed tail.
+// the fixed head and the post path. Then come the fixed middle and a ticket of
+// 26 bytes. The fixed tail is last.
 func TestTS42_BeaconScriptBytes(t *testing.T) {
 	bc := newBC(t, bcPost)
 	r := httptest.NewRequest(http.MethodGet, bcScript, nil)
