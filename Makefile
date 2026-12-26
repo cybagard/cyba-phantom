@@ -172,7 +172,7 @@ coverage:
 # up. Without them each test skips. The target fails when go test fails, a test
 # skips or a named test lacks a PASS line.
 space := $(subst ,, )
-FILL_TESTS := TestTI16_FullSmallFileSystemPausesTheWriter TestTI16_StorePartNotHealthyOnAFullFileSystem TestTI16_DecoyServesWhilePaused
+FILL_TESTS := TestTI16_FullSmallFileSystemPausesTheWriter TestTI16_StorePartNotHealthyOnAFullFileSystem TestTI16_DecoyServesWhilePaused TestTI16_FullFileSystemRowAndRunDoNotStopThePausedWriter
 FILL_RUN := ^($(subst $(space),|,$(FILL_TESTS)))$$
 fill:
 	@log=$$(mktemp); trap 'rm -f "$$log"' EXIT; \

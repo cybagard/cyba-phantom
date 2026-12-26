@@ -214,11 +214,14 @@ func fsUse(blocks, bfree, bavail, files, ffree uint64) float64 {
 // While paused, the writer writes no event row and calls no appender. It
 // drops the events of both lanes with a count. The pause is not a stop.
 // Healthy and Err do not change, and no stop marker is made. A retention run
-// still runs. The caller calls SetDiskGuard one time, before Run. It calls it
-// before SetMaxBytes. If not, SetMaxBytes does not check the directory of the
-// database name. Then a guard for another directory starts no pause run. One
-// line shows it at the first pause. A guard for the same directory starts the
-// pause run. A writer with no guard never pauses.
+// still runs. A checkpoint row, a retention run and a Snapshot key write can
+// meet a full disk in a pause. That error is no stop: the request gets the
+// error "database is full" and the writer stays healthy. The caller calls
+// SetDiskGuard one time, before Run. It calls it before SetMaxBytes. If not,
+// SetMaxBytes does not check the directory of the database name. Then a guard
+// for another directory starts no pause run. One line shows it at the first
+// pause. A guard for the same directory starts the pause run. A writer with no
+// guard never pauses.
 func (w *Writer) SetDiskGuard(g *DiskGuard) {
 	if g != nil {
 		w.disk, w.guard = g.Use, g

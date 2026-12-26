@@ -144,20 +144,21 @@ func (w *Writer) runStart() error {
 // A write that fails before or at the COMMIT changes nothing and does not call
 // Committed. Suppose the COMMIT worked and the NORMAL pragma failed. Then the
 // key is stored and Committed has run. The write returns the error. The caller
-// decides on a stop.
+// decides on a stop. A full-disk driver error gives the rule ruleFull, as
+// dbFail does.
 func (w *Writer) writeKey(st sensortime.State, jump *sensortime.JumpResult) (err error) {
 	ctx := context.Background()
 	conn, err := w.db.Conn(ctx)
 	if err != nil {
-		return fail(writerName, ruleDatabase)
+		return dbFail(err)
 	}
 	defer conn.Close()
 	if err := w.pragma(ctx, conn, "PRAGMA synchronous=FULL"); err != nil {
-		return fail(writerName, ruleDatabase)
+		return dbFail(err)
 	}
 	defer func() {
 		if e := w.pragma(ctx, conn, "PRAGMA synchronous=NORMAL"); e != nil && err == nil {
-			err = fail(writerName, ruleDatabase)
+			err = dbFail(e)
 		}
 	}()
 	var tx *sql.Tx
@@ -168,7 +169,7 @@ func (w *Writer) writeKey(st sensortime.State, jump *sensortime.JumpResult) (err
 		tx, err = conn.BeginTx(ctx, nil)
 	}
 	if err != nil {
-		return fail(writerName, ruleDatabase)
+		return dbFail(err)
 	}
 	defer tx.Rollback() // no effect after COMMIT
 	var ev, ses int64
@@ -185,7 +186,7 @@ func (w *Writer) writeKey(st sensortime.State, jump *sensortime.JumpResult) (err
 		j := st.Jump
 		if _, err := tx.ExecContext(ctx, insertJumpSQL, j.ID, j.FirstEvent,
 			st.NextEvent-1, j.FirstSession, st.NextSession-1, j.Size, j.At); err != nil {
-			return fail(writerName, ruleDatabase)
+			return dbFail(err)
 		}
 	}
 	v, err := st.Encode()
@@ -193,7 +194,7 @@ func (w *Writer) writeKey(st sensortime.State, jump *sensortime.JumpResult) (err
 		return fail(clockName, ruleClock)
 	}
 	if _, err := tx.ExecContext(ctx, metaSetSQL, sensorTimeKey, v); err != nil {
-		return fail(writerName, ruleDatabase)
+		return dbFail(err)
 	}
 	err = nil
 	if w.beforeCommit != nil {
@@ -203,7 +204,7 @@ func (w *Writer) writeKey(st sensortime.State, jump *sensortime.JumpResult) (err
 		err = tx.Commit()
 	}
 	if err != nil {
-		return fail(writerName, ruleDatabase)
+		return dbFail(err)
 	}
 	if jump != nil && jump.Kind == sensortime.KindGrace {
 		w.graceAt = max(w.graceAt, st.Jump.At)
@@ -220,6 +221,7 @@ func (w *Writer) keyStored(st sensortime.State) {
 	w.floorEvent, w.floorSession = st.NextEvent, st.NextSession
 	w.nextEvent, w.nextSession = st.NextEvent, st.NextSession
 	w.lastKey = st.BootClock
+	w.keyDue = false
 	w.clk.Committed()
 }
 
@@ -296,7 +298,10 @@ func (w *Writer) moveEnds(ctx context.Context, tx *sql.Tx, firstEv, lastEv, firs
 }
 
 // writeSnapshot writes the key of the state that Snapshot gives. A writer with
-// no clock writes nothing. An error stops the writer and is returned.
+// no clock writes nothing. An error stops the writer and is returned. One
+// error is no stop: the full-disk error in a pause. Then the key is due (see
+// keyDue). The first such failure logs one fixed Warn line. A key write that
+// commits ends the due state.
 func (w *Writer) writeSnapshot() error {
 	if w.clk == nil {
 		return nil
@@ -307,7 +312,15 @@ func (w *Writer) writeSnapshot() error {
 	} else {
 		err = fail(clockName, ruleClock)
 	}
-	if err != nil {
+	switch {
+	case err == nil:
+	case w.held(err):
+		w.keyTry = st.BootClock
+		if !w.keyDue {
+			w.keyDue = true
+			w.log.Warn("store writer: the sensor time key is due and the disk is full")
+		}
+	default:
 		w.stop(err)
 	}
 	return err
@@ -317,7 +330,9 @@ func (w *Writer) writeSnapshot() error {
 // Check at most one time for each minute of boot clock. It writes the key when
 // Check says so. Else it writes the key when 1 h of boot clock has passed
 // since the last key write. A stopped writer does nothing. An error stops the
-// writer.
+// writer. While a key write is due (see writeSnapshot), it calls no Check. It
+// then tries the Snapshot key write again, at most one time for each minute of
+// boot clock. The key write after a Check with Write is always a stop on error.
 func (w *Writer) serveClock() {
 	if w.clk == nil || !w.Healthy() {
 		return
@@ -325,6 +340,12 @@ func (w *Writer) serveClock() {
 	bc, err := w.src.BootClock()
 	if err != nil {
 		w.stop(fail(clockName, ruleClock))
+		return
+	}
+	if w.keyDue {
+		if bc-w.keyTry >= checkEvery {
+			w.writeSnapshot()
+		}
 		return
 	}
 	if bc-w.lastCheck >= checkEvery {
