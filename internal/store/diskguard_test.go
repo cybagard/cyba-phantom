@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -48,6 +49,94 @@ func TestTI16_FsUse(t *testing.T) {
 	}
 }
 
+// T-I-16: the guard of a database name with a directory part measures the
+// database directory. The highest value of the three directories is the use.
+// A failed measure of only the database directory is an error. The measure of
+// the other two directories is fine in the test.
+func TestTI16_GuardMeasuresTheDatabaseDirectory(t *testing.T) {
+	root, _, _ := newState(t)
+	for _, d := range []string{"tlog", "db"} {
+		if err := root.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g, err := OpenDiskGuard(root, "tlog", "db/events.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	var bad error
+	g.measure = func(f *os.File) (float64, error) {
+		if filepath.Base(f.Name()) == "db" {
+			return 0.95, bad
+		}
+		return 0.4, nil
+	}
+	if u, err := g.Use(); u != 0.95 || err != nil {
+		t.Fatalf("use %v, error %v; want 0.95", u, err)
+	}
+	bad = errors.New("measure failed")
+	if _, err := g.Use(); err == nil {
+		t.Fatal("no error from a failed measure of the database directory")
+	}
+}
+
+// T-I-16: the real measure reads the descriptor of the database directory. The
+// test records the names of the files that Use measures, with no fake measure.
+func TestTI16_RealUseReadsTheDatabaseDirectory(t *testing.T) {
+	root, _, _ := newState(t)
+	for _, d := range []string{"tlog", "db"} {
+		if err := root.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g, err := OpenDiskGuard(root, "tlog", "db/events.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	var seen []string
+	g.measure = func(f *os.File) (float64, error) {
+		seen = append(seen, filepath.Base(f.Name()))
+		return fdUse(f)
+	}
+	if _, err := g.Use(); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(seen)
+	if want := []string{".", "db", "tlog"}; !slices.Equal(seen, want) {
+		t.Fatalf("measured %v, want %v", seen, want)
+	}
+}
+
+// T-I-16: a database directory that does not open is an error of
+// OpenDiskGuard. The guard closes the descriptors that it opened before. The
+// test counts the open descriptors of the process, so it runs only on Linux.
+func TestTI16_OpenDiskGuardClosesWhatItOpenedOnAnError(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the test counts the entries of /proc/self/fd, a Linux path")
+	}
+	root, _, _ := newState(t)
+	if err := root.Mkdir("tlog", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	count := func() int {
+		ents, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(ents)
+	}
+	before := count()
+	if g, err := OpenDiskGuard(root, "tlog", "missing/events.db"); err == nil {
+		g.Close()
+		t.Fatal("a guard opened with no database directory")
+	}
+	if after := count(); after != before {
+		t.Fatalf("%d descriptors open, want %d", after, before)
+	}
+}
+
 // T-I-16: the guard uses the higher value of its two directories, and a failed
 // measure of one is an error. The real measure of a directory is a share.
 func TestTI16_GuardTakesTheHigherDirectory(t *testing.T) {
@@ -55,7 +144,7 @@ func TestTI16_GuardTakesTheHigherDirectory(t *testing.T) {
 	if err := root.Mkdir("tlog", 0o700); err != nil {
 		t.Fatal(err)
 	}
-	g, err := OpenDiskGuard(root, "tlog")
+	g, err := OpenDiskGuard(root, "tlog", "events.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +172,7 @@ func TestTI16_GuardTakesTheHigherDirectory(t *testing.T) {
 	if _, err := g.Use(); err == nil {
 		t.Fatal("no error after Close")
 	}
-	if _, err := OpenDiskGuard(root, "missing"); err == nil {
+	if _, err := OpenDiskGuard(root, "missing", "events.db"); err == nil {
 		t.Fatal("a guard opened with no directory")
 	}
 }
@@ -100,7 +189,7 @@ func TestTI16_RealUseMatchesStatfs(t *testing.T) {
 	if err := root.Mkdir("tlog", 0o700); err != nil {
 		t.Fatal(err)
 	}
-	g, err := OpenDiskGuard(root, "tlog")
+	g, err := OpenDiskGuard(root, "tlog", "events.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +311,7 @@ func TestTU31RealBlockRead(t *testing.T) {
 	if err := root.Mkdir("tlog", 0o700); err != nil {
 		t.Fatal(err)
 	}
-	g, err := OpenDiskGuard(root, "tlog")
+	g, err := OpenDiskGuard(root, "tlog", "events.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +343,7 @@ func TestTU31DBNeedUsesTheStateDirectory(t *testing.T) {
 	if err := root.Mkdir("tlog", 0o700); err != nil {
 		t.Fatal(err)
 	}
-	g, err := OpenDiskGuard(root, "tlog")
+	g, err := OpenDiskGuard(root, "tlog", "events.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +512,7 @@ func BenchmarkDiskGuardUse(b *testing.B) {
 	if err := root.Mkdir("tlog", 0o700); err != nil {
 		b.Fatal(err)
 	}
-	g, err := OpenDiskGuard(root, "tlog")
+	g, err := OpenDiskGuard(root, "tlog", "events.db")
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -510,7 +599,7 @@ func TestTI16_FullSmallFileSystemPausesTheWriter(t *testing.T) {
 	}
 	app := &testAppender{}
 	w := NewWriter(db, q, false, nil, Recovery{State: root, Origin: "origin", Log: &fakeLog{testAppender: app}})
-	g, err := OpenDiskGuard(root, "tlog")
+	g, err := OpenDiskGuard(root, "tlog", "events.db")
 	if err != nil {
 		t.Fatal(err)
 	}
