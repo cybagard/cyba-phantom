@@ -28,6 +28,75 @@ import (
 // stateDir is the state directory. The config loader keeps each state path below it.
 const stateDir = config.DefaultStateRoot
 
+// lockName is the lock file in the state directory. The store and the
+// config loader keep it as a reserved name.
+const lockName = "store.lock"
+
+// errSensorRuns is the error of lockStore when the lock is held. Another open
+// file description of the lock file holds it, also one in this process. Then
+// a sensor runs on this state directory.
+var errSensorRuns = errors.New("sensor runs")
+
+// flockFn takes the lock. Only tests change it.
+var flockFn = syscall.Flock
+
+// lockRule is the rule of the lock file. The user of the run owns it. It has
+// no group or other bit, no setuid, setgid or sticky bit, and one link.
+var lockRule = safefile.Rule{
+	Type:    safefile.Regular,
+	Owner:   safefile.OwnerSelf,
+	Forbid:  0o077 | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky,
+	OneLink: true,
+}
+
+// lockStore takes the lock of the state directory. It makes the lock file if
+// it is absent. An existing file is not an error. The file must pass lockRule.
+// Then lockStore takes an exclusive flock and does not wait. If another open
+// file description holds the lock, the error is errSensorRuns. A file that
+// fails the rule gives another error. The caller keeps the file open for as
+// long as the lock must hold. The kernel drops the lock when the file closes
+// or when the process ends. A signal can interrupt the call, so lockStore
+// repeats on EINTR. On each error, lockStore closes the file.
+func lockStore(root *os.Root) (*os.File, error) {
+	// The file has no content, so it needs no sync.
+	c, err := root.OpenFile(lockName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	switch {
+	case err == nil:
+		c.Close()
+	case !errors.Is(err, fs.ErrExist):
+		return nil, err
+	}
+	f, _, err := safefile.Open(root, lockName, lockRule)
+	if err != nil {
+		return nil, err
+	}
+	rc, err := f.SyscallConn()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	var ferr error
+	if err := rc.Control(func(fd uintptr) {
+		for {
+			ferr = flockFn(int(fd), syscall.LOCK_EX|syscall.LOCK_NB)
+			if !errors.Is(ferr, syscall.EINTR) {
+				return
+			}
+		}
+	}); err != nil {
+		f.Close()
+		return nil, err
+	}
+	switch {
+	case ferr == nil:
+		return f, nil
+	case errors.Is(ferr, syscall.EWOULDBLOCK):
+		ferr = errSensorRuns
+	}
+	f.Close()
+	return nil, ferr
+}
+
 // startParams holds the values of the store start. Each path is relative to Root, in slash form.
 type startParams struct {
 	Root, StorePath, TlogDir, Origin string
@@ -156,6 +225,11 @@ type storePart struct {
 	clockErr  error // the sensor time did not start, so the writer did not run
 	guardErr  bool  // the disk guard is set and did not open
 
+	// lock holds the lock file of the state directory. The part keeps it open
+	// until Stop, so the garbage collector does not close it.
+	lock    *os.File
+	lockErr error // the lock did not start: the error of lockStore
+
 	bootLine string     // the boot check refused the start: its fixed line
 	fault    *bootFault // writes the fault file; nil without a boot check
 }
@@ -166,6 +240,10 @@ func (s *storePart) refusal() string {
 	switch {
 	case s.bootLine != "":
 		return s.bootLine
+	case errors.Is(s.lockErr, errSensorRuns):
+		return "phantom: sensor runs"
+	case s.lockErr != nil:
+		return "phantom: store lock does not open"
 	case s.clockErr != nil:
 		return "phantom: sensor time does not start"
 	case s.capErr != nil:
@@ -217,6 +295,10 @@ func start(p startParams, q *event.Queue, d startDeps, lg *slog.Logger) *storePa
 		lg.Debug("start refused by the boot check")
 	} else if s.root, err = os.OpenRoot(p.Root); err != nil {
 		lg.Error("state directory does not open", "error", err)
+	} else if s.lock, s.lockErr = lockStore(s.root); s.lockErr != nil {
+		// The lock comes before the log and the store. A refused start opens
+		// no log and no store, and makes no other file.
+		lg.Error("store lock does not take", "error", s.lockErr)
 	} else if s.log, err = d.openLog(s.root, p.TlogDir, s.faultReport()); err != nil {
 		lg.Error("log does not open", "error", err)
 		s.log = nil
@@ -449,5 +531,10 @@ func (s *storePart) Stop() {
 	}
 	if s.fault != nil {
 		s.fault.dir.Close()
+	}
+	// The lock is the last to close. Then no second start can open the log
+	// or the store while this part still uses them.
+	if s.lock != nil {
+		s.lock.Close()
 	}
 }
