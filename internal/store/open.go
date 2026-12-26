@@ -63,9 +63,10 @@ type Options struct {
 	// between its parts. Open refuses any other byte as "reserved directory",
 	// also when store.path does not match the entry. The store adds the fixed
 	// directories keys and checkpoints itself. It also adds the fixed names
-	// checkpoint.state, checkpoint.state.tmp and writer.stop (ADR-020,
-	// ADR-022). The match changes A-Z to a-z in the path and in each reserved
-	// path. No other byte changes. The store does not import internal/config.
+	// checkpoint.state, checkpoint.state.tmp, writer.stop and store.lock
+	// (ADR-020, ADR-022). The match changes A-Z to a-z in the path and in
+	// each reserved path. No other byte changes. The store does not import
+	// internal/config.
 	Reserved []string
 }
 
@@ -82,7 +83,7 @@ var (
 
 var (
 	fixedDirs  = []string{"keys", "checkpoints"}
-	fixedNames = []string{"checkpoint.state", "checkpoint.state.tmp", "writer.stop"}
+	fixedNames = []string{"checkpoint.state", "checkpoint.state.tmp", "writer.stop", "store.lock"}
 )
 
 // busyTimeout is the busy_timeout of a pool connection, in milliseconds. A
@@ -442,7 +443,7 @@ func checkPath(rel string, opt Options) error {
 	}
 	low := foldASCII(rel)
 	for _, n := range fixedNames {
-		if low == n {
+		if low == n || strings.HasPrefix(low, n+"/") {
 			return fail(key, ruleReserved)
 		}
 	}

@@ -116,6 +116,8 @@ func TestTS15RefusedPathsOpenNothing(t *testing.T) {
 		{"x\ny.db", ruleChars}, {"é.db", ruleChars}, {"x:y", ruleChars}, {`x\y.db`, ruleChars},
 		{"checkpoint.state", ruleReserved}, {"checkpoint.state.tmp", ruleReserved},
 		{"writer.stop", ruleReserved},
+		{"store.lock", ruleReserved}, {"store.lock/x", ruleReserved},
+		{"STORE.LOCK", ruleReserved}, {"Store.Lock/x", ruleReserved},
 		{"tlog", ruleReserved}, {"tlog/events.db", ruleReserved},
 		{"keys/events.db", ruleReserved}, {"checkpoints/events.db", ruleReserved},
 		{"certs/events.db", ruleReserved}, {"bundle/x/events.db", ruleReserved},
