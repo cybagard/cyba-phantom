@@ -1257,8 +1257,8 @@ func TestTU26FailedStartPassStopsTheWriter(t *testing.T) {
 	}
 }
 
-// T-U-26: a failed set of wal_autocheckpoint to 0 ends the run with the held
-// state false, also after a held end. The error stops the writer.
+// T-U-26: a failed set of wal_autocheckpoint to 0 sets the held state to
+// false, also after a held end. The error stops the writer.
 func TestTU26FailedSetToZeroClearsTheHeldState(t *testing.T) {
 	h := newHeldRun(t, 3000)
 	h.launchCancelable(context.Background())
