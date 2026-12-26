@@ -216,9 +216,11 @@ func (w *Writer) RetentionCheckpointBusy() uint64 { return w.checkpointBusy.Load
 // gets no chunk and no checkpoint. The run also ends early, with an error, in
 // four cases. These are: ctx has ended, the caller has left, the queue is
 // closed, or the writer has stopped. Each chunk is a transaction, so no partial
-// chunk stays. A database error stops the writer. The run ends with the
-// checkpoint. Before its first chunk, the run writes the sensor time key. That
-// write is not a chunk and makes no retention event.
+// chunk stays. A database error stops the writer. In a disk pause, the
+// full-disk error is no stop: the run ends early and replies with that error.
+// The run ends with the checkpoint. Before its first chunk, the run writes the
+// sensor time key. That write is not a chunk and makes no retention event. A
+// key write that fails with a full disk in a pause ends the run early too.
 func (w *Writer) serveRetention(ctx context.Context, tick <-chan time.Time, batch []*event.Event, rq retentionRequest) []*event.Event {
 	if !w.Healthy() || ctx.Err() != nil || rq.left() {
 		rq.reply <- fail(writerName, ruleRetention)
@@ -260,16 +262,17 @@ func (w *Writer) setInRun(on bool) {
 // before the check, so a caller that leaves in the pass gets no next chunk.
 // The frame count restarts at the start of the run, after each pass and after
 // the settle. Each restart also records the connection count. A failed read or
-// restart is a database error. A run that starts after a held end runs one pass
-// before its first chunk. If a reader still holds the WAL above its bound, the
-// run ends at once with the held rule. Each end of a run sets the held state.
-// It is true for a held end, and false for each other end. A new writer starts
-// with false.
+// restart is a database error. At each error, the run stops the writer, except
+// for the full-disk error in a pause. Then the run ends early with that error.
+// A run that starts after a held end runs one pass before its first chunk. If
+// a reader still holds the WAL above its bound, the run ends at once with the
+// held rule. Each end of a run sets the held state. It is true for a held end,
+// and false for each other end. A new writer starts with false.
 func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*event.Event, rq retentionRequest, steps []retentionStep) (_ []*event.Event, err error) {
 	w.setInRun(true)
 	if err := w.setAutoCheckpoint(autoCheckpointOff); err != nil {
 		w.setInRun(false)
-		w.stop(err)
+		w.stopUnlessHeld(err)
 		return batch, err
 	}
 	prevHeld, heldEnd := w.heldEnd, false
@@ -277,20 +280,20 @@ func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*
 		w.heldEnd = heldEnd
 		w.setInRun(false)
 		if e := w.setAutoCheckpoint(autoCheckpointOn); e != nil {
-			w.stop(e)
+			w.stopUnlessHeld(e)
 			if err == nil {
 				err = e
 			}
 		}
 	}()
 	if err := w.resetFrames(); err != nil {
-		w.stop(err)
+		w.stopUnlessHeld(err)
 		return batch, err
 	}
 	if prevHeld {
 		held, err := w.passiveCheckpoint()
 		if err != nil {
-			w.stop(err)
+			w.stopUnlessHeld(err)
 			return batch, err
 		}
 		if held {
@@ -307,7 +310,7 @@ func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*
 				err = w.resetFrames()
 			}
 			if err != nil {
-				w.stop(err)
+				w.stopUnlessHeld(err)
 				return batch, err
 			}
 			if ended() {
@@ -315,7 +318,7 @@ func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*
 			}
 		}
 		if _, err := w.chunkRun(steps, &cur, rq.run); err != nil {
-			w.stop(err)
+			w.stopUnlessHeld(err)
 			return batch, err
 		}
 		if cur == len(steps) {
@@ -328,7 +331,7 @@ func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*
 			held, err = w.passiveCheckpoint()
 		}
 		if err != nil {
-			w.stop(err)
+			w.stopUnlessHeld(err)
 			return batch, err
 		}
 		if due {
@@ -344,7 +347,7 @@ func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*
 	}
 	err = w.checkpoint()
 	if err != nil {
-		w.stop(err)
+		w.stopUnlessHeld(err)
 		return batch, err
 	}
 	return batch, w.endRun(rq.run, nil)
@@ -402,7 +405,7 @@ func (w *Writer) chunkRun(steps []retentionStep, cur *int, run *retentionRun) (r
 	ctx := context.WithValue(context.Background(), tallyKey{}, &t)
 	conn, err := w.db.Conn(ctx)
 	if err != nil {
-		return 0, fail(writerName, ruleDatabase)
+		return 0, dbFail(err)
 	}
 	defer conn.Close()
 	var tx *sql.Tx
@@ -413,7 +416,7 @@ func (w *Writer) chunkRun(steps []retentionStep, cur *int, run *retentionRun) (r
 		tx, err = conn.BeginTx(ctx, nil)
 	}
 	if err != nil {
-		return 0, fail(writerName, ruleDatabase)
+		return 0, dbFail(err)
 	}
 	defer tx.Rollback() // no effect after COMMIT
 	start := w.now()
@@ -422,7 +425,7 @@ func (w *Writer) chunkRun(steps []retentionStep, cur *int, run *retentionRun) (r
 		limit := chunkRows - rows
 		n, err := steps[*cur](ctx, tx, limit)
 		if err != nil || n < 0 || n > limit {
-			return 0, fail(writerName, ruleDatabase)
+			return 0, dbFail(err)
 		}
 		rows += n
 		if n < limit {
@@ -440,7 +443,7 @@ func (w *Writer) chunkRun(steps []retentionStep, cur *int, run *retentionRun) (r
 		err = tx.Commit()
 	}
 	if err != nil {
-		return 0, fail(writerName, ruleDatabase)
+		return 0, dbFail(err)
 	}
 	if run != nil {
 		run.add(&t)
@@ -491,15 +494,15 @@ func (w *Writer) truncateWAL(count bool) (err error) {
 	ctx := context.Background()
 	conn, err := w.db.Conn(ctx)
 	if err != nil {
-		return fail(writerName, ruleDatabase)
+		return dbFail(err)
 	}
 	defer conn.Close()
 	if err := w.pragma(ctx, conn, busyOff); err != nil {
-		return fail(writerName, ruleDatabase)
+		return dbFail(err)
 	}
 	defer func() {
 		if e := w.pragma(ctx, conn, busyPool); e != nil && err == nil {
-			err = fail(writerName, ruleDatabase)
+			err = dbFail(e)
 		}
 	}()
 	busy, _, _, err := w.walCheckpoint(ctx, conn, checkpointSQL)
@@ -519,12 +522,12 @@ func (w *Writer) truncateWAL(count bool) (err error) {
 func (w *Writer) walCheckpoint(ctx context.Context, conn *sql.Conn, stmt string) (busy bool, frames, moved int64, err error) {
 	if w.beforePragma != nil {
 		if err := w.beforePragma(stmt); err != nil {
-			return false, 0, 0, fail(writerName, ruleDatabase)
+			return false, 0, 0, dbFail(err)
 		}
 	}
 	var b int
 	if err := conn.QueryRowContext(ctx, stmt).Scan(&b, &frames, &moved); err != nil {
-		return false, 0, 0, fail(writerName, ruleDatabase)
+		return false, 0, 0, dbFail(err)
 	}
 	return b == 1, frames, moved, nil
 }
@@ -542,7 +545,7 @@ func (w *Writer) passiveCheckpoint() (held bool, err error) {
 	ctx := context.Background()
 	conn, err := w.db.Conn(ctx)
 	if err != nil {
-		return false, fail(writerName, ruleDatabase)
+		return false, dbFail(err)
 	}
 	defer conn.Close()
 	_, frames, moved, err := w.walCheckpoint(ctx, conn, passiveSQL)
@@ -551,12 +554,14 @@ func (w *Writer) passiveCheckpoint() (held bool, err error) {
 	}
 	if moved < frames {
 		const pageSizeSQL = "PRAGMA page_size"
-		if w.beforePragma != nil && w.beforePragma(pageSizeSQL) != nil {
-			return false, fail(writerName, ruleDatabase)
+		if w.beforePragma != nil {
+			if err := w.beforePragma(pageSizeSQL); err != nil {
+				return false, dbFail(err)
+			}
 		}
 		var page int64
 		if err := conn.QueryRowContext(ctx, pageSizeSQL).Scan(&page); err != nil {
-			return false, fail(writerName, ruleDatabase)
+			return false, dbFail(err)
 		}
 		held = walOverBound(frames, page)
 	}
@@ -587,12 +592,14 @@ func (w *Writer) restartFrames(conn *sql.Conn) error {
 func (w *Writer) passDue() (bool, error) {
 	conn, err := w.db.Conn(context.Background())
 	if err != nil {
-		return false, fail(writerName, ruleDatabase)
+		return false, dbFail(err)
 	}
 	defer conn.Close()
 	n, err := w.frames(conn, false)
-	if err == nil && w.frameCheck != nil && w.frameCheck(n) != nil {
-		err = fail(writerName, ruleDatabase)
+	if err == nil && w.frameCheck != nil {
+		if e := w.frameCheck(n); e != nil {
+			err = dbFail(e)
+		}
 	}
 	return n >= passFrames || w.newConn(), err
 }
@@ -602,7 +609,7 @@ func (w *Writer) passDue() (bool, error) {
 func (w *Writer) resetFrames() error {
 	conn, err := w.db.Conn(context.Background())
 	if err != nil {
-		return fail(writerName, ruleDatabase)
+		return dbFail(err)
 	}
 	defer conn.Close()
 	return w.restartFrames(conn)
@@ -632,7 +639,7 @@ func (w *Writer) frames(conn *sql.Conn, reset bool) (n int, err error) {
 		return e
 	})
 	if err != nil {
-		return 0, fail(writerName, ruleDatabase)
+		return 0, dbFail(err)
 	}
 	return n, nil
 }
@@ -643,11 +650,11 @@ func (w *Writer) setAutoCheckpoint(stmt string) error {
 	ctx := context.Background()
 	conn, err := w.db.Conn(ctx)
 	if err != nil {
-		return fail(writerName, ruleDatabase)
+		return dbFail(err)
 	}
 	defer conn.Close()
 	if err := w.pragma(ctx, conn, stmt); err != nil {
-		return fail(writerName, ruleDatabase)
+		return dbFail(err)
 	}
 	return nil
 }
