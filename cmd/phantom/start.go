@@ -130,10 +130,11 @@ type startDeps struct {
 	newCheckpointer func(*tlog.Log, note.Signer, note.Verifier, tlog.NoteSink,
 		*os.Root, string, time.Duration, *slog.Logger) (*tlog.Checkpointer, error)
 	runCheckpointer func(context.Context, *tlog.Checkpointer)
-	// openGuard opens the disk guard of the writer (SEC-40). Nil means no
-	// guard. A test that is not about the pause sets nil. Then a full host
-	// disk does not pause its writer.
-	openGuard func(*os.Root, string) (*store.DiskGuard, error)
+	// openGuard opens the disk guard of the writer (SEC-40). It gets tlog.dir
+	// and store.path, both relative to the root. Nil means no guard. A test
+	// that is not about the pause sets nil. Then a full host disk does not
+	// pause its writer.
+	openGuard func(root *os.Root, tlogDir, dbRel string) (*store.DiskGuard, error)
 	// schedule makes the nightly retention schedule (SEC-40). It returns the
 	// run function, which runs until its context ends. The schedule gets the
 	// days and the cap of p (store.max_bytes). An error means that the
@@ -320,7 +321,7 @@ func start(p startParams, q *event.Queue, d startDeps, lg *slog.Logger) *storePa
 	}
 	if s.db != nil && s.clockErr == nil {
 		if d.openGuard != nil {
-			if s.guard, err = d.openGuard(s.root, p.TlogDir); err != nil {
+			if s.guard, err = d.openGuard(s.root, p.TlogDir, p.StorePath); err != nil {
 				lg.Error("disk guard does not open")
 				s.guard = nil
 				s.guardErr = true

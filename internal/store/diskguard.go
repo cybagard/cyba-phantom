@@ -24,25 +24,28 @@ const (
 // errNeedRange is the error of a need that does not fit in 63 bits.
 var errNeedRange = errors.New("store: the need of a pause run is out of range")
 
-// DiskGuard measures the use of the file systems of the state directory and of
-// the log directory (SEC-40). It holds one open descriptor for each directory.
-// It can hold a third one: the directory of the database file, which openDB
-// sets. A measure calls Fstatfs on these descriptors and does no path lookup.
-// Only Use and the reads are safe for concurrent use, until Close. openDB is
-// called before the schedule runs.
+// DiskGuard measures the use of the file systems of three directories (SEC-40).
+// They are the state directory, the directory of the database file and the log
+// directory. It holds one open descriptor for each directory. A database file
+// in the state directory has no descriptor of its own. A measure calls Fstatfs
+// on these descriptors and does no path lookup. OpenDiskGuard sets all fields.
+// After that, only tests change measure or fsRead. So Use and the reads are
+// safe for concurrent use, until Close. dbName is the directory part of the
+// database name.
 type DiskGuard struct {
-	dirs    []*os.File
+	dirs    []*os.File                      // state directory, log directory
 	dbDir   *os.File                        // nil: use dirs[0]
+	dbName  string                          // "." for the state directory
 	measure func(*os.File) (float64, error) // fdUse; a test sets another
 	fsRead  func(*os.File) (statfs, error)  // fdStatfs; a test sets another
-	// openDir opens a directory of the root. A test sets another.
-	openDir func(*os.Root, string) (*os.File, error)
 }
 
-// OpenDiskGuard opens the state directory and the directory tlogDir through
-// root. tlogDir is relative to root. The caller closes the guard with Close.
-func OpenDiskGuard(root *os.Root, tlogDir string) (*DiskGuard, error) {
-	g := &DiskGuard{measure: fdUse, fsRead: fdStatfs, openDir: (*os.Root).Open}
+// OpenDiskGuard opens the state directory, the directory tlogDir and the
+// directory of the file dbRel through root. tlogDir and dbRel are relative to
+// root. A dbRel with no directory part opens no new descriptor. The caller
+// closes the guard with Close.
+func OpenDiskGuard(root *os.Root, tlogDir, dbRel string) (*DiskGuard, error) {
+	g := &DiskGuard{measure: fdUse, fsRead: fdStatfs, dbName: path.Dir(dbRel)}
 	for _, name := range []string{".", tlogDir} {
 		f, err := root.Open(name)
 		if err != nil {
@@ -50,6 +53,14 @@ func OpenDiskGuard(root *os.Root, tlogDir string) (*DiskGuard, error) {
 			return nil, err
 		}
 		g.dirs = append(g.dirs, f)
+	}
+	if g.dbName != "." {
+		f, err := root.Open(g.dbName)
+		if err != nil {
+			g.Close()
+			return nil, err
+		}
+		g.dbDir = f
 	}
 	return g, nil
 }
@@ -67,12 +78,17 @@ func (g *DiskGuard) Close() error {
 }
 
 // Use returns the highest value, between 0 and 1, of the block use and the
-// inode use. It reads both directories. The block use is the used blocks
-// over the used blocks plus the blocks that a normal user can take.
-// The inode use counts only when the file system has inodes.
+// inode use. It reads the state directory, the directory of the database file
+// and the log directory. The block use is the used blocks over the used blocks
+// plus the blocks that a normal user can take. The inode use counts only when
+// the file system has inodes.
 func (g *DiskGuard) Use() (float64, error) {
+	files := g.dirs
+	if g.dbDir != nil {
+		files = append([]*os.File{g.dbDir}, files...)
+	}
 	var top float64
-	for _, f := range g.dirs {
+	for _, f := range files {
 		u, err := g.measure(f)
 		if err != nil {
 			return 0, err
@@ -155,24 +171,9 @@ func (b blockUse) need(percent uint64) (int64, error) {
 	return 0, errNeedRange
 }
 
-// openDB holds a descriptor of the directory of the database file. rel is the
-// name of the file, relative to root. A name with no directory part uses the
-// state directory, and no new descriptor is open. Call it before the schedule
-// runs: only the schedule reads it.
-func (g *DiskGuard) openDB(root *os.Root, rel string) error {
-	var f *os.File
-	if dir := path.Dir(rel); dir != "." {
-		var err error
-		if f, err = g.openDir(root, dir); err != nil {
-			return err
-		}
-	}
-	if g.dbDir != nil {
-		g.dbDir.Close()
-	}
-	g.dbDir = f
-	return nil
-}
+// inDBDir tells if the directory of rel is the directory that the guard opened
+// for the database file. rel is relative to the state directory.
+func (g *DiskGuard) inDBDir(rel string) bool { return path.Dir(rel) == g.dbName }
 
 // dbFS returns the descriptor of the directory of the database file. It is the
 // state directory when the name has no directory part.
@@ -214,7 +215,9 @@ func fsUse(blocks, bfree, bavail, files, ffree uint64) float64 {
 // drops the events of both lanes with a count. The pause is not a stop.
 // Healthy and Err do not change, and no stop marker is made. A retention run
 // still runs. The caller calls SetDiskGuard one time, before Run. It calls it
-// before SetMaxBytes. If not, a database name with a directory part gets no
+// before SetMaxBytes. If not, SetMaxBytes does not check the directory of the
+// database name. Then a guard for another directory starts no pause run. One
+// line shows it at the first pause. A guard for the same directory starts the
 // pause run. A writer with no guard never pauses.
 func (w *Writer) SetDiskGuard(g *DiskGuard) {
 	if g != nil {
