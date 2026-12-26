@@ -545,3 +545,301 @@ func TestTI16_PauseRunIsNoStopOnFullAndStartsAgain(t *testing.T) {
 		t.Fatalf("%d early ends, healthy %v, pause done %v after the limit was raised", s.EarlyEnds(), r.w.Healthy(), done())
 	}
 }
+
+// jumpCount gives the number of clock_jump rows.
+func jumpCount(t *testing.T, db *sql.DB) int {
+	t.Helper()
+	return count(t, db, "SELECT count(*) FROM clock_jump")
+}
+
+// T-I-16: in a pause, a full disk at the key write after a Check with Write is
+// no stop. This holds for a grace jump and for a move with no jump. The writer
+// calls no Check while the write is pending. It tries the write again once for
+// each minute of boot clock, not at each tick. The Warn line comes once for
+// each due state. After the commit, a grace jump has one row. The key holds the
+// jump, Now gives the new S, and Check runs again.
+func TestTI16_FullKeyWriteAfterACheckHoldsTheClock(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		boot, skew time.Duration
+		rows       int
+		jump       int64
+	}{
+		{"grace jump", 2 * time.Minute, 3 * time.Hour, 1, 1},
+		{"move with no jump", time.Minute, 11 * time.Minute, 0, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r, f, h, buf := fullClock(t)
+			h.on.Store(true)
+			r.start()
+			start := f.walls.Load()
+			f.skew.Store(c.skew.Milliseconds())
+			r.serveAt(f, c.boot) // the Check; its key write fails
+			walls := f.walls.Load()
+			if walls != start+1 || h.n.Load() != 1 || !r.w.Healthy() || r.w.Err() != nil {
+				t.Fatalf("%d wall reads (start %d), %d tries, healthy %v, err %v", walls, start, h.n.Load(), r.w.Healthy(), r.w.Err())
+			}
+			if st := r.key(); st.Jump.ID != 0 || st.S != wall0 || jumpCount(t, r.db) != 0 {
+				t.Fatalf("key %+v and %d rows after the failed write", st, jumpCount(t, r.db))
+			}
+			if n := strings.Count(buf.String(), dueLine); n != 1 {
+				t.Fatalf("%d due lines, log %q", n, buf.String())
+			}
+			r.noMarker()
+
+			r.serveAt(f, c.boot+30*time.Second)
+			if h.n.Load() != 1 || f.walls.Load() != walls {
+				t.Fatalf("%d tries and %d wall reads after 30 s; want 1 and %d", h.n.Load(), f.walls.Load(), walls)
+			}
+			r.serveAt(f, c.boot+checkEvery)
+			if h.n.Load() != 2 || f.walls.Load() != walls || !r.w.Healthy() || strings.Count(buf.String(), dueLine) != 1 {
+				t.Fatalf("%d tries, %d wall reads, log %q after 60 s", h.n.Load(), f.walls.Load(), buf.String())
+			}
+			r.noMarker()
+
+			h.on.Store(false)
+			bc := c.boot + 2*checkEvery + time.Second
+			r.serveAt(f, bc)
+			want := wall0 + (c.boot + c.skew).Milliseconds() + (bc - c.boot).Milliseconds()
+			st := r.key()
+			if jumpCount(t, r.db) != c.rows || st.Jump.ID != c.jump || st.S != want {
+				t.Fatalf("%d rows, key %+v; want %d rows, jump %d, S %d", jumpCount(t, r.db), st, c.rows, c.jump, want)
+			}
+			if s, err := r.w.clk.Now(); err != nil || s != want {
+				t.Fatalf("Now %d %v; want %d", s, err, want)
+			}
+			if f.walls.Load() <= walls {
+				t.Fatalf("%d wall reads after the commit; want a Check", f.walls.Load())
+			}
+			if strings.Count(buf.String(), dueLine) != 1 {
+				t.Fatalf("log %q after the commit", buf.String())
+			}
+
+			h.on.Store(true) // a new due state
+			f.skew.Store((c.skew + 3*time.Hour).Milliseconds())
+			r.serveAt(f, c.boot+10*time.Minute)
+			if n := strings.Count(buf.String(), dueLine); n != 2 || !r.w.Healthy() {
+				t.Fatalf("%d lines, healthy %v after a second due state", n, r.w.Healthy())
+			}
+		})
+	}
+}
+
+// T-I-16: after the commit of a pending grace jump, the kept jump is gone. A
+// later Snapshot key write, the hourly one, commits with no second row for the
+// jump. The writer stays healthy.
+func TestTI16_KeyWriteAfterTheCommitOfAPendingGraceJumpHoldsNoJump(t *testing.T) {
+	r, f, h, _ := fullClock(t)
+	h.on.Store(true)
+	r.start()
+	f.skew.Store((3 * time.Hour).Milliseconds())
+	r.serveAt(f, 2*time.Minute) // the Check; its key write fails
+	h.on.Store(false)
+	bc := 2*time.Minute + 2*checkEvery + time.Second
+	r.serveAt(f, bc) // the retry commits the jump
+	if jumpCount(t, r.db) != 1 || r.key().Jump.ID != 1 {
+		t.Fatalf("%d rows, key %+v after the retry", jumpCount(t, r.db), r.key())
+	}
+	later := bc + time.Hour
+	r.serveAt(f, later) // the hourly key write
+	if !r.w.Healthy() || r.w.Err() != nil || jumpCount(t, r.db) != 1 || r.key().BootClock != later {
+		t.Fatalf("healthy %v, err %v, %d rows, key at %v; want a commit at %v with one row", r.w.Healthy(), r.w.Err(), jumpCount(t, r.db), r.key().BootClock, later)
+	}
+}
+
+// T-I-16: the key write after a Check with Write stops the writer out of a
+// pause. It does the same in a pause for an error that is not the full-disk
+// error. This holds for the first write and for each retry.
+func TestTI16_FullKeyWriteAfterACheckStopsOutOfAPauseAndOnOtherErrors(t *testing.T) {
+	const (
+		pass = iota
+		full
+		other
+	)
+	for _, c := range []struct {
+		name                  string
+		paused, retryPaused   bool
+		first, retry          int
+		retryAfterFirstFailed bool
+	}{
+		{"not paused, full", false, false, full, pass, false},
+		{"paused, other", true, true, other, pass, false},
+		{"retry out of a pause, full", true, false, full, full, true},
+		{"retry in a pause, other", true, true, full, other, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r, f, _, _ := fullClock(t)
+			fullErr := realFull(t)
+			var mode atomic.Int32
+			mode.Store(int32(c.first))
+			r.w.beforeCommit = func(*sql.Tx) error {
+				switch mode.Load() {
+				case full:
+					return fullErr
+				case other:
+					return errors.New("no commit")
+				}
+				return nil
+			}
+			r.w.paused.Store(c.paused)
+			r.start()
+			f.skew.Store((3 * time.Hour).Milliseconds())
+			r.serveAt(f, 2*time.Minute)
+			if c.retryAfterFirstFailed {
+				if !r.w.Healthy() {
+					t.Fatal("the first failed write stopped the writer")
+				}
+				mode.Store(int32(c.retry))
+				r.w.paused.Store(c.retryPaused)
+				r.serveAt(f, 2*time.Minute+checkEvery)
+			}
+			waitUntil(t, "the stop", func() bool { return !r.w.Healthy() })
+		})
+	}
+}
+
+// T-I-16: while a grace jump waits in a pause, a batch with a row before an
+// earlier grace jump commits. Its key write holds the clock_jump row of the
+// waiting jump. So no commit publishes a jump with no row.
+func TestTI16_BatchCommitWhileAGraceJumpWaitsWritesItsRow(t *testing.T) {
+	r, f, h, _ := fullClock(t)
+	at1 := graceNow(t, r, f, 2*time.Minute, 3*time.Hour)
+	h.on.Store(true)
+	f.at(4 * time.Minute)
+	f.skew.Store((6 * time.Hour).Milliseconds())
+	r.w.serveClock() // the second jump; its key write fails
+	if !r.w.Healthy() || jumpCount(t, r.db) != 1 || r.key().Jump.ID != 1 {
+		t.Fatalf("healthy %v, %d rows, key %+v", r.w.Healthy(), jumpCount(t, r.db), r.key())
+	}
+	h.on.Store(false)
+	r.w.paused.Store(false)
+	r.writeOK(evAt(t, event.KindRequest, at1-1))
+	st := r.key()
+	if jumpCount(t, r.db) != 2 || st.Jump.ID != 2 {
+		t.Fatalf("%d rows, key %+v; want 2 rows and the jump 2", jumpCount(t, r.db), st)
+	}
+	if s, err := r.w.clk.Now(); err != nil || s < st.Jump.At {
+		t.Fatalf("Now %d %v; want the new S", s, err)
+	}
+	if n := count(t, r.db, "SELECT count(*) FROM clock_jump WHERE id = 2 AND at = "+fmt.Sprint(st.Jump.At)); n != 1 {
+		t.Fatalf("%d rows for the second jump", n)
+	}
+	// The batch key published jump 2. A later row moves the end of row 2.
+	// Its time is at or after jump 1 and before jump 2.
+	r.writeOK(evAt(t, event.KindRequest, st.Jump.At-1))
+	if n := count(t, r.db, "SELECT count(*) FROM clock_jump WHERE id = 2 AND event_to = (SELECT max(id) FROM event)"); n != 1 {
+		t.Fatalf("%d rows for the second jump with its end at the last event; ends %s", n, ends(t, r.db))
+	}
+}
+
+// T-I-16: a grace jump waits in a pause. The key write of a run holds its
+// clock_jump row. So does the key write at shutdown.
+func TestTI16_RunAndShutdownKeyWriteWhileAGraceJumpWaitsWriteItsRow(t *testing.T) {
+	for _, via := range []string{"run", "shutdown"} {
+		t.Run(via, func(t *testing.T) {
+			r, f, h, _ := fullClock(t)
+			h.on.Store(true)
+			stop := r.start()
+			f.skew.Store((3 * time.Hour).Milliseconds())
+			r.serveAt(f, 2*time.Minute)
+			if jumpCount(t, r.db) != 0 || !r.w.Healthy() {
+				t.Fatalf("%d rows, healthy %v", jumpCount(t, r.db), r.w.Healthy())
+			}
+			h.on.Store(false)
+			if via == "run" {
+				if err := r.askRun(); err != nil {
+					t.Fatalf("run gave %v", err)
+				}
+			} else {
+				r.q.Close()
+				if err := stop(); err != nil {
+					t.Fatalf("Run gave %v", err)
+				}
+			}
+			if st := r.key(); jumpCount(t, r.db) != 1 || st.Jump.ID != 1 {
+				t.Fatalf("%d rows, key %+v", jumpCount(t, r.db), st)
+			}
+		})
+	}
+}
+
+// T-I-16 on a real small file system. The writer pauses at ENOSPC. The key
+// write of a grace jump fails with no stop. 30 s later, the writer has called
+// no Check. After the space is free, the next retry commits the write with the
+// clock_jump row. Set PHANTOM_DISKFULL to a
+// directory on a tmpfs of at most 256 MiB.
+func TestTI16_FullFileSystemGraceJumpKeyWriteDoesNotStopThePausedWriter(t *testing.T) {
+	state := smallFS(t)
+	root, err := os.OpenRoot(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	if err := root.Mkdir("tlog", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db := mustOpen(t, root, "events.db")
+	t.Cleanup(func() { db.Close() })
+	if err := Migrate(db, "origin"); err != nil {
+		t.Fatal(err)
+	}
+	q, err := event.NewQueue(40, event.NewCounters())
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &testAppender{}
+	w := NewWriter(db, q, false, nil, Recovery{State: root, Origin: "origin", Log: &fakeLog{testAppender: app}})
+	f := &fakeSrc{}
+	if err := w.StartClock(f.source()); err != nil {
+		t.Fatal(err)
+	}
+	g, err := OpenDiskGuard(root, "tlog", "events.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { g.Close() })
+	w.SetDiskGuard(g)
+	tick := make(chan time.Time)
+	w.tick = tick
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	r := &rig{t: t, w: w, db: db, root: root, tick: tick}
+
+	fill := filepath.Join(state, "fill")
+	fullFS(t, fill)
+	f.skew.Store((3 * time.Hour).Milliseconds())
+	before := f.walls.Load()
+	r.serveAt(f, 2*time.Minute) // the first tick pauses the writer
+	walls := f.walls.Load()
+	if !w.Paused() || !w.Healthy() || w.Err() != nil || walls != before+1 {
+		t.Fatalf("paused %v, healthy %v, err %v, %d wall reads (before %d)", w.Paused(), w.Healthy(), w.Err(), walls, before)
+	}
+	if jumpCount(t, db) != 0 {
+		t.Fatalf("%d rows at ENOSPC", jumpCount(t, db))
+	}
+	r.noMarker()
+	r.serveAt(f, 2*time.Minute+30*time.Second)
+	if f.walls.Load() != walls || !w.Healthy() {
+		t.Fatalf("%d wall reads after 30 s; want %d", f.walls.Load(), walls)
+	}
+
+	if err := os.Remove(fill); err != nil {
+		t.Fatal(err)
+	}
+	bc := 2*time.Minute + checkEvery
+	f.at(bc)
+	waitUntil(t, "the commit", func() bool {
+		r.fire()
+		return jumpCount(t, db) == 1
+	})
+	st := r.key()
+	want := wall0 + (2*time.Minute + 3*time.Hour).Milliseconds() + checkEvery.Milliseconds()
+	if st.Jump.ID != 1 || st.S != want || !w.Healthy() || w.Err() != nil {
+		t.Fatalf("key %+v, healthy %v, err %v; want the jump 1 and S %d", st, w.Healthy(), w.Err(), want)
+	}
+	if s, err := w.clk.Now(); err != nil || s != want {
+		t.Fatalf("Now %d %v; want %d", s, err, want)
+	}
+}

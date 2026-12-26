@@ -29,7 +29,9 @@ var (
 	ErrState = errors.New("sensortime: stored state malformed or out of range")
 	// ErrPending means that Check ran while a move waits for its key write.
 	// Check then changes nothing. The writer calls Committed only after that
-	// key commits. After a failed write, the writer stops.
+	// key commits. After a failed write, the writer stops. One case is no stop:
+	// a full disk in a disk pause. Then the writer keeps the move and calls no
+	// Check. It tries the write again, and calls Committed after a commit.
 	ErrPending = errors.New("sensortime: a move waits for its key write")
 )
 
