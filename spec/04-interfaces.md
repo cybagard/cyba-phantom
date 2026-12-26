@@ -37,6 +37,7 @@ tlog:   { dir: "/var/lib/phantom/tlog", origin: "phantom/<install_id>", checkpoi
           publish: [ { type: "https-put", url: "https://…", token_env: "CKPT_TOKEN" } ] }
 alerts:
   min_band: agent-likely
+  page_credentials: true
   sinks:
     - { type: webhook, url: "https://…", hmac_secret_env: "ALERT_HMAC" }
     - { type: syslog, addr: "tls://logs.example.com:6514" }
@@ -97,6 +98,7 @@ The loader also refuses three cases that a plain open reads (ADR-013 amendment o
 | `tlog.checkpoint_interval` | `1h` | 1m–24h |
 | `tlog.publish` | — (required) | 1–4 entries (FR-09); `type: https-put`; `url` is `https`; `token_env` per the secrets rule; `private` has 0–8 private entries for this `url` (SEC-30) |
 | `alerts.min_band` | `agent-likely` | `agent-likely` or `agent-confirmed` |
+| `alerts.page_credentials` | `true` | boolean; `false` sends no alert for the use of a decoy credential from a page. The `callback` event stays. It has no effect on planted credentials (FR-20, ADR-048) |
 | `alerts.sinks` | `[]` | 0–8 entries; `type` is `webhook`, `syslog`, or `smtp` |
 | webhook sink | — | `url` is `https`; `hmac_secret_env` required (SEC-06); `private` has 0–8 private entries for this `url` (SEC-30) |
 | syslog sink | — | `addr` is `tls://` + `host:port`, or `udp://` or `tcp://` + a loopback `host:port`. A loopback host is an IP literal in `127.0.0.0/8` or `::1` (for example `udp://127.0.0.1:514`, `tcp://[::1]:514`). A host name (also `localhost`) is not loopback: the loader does not resolve names. The egress guard permits only this address, port and protocol, and only for this sink (SEC-26). `private` has 0–8 private entries, only with `tls://` (SEC-30). |
@@ -133,7 +135,7 @@ Rules (SEC-16, SEC-17, ADR-020):
 
 ## 6. Alert payload (webhook)
 ```json
-{ "v":1, "sensor":"<install_id>", "session":"…", "band":"agent-confirmed", "score":92, "family":"…",
+{ "v":1, "kind":"band", "sensor":"<install_id>", "session":"…", "band":"agent-confirmed", "score":92, "family":"…",
   "signals":{"ja4":"…","h2":"…","hdr":"…","beacon":false,"cadence_ms_p50":140},
   "trap":{"id":"t-…","surface":"path","instruction_class":"…","reference_seed":true,"note":"reference seed: no C6 strength"},
   "evidence":{"event_id":123,"hash":"…","leaf_index":98765,"tree_size":98800,"proof":["…"],"checkpoint_pending":true},
@@ -143,6 +145,19 @@ Headers: `X-Phantom-Signature: sha256=<hmac>`, `X-Phantom-Sensor`.
 `trap.reference_seed` and `trap.note` are only in the alert of a callback with a token of a reference bundle. Then `reference_seed` is `true`, and `note` is the fixed text "reference seed: no C6 strength". In other alerts, both members are absent (ADR-036, ADR-042).
 Syslog: RFC 5424, structured-data `[phantom@0 session="…" band="…" trap="…" leaf="…" reference_seed="true"]`. The parameter `reference_seed` follows the rule of `trap.reference_seed`.
 SMTP: the mail of such an alert has the line `reference seed: no C6 strength`.
+
+**Credential use (FR-20, ADR-048).** `kind` is `band` or `credential_used`. A `credential_used` alert does not depend on the band or on `alerts.min_band`. Its `band` and `score` are the values of the session at that time. It has two more members:
+```json
+"credential":{"source":"page","surface":"authorization","issued_session":"…","stale":true},
+"credential_note":"a decoy credential was used; this does not show who used it"
+```
+- `source` is `page` or `planted`. `surface` is `path`, `query`, `header`, `authorization`, `body` or `form`.
+- `issued_session` is only for `page`, when the `token` row gives the session. `stale` is present only when it is true.
+- `planted` comes after v1 (FR-21). It has `id` and `label` in place of `issued_session`, and the alert has no `trap`. An unknown entry has neither.
+- **Limits.** One client key gives at most one `page` alert in 24 h. One list entry gives at most one `planted` alert in 24 h. Each sink has 10 `page` alerts a minute and 10 `planted` alerts a minute. Both are separate from the budget of band alerts. The summary alert counts the alerts over a budget.
+- No member holds a user name, a password, a key or a header value from a request (SEC-47).
+- Syslog: the structured data has `kind`, and for a credential use also `credential`, `credential_surface`, `credential_id` and `credential_label`, with the same rules. The message has the fixed text of `credential_note`.
+- SMTP: the mail has one line for each of these members, and the fixed text.
 
 ## 7. Verifier (`phantom-verify`)
 
