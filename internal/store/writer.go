@@ -14,7 +14,6 @@ import (
 	"github.com/cybagard/cyba-phantom/internal/session"
 	"github.com/cybagard/cyba-phantom/internal/tlog"
 	"modernc.org/sqlite"
-	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
@@ -29,6 +28,9 @@ const (
 	// also commits when the lanes are empty.
 	maxBatch   = 500
 	flushEvery = 250 * time.Millisecond
+
+	// sqliteFull is the primary result code SQLITE_FULL.
+	sqliteFull = 13
 
 	writerName   = "writer"
 	ruleDatabase = "database write failed"
@@ -892,7 +894,7 @@ func (w *Writer) serveRow(rq rowRequest) {
 // ruleDatabase. The result holds no driver text and no path.
 func dbFail(err error) error {
 	var se *sqlite.Error
-	if errors.As(err, &se) && se.Code()&0xff == sqlite3.SQLITE_FULL {
+	if errors.As(err, &se) && se.Code()&0xff == sqliteFull {
 		return fail(writerName, ruleFull)
 	}
 	return fail(writerName, ruleDatabase)

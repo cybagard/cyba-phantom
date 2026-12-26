@@ -114,6 +114,9 @@ func (r *rig) noMarker() {
 // error. Any other error gives the rule of a failed write. Neither text has
 // driver text.
 func TestTI16_ClassifierMapsOnlyFull(t *testing.T) {
+	if sqliteFull != sqlite3.SQLITE_FULL {
+		t.Fatalf("sqliteFull is %d, the driver has %d", sqliteFull, sqlite3.SQLITE_FULL)
+	}
 	full := realFull(t)
 	if got := dbFail(full); !isFull(got) || got.Error() != fullText {
 		t.Fatalf("full error gives %v", got)
@@ -406,5 +409,70 @@ func TestTI16_FullFileSystemRowAndRunDoNotStopThePausedWriter(t *testing.T) {
 	}
 	if err := r.askRun(); err != nil || !w.Healthy() {
 		t.Fatalf("run gave %v, healthy %v after the space is free", err, w.Healthy())
+	}
+}
+
+// T-I-16: a check starts a cap run with the default run function. The run
+// meets a full disk in a pause and ends early. The writer stays healthy and
+// makes no stop marker. After the limit is raised, the next cap run works.
+func TestTI16_CapRunOfACheckIsNoStopOnFullInAPause(t *testing.T) {
+	r := newRig(t, 8)
+	capDatasetAt(t, r, rollTDel)
+	// The start check of a running writer needs the log to match the leaf rows.
+	mustExec(t, r.db, "DELETE FROM event WHERE kind = 'callback'")
+	size := truncated(t, r)
+	setMark(t, r.db, rollTDel.Add(-time.Hour))
+	s, f := fakeSchedule(t, r, time.UTC, rollTDel, nil)
+	s.limit = hangBound
+	check(t, s.SetMaxBytes(size*6/10, "events.db"))
+	h := newFullHook(t)
+	r.w.beforeCommit = h.commit
+	r.w.paused.Store(true)
+	ctx := context.Background()
+	s.begin(ctx)
+	r.start()
+	oldRows := func() int {
+		return count(t, r.db, fmt.Sprintf("SELECT count(*) FROM event WHERE kind = 'request' AND ts < %d", rollTDel.UnixMilli()-99*oneDay.Milliseconds()))
+	}
+	f.advance(time.Minute)
+	s.check(ctx)
+	if s.EarlyEnds() != 1 || h.n.Load() == 0 || !r.w.Healthy() || oldRows() == 0 {
+		t.Fatalf("%d early ends, %d failed commits, err %v, %d old rows", s.EarlyEnds(), h.n.Load(), r.w.Err(), oldRows())
+	}
+	r.noMarker()
+	h.on.Store(false)
+	f.advance(time.Minute)
+	s.check(ctx)
+	if s.EarlyEnds() != 1 || !r.w.Healthy() || oldRows() != 0 {
+		t.Fatalf("%d early ends, healthy %v, %d old rows after the limit was raised", s.EarlyEnds(), r.w.Healthy(), oldRows())
+	}
+}
+
+// T-I-16: a pause run meets a full disk. It ends early, and the writer stays
+// healthy. The pause is not marked done, so the next check starts a pause run
+// again. After the limit is raised, that run works and marks the pause done.
+func TestTI16_PauseRunIsNoStopOnFullAndStartsAgain(t *testing.T) {
+	p := newPauseTrig(t, 1<<40)
+	r, s := p.r, p.s
+	s.run, s.limit = r.w.runSteps, hangBound
+	p.fsUse(p.g.dbFS(), 950, 0)
+	p.pause(true)
+	h := newFullHook(t)
+	r.w.beforeCommit = h.commit
+	r.start()
+	done := func() bool { return s.pauseRun == r.w.pauseStarts.Load() }
+	minutes(s, p.f, 1)
+	if s.EarlyEnds() != 1 || h.n.Load() != 1 || !r.w.Healthy() || done() {
+		t.Fatalf("%d early ends, %d failed commits, healthy %v, pause done %v", s.EarlyEnds(), h.n.Load(), r.w.Healthy(), done())
+	}
+	r.noMarker()
+	minutes(s, p.f, 1)
+	if s.EarlyEnds() != 2 || h.n.Load() != 2 || !r.w.Healthy() {
+		t.Fatalf("%d early ends, %d failed commits, healthy %v; want a second pause run", s.EarlyEnds(), h.n.Load(), r.w.Healthy())
+	}
+	h.on.Store(false)
+	minutes(s, p.f, 1)
+	if s.EarlyEnds() != 2 || !r.w.Healthy() || !done() {
+		t.Fatalf("%d early ends, healthy %v, pause done %v after the limit was raised", s.EarlyEnds(), r.w.Healthy(), done())
 	}
 }
