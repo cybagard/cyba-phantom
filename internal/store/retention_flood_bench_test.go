@@ -24,8 +24,8 @@ const (
 	mixEnv   = "PHANTOM_RETENTION_MIX"
 	mixFlood = "flood"
 	// floodAddressDays is the age below which a session row has an address.
-	// It is 8 days, not 7. A daily run finds the rows of one day that just
-	// crossed the 7-day line with their address set. The 7-day step clears them.
+	// It is 8 days, not 7. A daily run finds one day of rows that crossed
+	// the 7-day line with an address. The 7-day step clears them.
 	floodAddressDays = 8
 
 	pauseChildDir  = "STORE_PAUSE_CHILD_DIR"
@@ -231,7 +231,7 @@ func printFlood(st *loadStats, tr *holdTrace, r floodRun) {
 // session rows (default 20000,40000). The event table has more rows: refused,
 // beacon and callback rows are added. The session rows cover 120 days that end
 // now. An address is on the rows of the last 8 days. The rows of 7 to 8 days
-// give the 7-day address step its work, as one day of rows does in production.
+// are the work of the 7-day address step, as in a daily run.
 func BenchmarkRetentionFlood(b *testing.B) {
 	sizes := []int{20_000, 40_000}
 	if s := os.Getenv("PHANTOM_FLOOD_ROWS"); s != "" {
