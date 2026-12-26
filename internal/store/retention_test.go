@@ -677,8 +677,15 @@ func TestTS33ReaderMakesCheckpointBusyNotAnError(t *testing.T) {
 	if err != nil || r.w.RetentionCheckpointBusy() != 1 || !r.w.Healthy() {
 		t.Fatalf("run: %v, busy %d, healthy %v", err, r.w.RetentionCheckpointBusy(), r.w.Healthy())
 	}
-	if !slices.Equal(*stmts, wantRun(3)) {
-		t.Fatalf("statements %v, want %v", *stmts, wantRun(3))
+	// Each pass leaves frames to the reader, so the pass reads the page size.
+	want := []string{"PRAGMA wal_autocheckpoint=0"}
+	for range 3 {
+		want = append(want, passiveSQL, "PRAGMA page_size")
+	}
+	want = append(want, wantCheckpoint...)
+	want = append(want, "PRAGMA wal_autocheckpoint=1000")
+	if !slices.Equal(*stmts, want) {
+		t.Fatalf("statements %v, want %v", *stmts, want)
 	}
 	if _, err := conn.ExecContext(context.Background(), "COMMIT"); err != nil {
 		t.Fatal(err)
