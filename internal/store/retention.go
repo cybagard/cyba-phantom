@@ -40,7 +40,23 @@ const (
 	passFrames = 1000
 
 	ruleRetention = "retention run ended early"
+	ruleWALHeld   = "retention run ended early: a reader holds the WAL above its bound"
+
+	// A WAL frame is its 24-byte header and one page. The WAL has a 32-byte
+	// header (sqlite.org/fileformat2.html).
+	walHeaderBytes, frameHeaderBytes = 32, 24
 )
+
+// walBytes is the size of a WAL with frames frames of pageSize bytes.
+func walBytes(frames, pageSize int64) int64 {
+	return walHeaderBytes + frames*(frameHeaderBytes+pageSize)
+}
+
+// walOverBound tells if the WAL is above walHeldBound. A WAL at the bound is
+// not above it.
+func walOverBound(frames, pageSize int64) bool {
+	return walBytes(frames, pageSize) > walHeldBound
+}
 
 // A retentionStep runs its statements in the transaction of a chunk. It changes
 // at most limit rows. It returns a count that is an upper bound of the rows
@@ -248,14 +264,15 @@ func (w *Writer) setInRun(on bool) {
 // the settle. Each restart also records the connection count. A failed read or
 // restart is a database error. At each error, the run stops the writer, except
 // for the full-disk error in a pause. Then the run ends early with that error.
+// A run that starts after a held end runs one pass before its first chunk. If
+// a reader still holds the WAL above its bound, the run ends at once with the
+// held rule. Each end of a run sets the held state. It is true for a held end,
+// and false for each other end. A new writer starts with false.
 func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*event.Event, rq retentionRequest, steps []retentionStep) (_ []*event.Event, err error) {
 	w.setInRun(true)
-	if err := w.setAutoCheckpoint(autoCheckpointOff); err != nil {
-		w.setInRun(false)
-		w.stopUnlessHeld(err)
-		return batch, err
-	}
+	prevHeld, heldEnd := w.heldEnd, false
 	defer func() {
+		w.heldEnd = heldEnd
 		w.setInRun(false)
 		if e := w.setAutoCheckpoint(autoCheckpointOn); e != nil {
 			w.stopUnlessHeld(e)
@@ -264,9 +281,24 @@ func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*
 			}
 		}
 	}()
+	if err := w.setAutoCheckpoint(autoCheckpointOff); err != nil {
+		w.stopUnlessHeld(err)
+		return batch, err
+	}
 	if err := w.resetFrames(); err != nil {
 		w.stopUnlessHeld(err)
 		return batch, err
+	}
+	if prevHeld {
+		held, err := w.passiveCheckpoint()
+		if err != nil {
+			w.stopUnlessHeld(err)
+			return batch, err
+		}
+		if held {
+			heldEnd = true
+			return batch, w.endRun(rq.run, fail(writerName, ruleWALHeld))
+		}
 	}
 	ended := func() bool { return ctx.Err() != nil || rq.left() || w.q.Closed() || !w.Healthy() }
 	for cur := 0; cur < len(steps); {
@@ -293,8 +325,9 @@ func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*
 		}
 		batch = w.betweenChunks(tick, batch)
 		due, err := w.passDue()
+		held := false
 		if err == nil && due {
-			err = w.passiveCheckpoint()
+			held, err = w.passiveCheckpoint()
 		}
 		if err != nil {
 			w.stopUnlessHeld(err)
@@ -302,6 +335,10 @@ func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*
 		}
 		if due {
 			batch = w.betweenChunks(tick, batch)
+		}
+		if held {
+			heldEnd = true
+			return batch, w.endRun(rq.run, fail(writerName, ruleWALHeld))
 		}
 		if ended() {
 			return batch, w.endRun(rq.run, fail(writerName, ruleRetention))
@@ -467,7 +504,7 @@ func (w *Writer) truncateWAL(count bool) (err error) {
 			err = dbFail(e)
 		}
 	}()
-	busy, err := w.walCheckpoint(ctx, conn, checkpointSQL)
+	busy, _, _, err := w.walCheckpoint(ctx, conn, checkpointSQL)
 	if err != nil {
 		return err
 	}
@@ -478,36 +515,57 @@ func (w *Writer) truncateWAL(count bool) (err error) {
 }
 
 // walCheckpoint runs one checkpoint statement on conn. It calls beforePragma
-// first. It tells if the result was busy. A failed statement is a database
+// first. It tells if the result was busy. It also gives the frames in the WAL
+// and the frames that the statement moved. A failed statement is a database
 // error.
-func (w *Writer) walCheckpoint(ctx context.Context, conn *sql.Conn, stmt string) (busy bool, err error) {
+func (w *Writer) walCheckpoint(ctx context.Context, conn *sql.Conn, stmt string) (busy bool, frames, moved int64, err error) {
 	if w.beforePragma != nil {
 		if err := w.beforePragma(stmt); err != nil {
-			return false, dbFail(err)
+			return false, 0, 0, dbFail(err)
 		}
 	}
-	var b, logFrames, moved int
-	if err := conn.QueryRowContext(ctx, stmt).Scan(&b, &logFrames, &moved); err != nil {
-		return false, dbFail(err)
+	var b int
+	if err := conn.QueryRowContext(ctx, stmt).Scan(&b, &frames, &moved); err != nil {
+		return false, 0, 0, dbFail(err)
 	}
-	return b == 1, nil
+	return b == 1, frames, moved, nil
 }
 
 // passiveCheckpoint is the pass between two chunks: one PASSIVE checkpoint on
 // the pool connection. It has no deadline and no busy_timeout change. A busy
 // result is not an error and is not in the busy count. After the pass, the
-// frame count restarts. A failed statement is a database error.
-func (w *Writer) passiveCheckpoint() error {
+// frame count restarts. It tells if a reader holds frames and the WAL is above
+// walHeldBound. A reader holds frames when the pass moved fewer frames than the
+// WAL has. A busy result means that another connection holds the checkpoint
+// lock. SQLite then gives -1 for both counts, so the pass cannot tell if a
+// reader holds frames. It then tells that no reader holds frames. Only when a
+// reader holds frames does it read the page size. A failed statement is
+// a database error. A failed read of the page size is one too.
+func (w *Writer) passiveCheckpoint() (held bool, err error) {
 	ctx := context.Background()
 	conn, err := w.db.Conn(ctx)
 	if err != nil {
-		return dbFail(err)
+		return false, dbFail(err)
 	}
 	defer conn.Close()
-	if _, err := w.walCheckpoint(ctx, conn, passiveSQL); err != nil {
-		return err
+	_, frames, moved, err := w.walCheckpoint(ctx, conn, passiveSQL)
+	if err != nil {
+		return false, err
 	}
-	return w.restartFrames(conn)
+	if moved < frames {
+		const pageSizeSQL = "PRAGMA page_size"
+		if w.beforePragma != nil {
+			if err := w.beforePragma(pageSizeSQL); err != nil {
+				return false, dbFail(err)
+			}
+		}
+		var page int64
+		if err := conn.QueryRowContext(ctx, pageSizeSQL).Scan(&page); err != nil {
+			return false, dbFail(err)
+		}
+		held = walOverBound(frames, page)
+	}
+	return held, w.restartFrames(conn)
 }
 
 // newConn tells if the pool opened a connection since the last restart of the

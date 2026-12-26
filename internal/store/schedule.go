@@ -496,15 +496,20 @@ func (s *Schedule) runKind(stop context.Context, st time.Time, capOnly bool) {
 }
 
 // exec makes one run of steps with the run limit. A run that ends with an error
-// that is not the stop of the schedule counts as an early end. It returns the
-// error of the run.
+// that is not the stop of the schedule counts as an early end. An early end
+// that is not a held end writes the generic line once for each process. Each
+// held end (ruleWALHeld) writes its own fixed line, and never the generic line.
+// It returns the error of the run.
 func (s *Schedule) exec(stop context.Context, run *retentionRun, steps []retentionStep) error {
 	ctx, cancel := context.WithTimeout(stop, s.limit)
 	defer cancel()
 	err := s.run(withRun(ctx, run), steps)
 	if err != nil && stop.Err() == nil {
 		s.earlyEnds.Add(1)
-		if s.earlyLog.CompareAndSwap(false, true) {
+		var e *Error
+		if errors.As(err, &e) && e.Rule == ruleWALHeld {
+			s.lg.Warn("retention run ended early: a reader holds the WAL")
+		} else if s.earlyLog.CompareAndSwap(false, true) {
 			s.lg.Warn("retention run ended early")
 		}
 	}

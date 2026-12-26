@@ -155,6 +155,9 @@ type Writer struct {
 	retention chan retentionRequest
 	// checkpointBusy counts the runs whose TRUNCATE checkpoint was busy.
 	checkpointBusy atomic.Uint64
+	// heldEnd tells if the last run ended because a reader held the WAL.
+	// Only the writer goroutine reads or sets it. A new process starts false.
+	heldEnd bool
 
 	// disk gives the disk use of the guard, from 0 to 1. SetDiskGuard sets it.
 	// A test can set another; nil means no guard.
