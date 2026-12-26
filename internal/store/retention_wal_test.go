@@ -1,14 +1,17 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -945,5 +948,358 @@ func TestTU26ChunkHoldDoesNotHoldThePass(t *testing.T) {
 	tr.finish()
 	if tr.passes.n != 3 || tr.passes.max < 300*time.Millisecond || tr.holds.max >= 300*time.Millisecond {
 		t.Fatalf("%d passes, longest pass %v, longest chunk hold %v (want 3, at least 300 ms, below 300 ms)", tr.passes.n, tr.passes.max, tr.holds.max)
+	}
+}
+
+// T-U-26: the byte count of a WAL has the 32-byte WAL header. Each frame adds a
+// 24-byte header and one page. A WAL at the bound is not above it. One byte
+// more is above it.
+func TestTU26WALBoundCountsHeadersAndIsAboveOnly(t *testing.T) {
+	cases := []struct {
+		name         string
+		frames, page int64
+		want         bool
+	}{
+		{"exactly the bound", 1, walHeldBound - 56, false},
+		{"one byte above", 1, walHeldBound - 55, true},
+		{"4 KiB pages, last frame below", 16288, 4096, false},
+		{"4 KiB pages, first frame above", 16289, 4096, true},
+	}
+	for _, c := range cases {
+		if got := walOverBound(c.frames, c.page); got != c.want {
+			t.Errorf("%s: %d frames of %d bytes: %v, want %v", c.name, c.frames, c.page, got, c.want)
+		}
+	}
+}
+
+// T-U-26: the bound of a held reader is the journal_size_limit of the open.
+func TestTU26WALBoundEqualsJournalSizeLimit(t *testing.T) {
+	r := newRig(t, 4)
+	var got int64
+	if err := r.db.QueryRow("PRAGMA journal_size_limit").Scan(&got); err != nil || got != walHeldBound || walHeldBound != 64<<20 {
+		t.Fatalf("journal_size_limit %d (%v), bound %d; want both 67108864", got, err, int64(walHeldBound))
+	}
+}
+
+// holdReader starts a read transaction on a second connection. The snapshot
+// stays until the returned function ends it.
+func holdReader(t *testing.T, r *rig) (release func()) {
+	t.Helper()
+	ctx := context.Background()
+	db := mustOpen(t, r.root, "events.db")
+	c, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if _, err := c.ExecContext(ctx, "BEGIN DEFERRED"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.QueryRowContext(ctx, "SELECT count(*) FROM event").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if _, err := c.ExecContext(ctx, "COMMIT"); err != nil {
+			t.Error(err)
+		}
+		c.Close()
+		db.Close()
+	}
+}
+
+// T-U-26: a pass that leaves frames to a held reader, with the WAL above
+// 64 MiB, ends the run. The end adds 1 to the early-end count and writes the
+// run event. It writes one fixed line with no value, and not the generic line.
+// After the reader ends, the next run moves the frames, so the
+// WAL has only the run event. With no reader, or with a WAL below the bound,
+// the run goes on.
+func TestTU26HeldReaderEndsTheRunAboveTheWALBound(t *testing.T) {
+	cases := []struct {
+		name   string
+		reader bool
+		kib    int
+		ends   bool
+	}{
+		{"reader, WAL above the bound", true, 66 << 10, true},
+		{"no reader, WAL above the bound", false, 66 << 10, false},
+		{"reader, WAL below the bound", true, frameKiB, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			step := heavy(deleteRange(seedTS, math.MaxInt64), c.kib)
+			r := retentionRig(t, 2000, step)
+			var buf bytes.Buffer
+			s, _ := fakeSchedule(t, r, time.UTC, time.Date(2026, 6, 10, 10, 0, 0, 0, time.UTC), slog.New(slog.NewTextHandler(&buf, nil)))
+			r.launchCancelable(context.Background())
+			release := func() {}
+			if c.reader {
+				release = holdReader(t, r)
+			}
+			exec := func() error {
+				ctx, cancel := context.WithTimeout(context.Background(), hangBound)
+				defer cancel()
+				return s.exec(ctx, &retentionRun{}, []retentionStep{step})
+			}
+			err := exec()
+			if !c.ends {
+				release()
+				if err != nil || s.EarlyEnds() != 0 || buf.Len() != 0 || r.events() != 1 {
+					t.Fatalf("run %v, %d early ends, log %q, %d events; want nil, 0, none, 1 (the run event)", err, s.EarlyEnds(), buf.String(), r.events())
+				}
+				return
+			}
+			wantRule(t, err, writerName, ruleWALHeld)
+			if s.EarlyEnds() != 1 || strings.Count(buf.String(), "\n") != 1 || !strings.Contains(buf.String(), `msg="retention run ended early: a reader holds the WAL"`) || r.events() != 1001 {
+				t.Fatalf("%d early ends, log %q, %d events; want 1, one held-reader line, 1001 (1000 rows and the run event)",
+					s.EarlyEnds(), buf.String(), r.events())
+			}
+			release()
+			if err := exec(); err != nil || s.EarlyEnds() != 1 || strings.Count(buf.String(), "\n") != 1 || r.events() != 1 {
+				t.Fatalf("next run %v, %d early ends, log %q, %d events; want nil, 1, one line, 1 (the run event; the step deleted the first one)", err, s.EarlyEnds(), buf.String(), r.events())
+			}
+			if fi, err := os.Stat(filepath.Join(r.state, "events.db-wal")); err != nil || fi.Size() > 1<<20 {
+				t.Fatalf("WAL after the next run: %v (%v), want at most 1 MiB (the run event only)", fi, err)
+			}
+		})
+	}
+}
+
+// heldRun is a rig whose step writes a 66 MiB blob in each chunk while big is
+// true. One chunk then puts the WAL above the bound. The step deletes only the
+// seeded rows. log notes each chunk and each PASSIVE pass. onChunk runs in each
+// chunk, on the writer goroutine.
+type heldRun struct {
+	*rig
+	big     bool
+	log     []string
+	onChunk func()
+}
+
+func newHeldRun(t *testing.T, rows int) *heldRun {
+	t.Helper()
+	h := &heldRun{big: true}
+	del := deleteRange(seedTS, seedTS+int64(rows))
+	blob := heavy(del, 66<<10)
+	h.rig = retentionRig(t, rows, func(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
+		h.log = append(h.log, "chunk")
+		if h.onChunk != nil {
+			h.onChunk()
+		}
+		if h.big {
+			return blob(ctx, tx, limit)
+		}
+		return del(ctx, tx, limit)
+	})
+	h.w.beforePragma = func(s string) error {
+		if s == passiveSQL {
+			h.log = append(h.log, "pass")
+		}
+		return nil
+	}
+	return h
+}
+
+// run makes one run with no run record and returns its result.
+func (h *heldRun) run() error {
+	ctx, cancel := context.WithTimeout(context.Background(), hangBound)
+	defer cancel()
+	return h.w.RunRetention(ctx)
+}
+
+func (h *heldRun) walSize() int64 {
+	h.t.Helper()
+	fi, err := os.Stat(filepath.Join(h.state, "events.db-wal"))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return fi.Size()
+}
+
+// heldLine is the fixed log line of a run that a held reader ended.
+const heldLine = `msg="retention run ended early: a reader holds the WAL"`
+
+// T-U-26: three runs end while the reader holds the WAL. Each run adds 1 to the
+// early-end count and writes its own held line. No run writes the generic line.
+// The second and the third run start with a pass, end at once and make no
+// chunk. They delete no row. They add the pages of their run events only to the
+// WAL.
+func TestTU26EachHeldEndWritesItsOwnLineAndLaterRunsMakeNoChunk(t *testing.T) {
+	h := newHeldRun(t, 3000)
+	var buf bytes.Buffer
+	s, _ := fakeSchedule(t, h.rig, time.UTC, time.Date(2026, 6, 10, 10, 0, 0, 0, time.UTC), slog.New(slog.NewTextHandler(&buf, nil)))
+	h.launchCancelable(context.Background())
+	release := holdReader(t, h.rig)
+	exec := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), hangBound)
+		defer cancel()
+		return s.exec(ctx, &retentionRun{}, nil)
+	}
+	wantRule(t, exec(), writerName, ruleWALHeld)
+	wal1, rows1 := h.walSize(), h.events()
+	wantRule(t, exec(), writerName, ruleWALHeld)
+	rows2 := h.events()
+	wantRule(t, exec(), writerName, ruleWALHeld)
+	wal3, rows3 := h.walSize(), h.events()
+	release()
+	if s.EarlyEnds() != 3 || strings.Count(buf.String(), heldLine) != 3 || strings.Count(buf.String(), "\n") != 3 {
+		t.Fatalf("%d early ends, log %q; want 3 and three held lines only", s.EarlyEnds(), buf.String())
+	}
+	if want := []string{"chunk", "pass", "pass", "pass"}; !slices.Equal(h.log, want) {
+		t.Fatalf("steps %v, want %v: runs 2 and 3 start with a pass and make no chunk", h.log, want)
+	}
+	if rows2 != rows1+1 || rows3 != rows2+1 || wal3-wal1 > 1<<20 {
+		t.Fatalf("rows %d, %d, %d, WAL %d then %d bytes; want 1 more row (the run event) for each run and at most 1 MiB more WAL after run 3", rows1, rows2, rows3, wal1, wal3)
+	}
+}
+
+// T-U-26: a run that starts after a held end runs one pass before its first
+// chunk. A run that starts after any other end runs none. After the reader
+// ends, the start pass is not held and the run goes on to its checkpoint.
+func TestTU26RunAfterAHeldEndRunsOnePassBeforeItsFirstChunk(t *testing.T) {
+	h := newHeldRun(t, 3000)
+	h.launchCancelable(context.Background())
+	release := holdReader(t, h.rig)
+	wantRule(t, h.run(), writerName, ruleWALHeld)
+	release()
+	h.big, h.log = false, nil
+	if err := h.run(); err != nil || len(h.log) < 2 || h.log[0] != "pass" || h.log[1] != "chunk" {
+		t.Fatalf("run after the held end: %v, steps %v; want nil and a pass before the first chunk", err, h.log)
+	}
+	h.log = nil
+	if err := h.run(); err != nil || len(h.log) == 0 || h.log[0] != "chunk" {
+		t.Fatalf("run after a normal end: %v, steps %v; want nil and the first chunk with no pass before it", err, h.log)
+	}
+}
+
+// T-U-26: the schedule starts a run at its time after each held end. The
+// reader holds the WAL for two runs. Each ends with the held rule, and the
+// second makes no chunk. No lock stops the run of the next day. After the
+// reader ends, that run ends with no error. The WAL after it has at most 1 MiB.
+func TestTU26ScheduleStartsTheNextRunAfterAHeldEnd(t *testing.T) {
+	h := newHeldRun(t, 3000)
+	var buf bytes.Buffer
+	start := time.Date(2026, 6, 10, 10, 0, 0, 0, time.UTC)
+	setMark(t, h.db, start.Add(-time.Hour))
+	s, f := fakeSchedule(t, h.rig, time.UTC, start, slog.New(slog.NewTextHandler(&buf, nil)))
+	var errs []error
+	s.run = func(ctx context.Context, _ []retentionStep) error {
+		err := h.w.runSteps(ctx, nil)
+		errs = append(errs, err)
+		return err
+	}
+	h.launchCancelable(context.Background())
+	release := holdReader(t, h.rig)
+	ctx := context.Background()
+	check := func(day, hour, minute, runs int) {
+		t.Helper()
+		f.advance(time.Date(2026, 6, day, hour, minute, 0, 0, time.UTC).Sub(f.wall()))
+		s.check(ctx)
+		if len(errs) != runs {
+			t.Fatalf("%d runs at 2026-06-%02d %02d:%02d, want %d", len(errs), day, hour, minute, runs)
+		}
+	}
+	s.begin(ctx)
+	check(11, 3, 14, 0)
+	check(11, 3, 15, 1)
+	check(12, 3, 14, 1)
+	check(12, 3, 15, 2)
+	held := slices.Clone(h.log)
+	release()
+	h.big = false
+	check(13, 3, 15, 3)
+	wantRule(t, errs[0], writerName, ruleWALHeld)
+	wantRule(t, errs[1], writerName, ruleWALHeld)
+	if !slices.Equal(held, []string{"chunk", "pass", "pass"}) || errs[2] != nil || s.EarlyEnds() != 2 || strings.Count(buf.String(), heldLine) != 2 || h.walSize() > 1<<20 {
+		t.Fatalf("steps %v, third run %v, %d early ends, log %q, WAL %d bytes", h.log, errs[2], s.EarlyEnds(), buf.String(), h.walSize())
+	}
+}
+
+// T-U-26: a pass that finds a held reader above the bound ends the run with the
+// held rule. This is also true when the same step finds an end condition. The
+// held end comes first. Here the queue closes in the chunk.
+func TestTU26HeldEndComesBeforeTheEndConditions(t *testing.T) {
+	h := newHeldRun(t, 3000)
+	var buf bytes.Buffer
+	s, _ := fakeSchedule(t, h.rig, time.UTC, time.Date(2026, 6, 10, 10, 0, 0, 0, time.UTC), slog.New(slog.NewTextHandler(&buf, nil)))
+	h.onChunk = h.q.Close
+	h.launchCancelable(context.Background())
+	release := holdReader(t, h.rig)
+	ctx, cancel := context.WithTimeout(context.Background(), hangBound)
+	defer cancel()
+	err := s.exec(ctx, &retentionRun{}, nil)
+	release()
+	wantRule(t, err, writerName, ruleWALHeld)
+	if s.EarlyEnds() != 1 || strings.Count(buf.String(), heldLine) != 1 || strings.Count(buf.String(), "\n") != 1 {
+		t.Fatalf("%d early ends, log %q; want 1 and one held line", s.EarlyEnds(), buf.String())
+	}
+}
+
+// T-U-26: a failed start pass is a database error. It stops the writer. The run
+// makes no chunk.
+func TestTU26FailedStartPassStopsTheWriter(t *testing.T) {
+	h := newHeldRun(t, 3000)
+	h.launchCancelable(context.Background())
+	release := holdReader(t, h.rig)
+	defer release()
+	wantRule(t, h.run(), writerName, ruleWALHeld)
+	h.log = nil
+	h.w.beforePragma = func(s string) error {
+		if s == passiveSQL {
+			h.log = append(h.log, "pass")
+			return errors.New("refused")
+		}
+		return nil
+	}
+	wantRule(t, h.run(), writerName, ruleDatabase)
+	wantRule(t, h.w.Err(), writerName, ruleDatabase)
+	if h.w.Healthy() || !slices.Equal(h.log, []string{"pass"}) {
+		t.Fatalf("healthy %v, steps %v; want false and one pass with no chunk", h.w.Healthy(), h.log)
+	}
+}
+
+// T-U-26: a failed set of wal_autocheckpoint to 0 sets the held state to
+// false, also after a held end. The error stops the writer.
+func TestTU26FailedSetToZeroClearsTheHeldState(t *testing.T) {
+	h := newHeldRun(t, 3000)
+	h.launchCancelable(context.Background())
+	release := holdReader(t, h.rig)
+	defer release()
+	wantRule(t, h.run(), writerName, ruleWALHeld)
+	if !h.w.heldEnd {
+		t.Fatal("held state false after a held end, want true")
+	}
+	h.log = nil
+	h.w.beforePragma = func(s string) error {
+		if s == "PRAGMA wal_autocheckpoint=0" {
+			return errors.New("refused")
+		}
+		return nil
+	}
+	wantRule(t, h.run(), writerName, ruleDatabase)
+	if h.w.heldEnd || h.w.Healthy() || len(h.log) != 0 {
+		t.Fatalf("held state %v, healthy %v, steps %v; want false, false and none", h.w.heldEnd, h.w.Healthy(), h.log)
+	}
+}
+
+// T-U-26: a failed read of the page size is a database error. It stops the
+// writer. The read comes after a pass that leaves frames to a held reader.
+func TestTU26FailedPageSizeReadStopsTheWriter(t *testing.T) {
+	h := newHeldRun(t, 3000)
+	reads := 0
+	h.w.beforePragma = func(s string) error {
+		if s == "PRAGMA page_size" {
+			reads++
+			return errors.New("refused")
+		}
+		return nil
+	}
+	h.launchCancelable(context.Background())
+	release := holdReader(t, h.rig)
+	err := h.run()
+	release()
+	wantRule(t, err, writerName, ruleDatabase)
+	wantRule(t, h.w.Err(), writerName, ruleDatabase)
+	if h.w.Healthy() || reads != 1 {
+		t.Fatalf("healthy %v, %d page size reads; want false and 1", h.w.Healthy(), reads)
 	}
 }
