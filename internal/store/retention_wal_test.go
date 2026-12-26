@@ -1168,10 +1168,10 @@ func TestTU26RunAfterAHeldEndRunsOnePassBeforeItsFirstChunk(t *testing.T) {
 	}
 }
 
-// T-U-26: the schedule starts a run at its time after each held end. The reader
-// holds the WAL for two runs. Each ends with the held rule, and the second makes
-// no chunk. No lock stops the run of the next day. After the reader ends, that
-// run ends with no error. The WAL after it has at most 1 MiB.
+// T-U-26: the schedule starts a run at its time after each held end. The
+// reader holds the WAL for two runs. Each ends with the held rule, and the
+// second makes no chunk. No lock stops the run of the next day. After the
+// reader ends, that run ends with no error. The WAL after it has at most 1 MiB.
 func TestTU26ScheduleStartsTheNextRunAfterAHeldEnd(t *testing.T) {
 	h := newHeldRun(t, 3000)
 	var buf bytes.Buffer
@@ -1211,9 +1211,9 @@ func TestTU26ScheduleStartsTheNextRunAfterAHeldEnd(t *testing.T) {
 	}
 }
 
-// T-U-26: a pass that holds a reader above the bound ends the run with the held
-// rule, also when the same step finds the end conditions. The held end comes
-// first. Here the queue closes in the chunk.
+// T-U-26: a pass that finds a held reader above the bound ends the run with the
+// held rule. This is also true when the same step finds an end condition. The
+// held end comes first. Here the queue closes in the chunk.
 func TestTU26HeldEndComesBeforeTheEndConditions(t *testing.T) {
 	h := newHeldRun(t, 3000)
 	var buf bytes.Buffer

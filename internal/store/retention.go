@@ -262,8 +262,9 @@ func (w *Writer) setInRun(on bool) {
 // the settle. Each restart also records the connection count. A failed read or
 // restart is a database error. A run that starts after a held end runs one pass
 // before its first chunk. If a reader still holds the WAL above its bound, the
-// run ends at once with the held rule. Each end of a run sets the held state:
-// true for a held end, false for each other end. A new writer starts with false.
+// run ends at once with the held rule. Each end of a run sets the held state.
+// It is true for a held end, and false for each other end. A new writer starts
+// with false.
 func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*event.Event, rq retentionRequest, steps []retentionStep) (_ []*event.Event, err error) {
 	w.setInRun(true)
 	if err := w.setAutoCheckpoint(autoCheckpointOff); err != nil {
