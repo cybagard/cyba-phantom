@@ -514,8 +514,8 @@ func (w *Writer) truncateWAL(count bool) (err error) {
 
 // walCheckpoint runs one checkpoint statement on conn. It calls beforePragma
 // first. It tells if the result was busy. It also gives the frames in the WAL
-// and the frames that the statement moved. A busy result gives -1 for both
-// counts. A failed statement is a database error.
+// and the frames that the statement moved. A failed statement is a database
+// error.
 func (w *Writer) walCheckpoint(ctx context.Context, conn *sql.Conn, stmt string) (busy bool, frames, moved int64, err error) {
 	if w.beforePragma != nil {
 		if err := w.beforePragma(stmt); err != nil {
