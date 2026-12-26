@@ -1796,7 +1796,7 @@ func TestTU30_LockCall(t *testing.T) {
 }
 
 // T-U-30: a lock file that fails the rule is refused with an error that is
-// not the sensor runs error. A root that does not open gives an error too.
+// not the sensor runs error. A closed root gives an error too.
 func TestTU30_LockFileRefused(t *testing.T) {
 	write := func(t *testing.T, p string, mode os.FileMode) {
 		t.Helper()

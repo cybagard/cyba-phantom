@@ -32,8 +32,9 @@ const stateDir = config.DefaultStateRoot
 // config loader keep it as a reserved name.
 const lockName = "store.lock"
 
-// errSensorRuns is the error of lockStore when another process holds the
-// lock: a sensor runs on this state directory.
+// errSensorRuns is the error of lockStore when the lock is held. Another open
+// file description of the lock file holds it, also one in this process. Then
+// a sensor runs on this state directory.
 var errSensorRuns = errors.New("sensor runs")
 
 // flockFn takes the lock. Only tests change it.
@@ -50,12 +51,12 @@ var lockRule = safefile.Rule{
 
 // lockStore takes the lock of the state directory. It makes the lock file if
 // it is absent. An existing file is not an error. The file must pass lockRule.
-// Then lockStore takes an exclusive flock and does not wait. If another
-// process holds the lock, the error is errSensorRuns. A file that fails the
-// rule gives another error. The caller keeps the file open for as long as the
-// lock must hold. The kernel drops the lock when the file closes or when the
-// process ends. A signal can interrupt the call, so lockStore repeats on
-// EINTR. On each error, lockStore closes the file.
+// Then lockStore takes an exclusive flock and does not wait. If another open
+// file description holds the lock, the error is errSensorRuns. A file that
+// fails the rule gives another error. The caller keeps the file open for as
+// long as the lock must hold. The kernel drops the lock when the file closes
+// or when the process ends. A signal can interrupt the call, so lockStore
+// repeats on EINTR. On each error, lockStore closes the file.
 func lockStore(root *os.Root) (*os.File, error) {
 	// The file has no content, so it needs no sync.
 	c, err := root.OpenFile(lockName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -227,7 +228,7 @@ type storePart struct {
 	// lock holds the lock file of the state directory. The part keeps it open
 	// until Stop, so the garbage collector does not close it.
 	lock    *os.File
-	lockErr error // the lock did not start: errSensorRuns or a refused file
+	lockErr error // the lock did not start: the error of lockStore
 
 	bootLine string     // the boot check refused the start: its fixed line
 	fault    *bootFault // writes the fault file; nil without a boot check
