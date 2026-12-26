@@ -85,6 +85,10 @@ type Writer struct {
 	drops                DropCount
 	markerMade           atomic.Bool // writer.stop exists
 	markerLogged         atomic.Bool // the failed create has a log line
+	// markerSeen is true when StartClock found the stop marker. The start check
+	// then fails, also when the marker is gone. startChecked is true when
+	// StartCheck has run: Run does not run the start check again.
+	markerSeen, startChecked atomic.Bool
 
 	// unlinked counts the callbacks with no token row, for each reason. See
 	// UnlinkedCallbacks.
@@ -228,8 +232,11 @@ func NewWriterWithDayKey(db *sql.DB, q *event.Queue, bodyPrefix bool, log *slog.
 // The two other places that take the tick do the same. A shutdown writes the
 // key after its last batch, when the writer has not stopped.
 //
-// Before the first write, Run does the start check (see start). A stop marker or
-// a failed check stops the writer, and Run goes to the stopped state at once.
+// Before the first write, Run does the start check (see StartCheck). A stop
+// marker or a failed check stops the writer, and Run goes to the stopped state
+// at once.
+// When StartCheck has run before Run, Run does not run the check again. It goes
+// to the stopped state if StartCheck stopped the writer.
 //
 // Normal shutdown: the caller stops the producers and calls Close on the queue.
 // Run then writes its batch and takes the events that are left with Drain. It
@@ -275,8 +282,14 @@ func (w *Writer) Run(ctx context.Context) error {
 		defer t.Stop()
 		tick = t.C
 	}
-	if err := w.start(); err != nil {
+	failed := false
+	if w.startChecked.Load() {
+		failed = w.Err() != nil
+	} else if err := w.runStart(); err != nil {
 		w.stop(err)
+		failed = true
+	}
+	if failed {
 		return discardLoop(ctx, w.q, &w.drops, tick, w.ensureMarker)
 	}
 	batch := make([]*event.Event, 0, maxBatch)

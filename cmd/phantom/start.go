@@ -155,6 +155,7 @@ type storePart struct {
 	sched     sync.WaitGroup
 	capErr    error // the schedule refused the cap, so it did not start
 	clockErr  error // the sensor time did not start, so the writer did not run
+	guardErr  bool  // the disk guard is set and did not open
 
 	bootLine string     // the boot check refused the start: its fixed line
 	fault    *bootFault // writes the fault file; nil without a boot check
@@ -173,6 +174,10 @@ func (s *storePart) refusal() string {
 	}
 	return ""
 }
+
+// GuardClosed tells if the disk guard is set and did not open. The writer then
+// runs with no guard and the store part stays healthy.
+func (s *storePart) GuardClosed() bool { return s.guardErr }
 
 // DayKey returns the day key holder that the writer uses. The code that
 // serves the bait must pass it to bait.NewWithDayKey. Then both compute the
@@ -237,9 +242,14 @@ func start(p startParams, q *event.Queue, d startDeps, lg *slog.Logger) *storePa
 			if s.guard, err = d.openGuard(s.root, p.TlogDir, p.StorePath); err != nil {
 				lg.Error("disk guard does not open")
 				s.guard = nil
+				s.guardErr = true
 			}
 			s.writer.SetDiskGuard(s.guard)
 		}
+		// The start check runs here, before the start line reads Healthy. A
+		// stop marker or a failed check stops the writer, and Run then goes to
+		// the stopped state.
+		_ = s.writer.StartCheck()
 		s.wg.Go(func() { s.writer.Run(context.Background()) })
 		if d.schedule != nil {
 			// The refusal is known here, before the run starts. A refused cap
