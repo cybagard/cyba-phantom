@@ -1118,11 +1118,12 @@ func (h *heldRun) walSize() int64 {
 // heldLine is the fixed log line of a run that a held reader ended.
 const heldLine = `msg="retention run ended early: a reader holds the WAL"`
 
-// T-U-26: two runs end while the reader holds the WAL. Each run adds 1 to the
-// early-end count and writes its own held line. Neither run writes the generic
-// line. The second run starts with a pass, ends at once and makes no chunk. It
-// deletes no row. It adds the pages of its run event only to the WAL.
-func TestTU26EachHeldEndWritesItsOwnLineAndTheSecondRunMakesNoChunk(t *testing.T) {
+// T-U-26: three runs end while the reader holds the WAL. Each run adds 1 to the
+// early-end count and writes its own held line. No run writes the generic line.
+// The second and the third run start with a pass, end at once and make no
+// chunk. They delete no row. They add the pages of their run events only to the
+// WAL.
+func TestTU26EachHeldEndWritesItsOwnLineAndLaterRunsMakeNoChunk(t *testing.T) {
 	h := newHeldRun(t, 3000)
 	var buf bytes.Buffer
 	s, _ := fakeSchedule(t, h.rig, time.UTC, time.Date(2026, 6, 10, 10, 0, 0, 0, time.UTC), slog.New(slog.NewTextHandler(&buf, nil)))
@@ -1136,16 +1137,18 @@ func TestTU26EachHeldEndWritesItsOwnLineAndTheSecondRunMakesNoChunk(t *testing.T
 	wantRule(t, exec(), writerName, ruleWALHeld)
 	wal1, rows1 := h.walSize(), h.events()
 	wantRule(t, exec(), writerName, ruleWALHeld)
-	wal2, rows2 := h.walSize(), h.events()
+	rows2 := h.events()
+	wantRule(t, exec(), writerName, ruleWALHeld)
+	wal3, rows3 := h.walSize(), h.events()
 	release()
-	if s.EarlyEnds() != 2 || strings.Count(buf.String(), heldLine) != 2 || strings.Count(buf.String(), "\n") != 2 {
-		t.Fatalf("%d early ends, log %q; want 2 and two held lines only", s.EarlyEnds(), buf.String())
+	if s.EarlyEnds() != 3 || strings.Count(buf.String(), heldLine) != 3 || strings.Count(buf.String(), "\n") != 3 {
+		t.Fatalf("%d early ends, log %q; want 3 and three held lines only", s.EarlyEnds(), buf.String())
 	}
-	if want := []string{"chunk", "pass", "pass"}; !slices.Equal(h.log, want) {
-		t.Fatalf("steps %v, want %v: the second run starts with a pass and makes no chunk", h.log, want)
+	if want := []string{"chunk", "pass", "pass", "pass"}; !slices.Equal(h.log, want) {
+		t.Fatalf("steps %v, want %v: runs 2 and 3 start with a pass and make no chunk", h.log, want)
 	}
-	if rows2 != rows1+1 || wal2-wal1 > 1<<20 {
-		t.Fatalf("rows %d then %d, WAL %d then %d bytes; want 1 more row (the run event) and at most 1 MiB more WAL", rows1, rows2, wal1, wal2)
+	if rows2 != rows1+1 || rows3 != rows2+1 || wal3-wal1 > 1<<20 {
+		t.Fatalf("rows %d, %d, %d, WAL %d then %d bytes; want 1 more row (the run event) for each run and at most 1 MiB more WAL after run 3", rows1, rows2, rows3, wal1, wal3)
 	}
 }
 
@@ -1228,6 +1231,53 @@ func TestTU26HeldEndComesBeforeTheEndConditions(t *testing.T) {
 	wantRule(t, err, writerName, ruleWALHeld)
 	if s.EarlyEnds() != 1 || strings.Count(buf.String(), heldLine) != 1 || strings.Count(buf.String(), "\n") != 1 {
 		t.Fatalf("%d early ends, log %q; want 1 and one held line", s.EarlyEnds(), buf.String())
+	}
+}
+
+// T-U-26: a failed start pass is a database error. It stops the writer. The run
+// makes no chunk.
+func TestTU26FailedStartPassStopsTheWriter(t *testing.T) {
+	h := newHeldRun(t, 3000)
+	h.launchCancelable(context.Background())
+	release := holdReader(t, h.rig)
+	defer release()
+	wantRule(t, h.run(), writerName, ruleWALHeld)
+	h.log = nil
+	h.w.beforePragma = func(s string) error {
+		if s == passiveSQL {
+			h.log = append(h.log, "pass")
+			return errors.New("refused")
+		}
+		return nil
+	}
+	wantRule(t, h.run(), writerName, ruleDatabase)
+	wantRule(t, h.w.Err(), writerName, ruleDatabase)
+	if h.w.Healthy() || !slices.Equal(h.log, []string{"pass"}) {
+		t.Fatalf("healthy %v, steps %v; want false and one pass with no chunk", h.w.Healthy(), h.log)
+	}
+}
+
+// T-U-26: a failed set of wal_autocheckpoint to 0 ends the run with the held
+// state false, also after a held end. The error stops the writer.
+func TestTU26FailedSetToZeroClearsTheHeldState(t *testing.T) {
+	h := newHeldRun(t, 3000)
+	h.launchCancelable(context.Background())
+	release := holdReader(t, h.rig)
+	defer release()
+	wantRule(t, h.run(), writerName, ruleWALHeld)
+	if !h.w.heldEnd {
+		t.Fatal("held state false after a held end, want true")
+	}
+	h.log = nil
+	h.w.beforePragma = func(s string) error {
+		if s == "PRAGMA wal_autocheckpoint=0" {
+			return errors.New("refused")
+		}
+		return nil
+	}
+	wantRule(t, h.run(), writerName, ruleDatabase)
+	if h.w.heldEnd || h.w.Healthy() || len(h.log) != 0 {
+		t.Fatalf("held state %v, healthy %v, steps %v; want false, false and none", h.w.heldEnd, h.w.Healthy(), h.log)
 	}
 }
 

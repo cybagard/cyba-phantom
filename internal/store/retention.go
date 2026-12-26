@@ -270,11 +270,6 @@ func (w *Writer) setInRun(on bool) {
 // and false for each other end. A new writer starts with false.
 func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*event.Event, rq retentionRequest, steps []retentionStep) (_ []*event.Event, err error) {
 	w.setInRun(true)
-	if err := w.setAutoCheckpoint(autoCheckpointOff); err != nil {
-		w.setInRun(false)
-		w.stopUnlessHeld(err)
-		return batch, err
-	}
 	prevHeld, heldEnd := w.heldEnd, false
 	defer func() {
 		w.heldEnd = heldEnd
@@ -286,6 +281,10 @@ func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*
 			}
 		}
 	}()
+	if err := w.setAutoCheckpoint(autoCheckpointOff); err != nil {
+		w.stopUnlessHeld(err)
+		return batch, err
+	}
 	if err := w.resetFrames(); err != nil {
 		w.stopUnlessHeld(err)
 		return batch, err
@@ -538,8 +537,9 @@ func (w *Writer) walCheckpoint(ctx context.Context, conn *sql.Conn, stmt string)
 // frame count restarts. It tells if a reader holds frames and the WAL is above
 // walHeldBound. A reader holds frames when the pass moved fewer frames than the
 // WAL has. A busy result means that another connection holds the checkpoint
-// lock. SQLite then gives -1 for both counts, so no reader holds frames. Only
-// when a reader holds frames does it read the page size. A failed statement is
+// lock. SQLite then gives -1 for both counts, so the pass cannot tell if a
+// reader holds frames. It then tells that no reader holds frames. Only when a
+// reader holds frames does it read the page size. A failed statement is
 // a database error. A failed read of the page size is one too.
 func (w *Writer) passiveCheckpoint() (held bool, err error) {
 	ctx := context.Background()
