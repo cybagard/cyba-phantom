@@ -345,9 +345,9 @@ func (w *Writer) writeSnapshot() error {
 }
 
 // holdKey handles the error of a failed key write. The full-disk error in a
-// pause is no stop. Then the key is due at the boot clock bc, with the jump of
-// the write (see keyDue). Only the start of a due state logs the Warn line and
-// keeps the jump. Any other error stops the writer.
+// pause is no stop. Then the key is due, and keyTry becomes bc, the boot clock
+// of this try. Only the start of a due state keeps jump (see keyDue) and logs
+// the Warn line. Any other error stops the writer.
 func (w *Writer) holdKey(err error, bc time.Duration, jump *sensortime.JumpResult) {
 	if !w.held(err) {
 		w.stop(err)

@@ -51,7 +51,7 @@ const (
 // The writer stops for one of five causes (see Run):
 //   - an append error.
 //   - a database error. One case is no stop: a full disk in a pause. It is
-//     no stop for a checkpoint row, a retention run or a Snapshot key write.
+//     no stop for a checkpoint row, a retention run or a key write.
 //   - a record error: the kind, the event hash or the record bytes of an event
 //     cannot be made.
 //   - a failed start check.

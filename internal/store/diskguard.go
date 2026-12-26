@@ -214,12 +214,13 @@ func fsUse(blocks, bfree, bavail, files, ffree uint64) float64 {
 // While paused, the writer writes no event row and calls no appender. It
 // drops the events of both lanes with a count. The pause is not a stop.
 // Healthy and Err do not change, and no stop marker is made. A retention run
-// still runs. A checkpoint row, a retention run and a Snapshot key write can
-// meet a full disk in a pause. That error is no stop. So can the key write
-// after a clock check. A request (a checkpoint row or a retention run) gets the
-// error "store: writer database is full". A key write has no request. It does
-// not stop the writer. It logs one Warn line when a due state starts. The
-// writer stays healthy. The caller calls
+// still runs. In a pause, a full disk is no stop for four writes. These are a
+// checkpoint row, a retention run, a Snapshot key write and the key write
+// after a clock check. A request (a checkpoint row or a retention run) gets
+// the error "store: writer database is full". The key write of a run ends the
+// run with that error. The hourly, the shutdown and the clock check key writes
+// have no request. A failed key write logs one Warn line when a due state
+// starts. The writer stays healthy. The caller calls
 // SetDiskGuard one time, before Run. It calls it before SetMaxBytes. If not,
 // SetMaxBytes does not check the directory of the database name. Then a guard
 // for another directory starts no pause run. One line shows it at the first

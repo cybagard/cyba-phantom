@@ -764,9 +764,9 @@ func TestTI16_RunAndShutdownKeyWriteWhileAGraceJumpWaitsWriteItsRow(t *testing.T
 }
 
 // T-I-16 on a real small file system. The writer pauses at ENOSPC. The key
-// write of a grace jump fails with no stop. The writer calls no Check and
-// tries the write once for each minute of boot clock. After the space is free,
-// the write commits with the clock_jump row. Set PHANTOM_DISKFULL to a
+// write of a grace jump fails with no stop. 30 s later, the writer has called
+// no Check. After the space is free, the next retry commits the write with the
+// clock_jump row. Set PHANTOM_DISKFULL to a
 // directory on a tmpfs of at most 256 MiB.
 func TestTI16_FullFileSystemGraceJumpKeyWriteDoesNotStopThePausedWriter(t *testing.T) {
 	state := smallFS(t)
