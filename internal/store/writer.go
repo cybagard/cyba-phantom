@@ -62,9 +62,10 @@ const (
 //
 // With a disk guard (SetDiskGuard) the writer can also pause. A pause is not a
 // stop (see Paused). In a pause, SQLite can answer SQLITE_FULL. The writer
-// then gives the error "database is full", with no driver text. A checkpoint
-// row or a retention run ends with that error and the writer stays healthy.
-// Out of a pause, the same error is a stop.
+// then gives the error "store: writer database is full", with no driver text.
+// A request (a checkpoint row or a retention run) gets this error. The hourly
+// and the shutdown key writes have no request. They log and do not stop. The
+// writer stays healthy. Out of a pause, the same error is a stop.
 //
 // After StartClock, the writer also keeps the meta key sensor_time (ADR-043,
 // T-U-30). It writes the key at each hour of boot clock. It also writes it at
@@ -268,7 +269,8 @@ func NewWriterWithDayKey(db *sql.DB, q *event.Queue, bodyPrefix bool, log *slog.
 //
 // Each of these stops the writer:
 //   - an append error.
-//   - a database error.
+//   - a database error. In a disk pause, "database is full" is not a stop
+//     (see SetDiskGuard).
 //   - a record error: the kind, the event hash or the record bytes of an event
 //     cannot be made.
 //   - a failed start check.

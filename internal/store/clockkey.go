@@ -173,9 +173,11 @@ func (w *Writer) writeKey(st sensortime.State, jump *sensortime.JumpResult) (err
 	}
 	defer tx.Rollback() // no effect after COMMIT
 	var ev, ses int64
-	if tx.QueryRowContext(ctx, maxEventSQL).Scan(&ev) != nil ||
-		tx.QueryRowContext(ctx, maxSessionSQL).Scan(&ses) != nil {
-		return fail(writerName, ruleDatabase)
+	if err := tx.QueryRowContext(ctx, maxEventSQL).Scan(&ev); err != nil {
+		return dbFail(err)
+	}
+	if err := tx.QueryRowContext(ctx, maxSessionSQL).Scan(&ses); err != nil {
+		return dbFail(err)
 	}
 	if ev == math.MaxInt64 || ses == math.MaxInt64 {
 		return fail(clockName, ruleStoredClock)

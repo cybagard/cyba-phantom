@@ -140,8 +140,8 @@ func TestTI16_ClassifierMapsOnlyFull(t *testing.T) {
 }
 
 // T-I-16: in a pause, a checkpoint row request that meets a full disk gets the
-// full-disk error. The writer stays healthy and makes no stop marker. After the
-// limit is raised, the next request works.
+// full-disk error. The writer stays healthy and makes no stop marker. The test
+// raises the limit. Then the next request works.
 func TestTI16_PausedRowRequestIsNoStopOnFull(t *testing.T) {
 	r := newRig(t, 8)
 	h := newFullHook(t)
@@ -192,9 +192,9 @@ func TestTI16_RowRequestStopsOutOfAPauseAndOnOtherErrors(t *testing.T) {
 }
 
 // T-I-16: in a pause, a retention run that meets a full disk ends early with
-// the full-disk error. The writer stays healthy and makes no stop marker. After
-// the limit is raised, the next run works. Out of a pause, the error stops the
-// writer.
+// the full-disk error. The writer stays healthy and makes no stop marker. The
+// test raises the limit. Then the next run works. Out of a pause, the error
+// stops the writer.
 func TestTI16_PausedRunIsNoStopOnFull(t *testing.T) {
 	r := retentionRig(t, 10, deleteRange(seedTS, math.MaxInt64))
 	h := newFullHook(t)
@@ -259,13 +259,7 @@ func fullClock(t *testing.T) (*rig, *fakeSrc, *fullHook, *lockedBuf) {
 func TestTI16_FullSnapshotKeyWriteHoldsTheClock(t *testing.T) {
 	r, f, h, buf := fullClock(t)
 	r.start()
-	// The writer reads a tick only after it has served the one before. So the
-	// third tick shows that the writer has served the second one.
-	serve := func(at time.Duration) {
-		f.at(at)
-		r.twoTicks()
-		r.fire()
-	}
+	serve := func(at time.Duration) { r.serveAt(f, at) }
 	h.on.Store(true)
 	serve(time.Hour) // the hourly key write fails
 	if h.n.Load() != 1 || !r.w.Healthy() || strings.Count(buf.String(), dueLine) != 1 {
@@ -322,6 +316,78 @@ func TestTI16_FullSnapshotKeyWriteStopsOutOfAPause(t *testing.T) {
 	f.at(time.Hour)
 	r.twoTicks()
 	waitUntil(t, "the stop", func() bool { return !r.w.Healthy() })
+}
+
+// T-I-16: in a pause, the key write at shutdown that meets a full disk is no
+// stop. It has no request, so it only logs. Run returns nil, and the writer
+// stays healthy with no stop marker.
+func TestTI16_FullShutdownKeyWriteIsNoStopInAPause(t *testing.T) {
+	r, _, h, buf := fullClock(t)
+	h.on.Store(true)
+	stop := r.start()
+	r.q.Close()
+	if err := stop(); err != nil {
+		t.Fatalf("Run gave %v", err)
+	}
+	if h.n.Load() == 0 || !r.w.Healthy() || r.w.Err() != nil {
+		t.Fatalf("%d failed commits, healthy %v, err %v", h.n.Load(), r.w.Healthy(), r.w.Err())
+	}
+	if n := strings.Count(buf.String(), dueLine); n != 1 {
+		t.Fatalf("%d due lines, log %q", n, buf.String())
+	}
+	r.noMarker()
+}
+
+// T-I-16: a run with more than one chunk reads the frame count between two
+// chunks. In a pause, a full-disk error of that read ends the run with that
+// error. The writer stays healthy and makes no stop marker.
+func TestTI16_FullAtThePassCheckBetweenChunksIsNoStopInAPause(t *testing.T) {
+	r := retentionRig(t, 1500, deleteRange(seedTS, math.MaxInt64))
+	full := realFull(t)
+	var checks atomic.Int64
+	r.w.frameCheck = func(int) error {
+		checks.Add(1)
+		return full
+	}
+	r.w.paused.Store(true)
+	r.start()
+	if err := r.askRun(); !isFull(err) {
+		t.Fatalf("run gave %v", err)
+	}
+	if checks.Load() != 1 || !r.w.Healthy() || r.w.Err() != nil {
+		t.Fatalf("%d checks, healthy %v, err %v", checks.Load(), r.w.Healthy(), r.w.Err())
+	}
+	r.noMarker()
+}
+
+// serveAt sets the boot clock to at and sends three ticks. The writer reads a
+// tick only after it has served the one before. So the third tick shows that
+// the writer has served the second one.
+func (r *rig) serveAt(f *fakeSrc, at time.Duration) {
+	r.t.Helper()
+	f.at(at)
+	r.twoTicks()
+	r.fire()
+}
+
+// T-I-16: after a failed Snapshot key write, a step of exactly 60 s of boot
+// clock does the retry. A step of 59 s does not.
+func TestTI16_FullSnapshotKeyRetryComesAtExactlyOneMinute(t *testing.T) {
+	r, f, h, _ := fullClock(t)
+	h.on.Store(true)
+	r.start()
+	r.serveAt(f, time.Hour) // the hourly key write fails
+	if h.n.Load() != 1 {
+		t.Fatalf("%d tries; want 1", h.n.Load())
+	}
+	r.serveAt(f, time.Hour+59*time.Second)
+	if h.n.Load() != 1 {
+		t.Fatalf("%d tries after 59 s; want 1", h.n.Load())
+	}
+	r.serveAt(f, time.Hour+checkEvery)
+	if h.n.Load() != 2 || !r.w.Healthy() {
+		t.Fatalf("%d tries after 60 s, healthy %v; want 2", h.n.Load(), r.w.Healthy())
+	}
 }
 
 // fullFS fills the small file system to ENOSPC with the file name. It writes
@@ -417,7 +483,7 @@ func TestTI16_FullFileSystemRowAndRunDoNotStopThePausedWriter(t *testing.T) {
 
 // T-I-16: a check starts a cap run with the default run function. The run
 // meets a full disk in a pause and ends early. The writer stays healthy and
-// makes no stop marker. After the limit is raised, the next cap run works.
+// makes no stop marker. The test raises the limit. Then the next cap run works.
 func TestTI16_CapRunOfACheckIsNoStopOnFullInAPause(t *testing.T) {
 	r := newRig(t, 8)
 	capDatasetAt(t, r, rollTDel)
@@ -453,7 +519,7 @@ func TestTI16_CapRunOfACheckIsNoStopOnFullInAPause(t *testing.T) {
 
 // T-I-16: a pause run meets a full disk. It ends early, and the writer stays
 // healthy. The pause is not marked done, so the next check starts a pause run
-// again. After the limit is raised, that run works and marks the pause done.
+// again. The test raises the limit. Then that run works and marks it done.
 func TestTI16_PauseRunIsNoStopOnFullAndStartsAgain(t *testing.T) {
 	p := newPauseTrig(t, 1<<40)
 	r, s := p.r, p.s
