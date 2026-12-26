@@ -114,10 +114,12 @@ var (
 // uses the writer hold, as the writer serves no event during it. A chunk that
 // runs several steps counts for the last of them. So a step with 0 chunks ran
 // inside the chunk of a later step. The database is below TMPDIR.
+//
+// PHANTOM_RETENTION_MIX=flood makes one new session row and one mint row for
+// each request row (T-P-15). The child then prints the header lines, the
+// mean chunk time of each step, and one ret-flood line. See
+// BenchmarkRetentionFlood. The default mix is the one above.
 func BenchmarkRetention(b *testing.B) {
-	if _, err := os.Stat("/proc/self/status"); err != nil {
-		b.Skip("no /proc/self/status: the benchmark reads RSS from it")
-	}
 	n := 20_000
 	if s := os.Getenv("PHANTOM_RETENTION_ROWS"); s != "" {
 		v, err := strconv.Atoi(s)
@@ -125,6 +127,14 @@ func BenchmarkRetention(b *testing.B) {
 			b.Fatalf("PHANTOM_RETENTION_ROWS %q: want a number of at least %d", s, chunkRows)
 		}
 		n = v
+	}
+	runRetention(b, n)
+}
+
+// runRetention makes the database of n event rows and runs the child on it.
+func runRetention(b *testing.B, n int) {
+	if _, err := os.Stat("/proc/self/status"); err != nil {
+		b.Skip("no /proc/self/status: the benchmark reads RSS from it")
 	}
 	state := retentionState(b, n)
 	size := fileSize(filepath.Join(state, "events.db")) + fileSize(filepath.Join(state, "events.db-wal"))
@@ -167,42 +177,55 @@ func retentionState(b *testing.B, n int) string {
 	db := openState(b, state)
 	defer db.Close()
 	check(b, Migrate(db, "origin"))
+	populate(b, db, n, retentionMix() == mixFlood)
+	return finishState(b, db, state, n)
+}
+
+// populate fills the tables for n event rows. With flood, each request row has
+// one new session row and one mint row (T-P-15). Else it makes the T-P-13 mix.
+func populate(b testing.TB, db *sql.DB, n int, flood bool) {
 	span := int64(120 * 24 * time.Hour / time.Millisecond)
 	base := time.Now().UnixMilli() - span
-	epoch := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
-	const rec = "WITH RECURSIVE c(i) AS (SELECT ? UNION ALL SELECT i+1 FROM c WHERE i < ?) "
-	// fill runs insert for the rows 0 to total-1 in batches of 100 000. The
-	// rows are spread over the span. The query gets the batch and inc.
 	fill := func(total int, insert string, extra func(inc int64) []any) {
-		inc := max(1, span/int64(total))
-		for off := 0; off < total; off += 100_000 {
-			args := []any{off, off + min(100_000, total-off) - 1}
-			mustExec(b, db, rec+insert, append(args, extra(inc)...)...)
-		}
+		fillRows(b, db, span, total, insert, extra)
+	}
+	sid := "CASE WHEN i % 10 = 0 THEN NULL ELSE " + rollSID("i/8") + " END"
+	if flood {
+		sid = "CASE WHEN i % 10 = 0 OR i % 50 = 7 THEN NULL ELSE " + rollSID("i") + " END"
 	}
 	fill(n, "INSERT INTO event (ts, kind, session_id, vhost, path, body_prefix, detail, hash, leaf_index) SELECT ? + i*?, "+
 		"CASE WHEN i % 20 = 0 THEN 'refused' WHEN i % 20 = 10 THEN 'beacon' WHEN i % 50 = 7 THEN 'callback' ELSE 'request' END, "+
-		"CASE WHEN i % 10 = 0 THEN NULL ELSE "+rollSID("i/8")+" END, 'www.example.com', '/a/' || hex(randomblob(12)), "+
+		sid+", 'www.example.com', '/a/' || hex(randomblob(12)), "+
 		"CASE WHEN i % 10 = 0 THEN NULL ELSE zeroblob(100) END, CASE WHEN i % 10 = 0 THEN NULL ELSE '{}' END, "+
 		// A callback row has a zero hash and the leaf index i/50. The log
 		// gets one zero leaf for each. So the start check of the writer
 		// finds the largest leaf index in the log.
 		"CASE WHEN i % 50 = 7 THEN zeroblob(32) END, CASE WHEN i % 50 = 7 THEN i / 50 END FROM c",
 		func(inc int64) []any { return []any{base, inc} })
-	fill(n/8+1, "INSERT INTO session (id, first_seen, last_seen, ip, ip_hmac, ja4, h2_fp, ua, hdr_order_hash, family, band) SELECT "+rollSID("i")+
-		", ? + i*?, ? + i*?, printf('10.%d.%d.%d', i/65536 % 256, i/256 % 256, i % 256), hex(randomblob(32)), hex(randomblob(18)), hex(randomblob(20)), hex(randomblob(60)), hex(randomblob(8)), 'fam', "+
-		"CASE i % 4 WHEN 0 THEN 'human' WHEN 1 THEN 'crawler' WHEN 2 THEN 'agent-likely' ELSE 'agent-confirmed' END FROM c",
-		func(inc int64) []any { return []any{base, inc, base, inc} })
+	sessions, mints := n/8+1, n/16+1
+	if flood {
+		sessions = floodSessions(n)
+		mints = sessions
+		fill(n, floodSessionSQL+" WHERE i % 20 NOT IN (0, 10) AND i % 50 != 7", floodSessionArgs(base))
+	} else {
+		fill(sessions, "INSERT INTO session (id, first_seen, last_seen, ip, ip_hmac, ja4, h2_fp, ua, hdr_order_hash, family, band) SELECT "+rollSID("i")+
+			", ? + i*?, ? + i*?, printf('10.%d.%d.%d', i/65536 % 256, i/256 % 256, i % 256), hex(randomblob(32)), hex(randomblob(18)), hex(randomblob(20)), hex(randomblob(60)), hex(randomblob(8)), 'fam', "+bands+" FROM c",
+			func(inc int64) []any { return []any{base, inc, base, inc} })
+	}
 	fill(n/16+1, "INSERT INTO token (token_id, session_id, trap_id, issued_at, first_cb_at) SELECT "+rollSID("i")+", "+rollSID("i+1")+", 't', ?, ? + i*? FROM c",
 		func(inc int64) []any { return []any{base, base, inc} })
-	fill(n/16+1, `INSERT INTO mint SELECT substr(x'000102', 1 + i % 3, 1), ((? + i*?) / 1000 - ?) / 600 % ?, i, 10, 's', ? + i*? FROM c`,
-		func(inc int64) []any { return []any{base, inc, epoch, event.MintUnitLimit, base, inc} })
+	fill(mints, mintSQL, mintArgs(base))
 	fill(n/16+1, "INSERT INTO ip_counter SELECT strftime('%Y-%m-%d', (? + i*?) / 1000, 'unixepoch'), hex(randomblob(16)), 1, 0 FROM c",
 		func(inc int64) []any { return []any{base, inc} })
 	// A clock_jump row with an empty range holds no row, so the jump delete
 	// removes it. The other steps ignore it.
 	fill(n/1000+1, "INSERT INTO clock_jump (event_from, event_to, session_from, session_to, j, at) SELECT 2, 1, 2, 1, 5, 5 FROM c",
 		func(int64) []any { return nil })
+}
+
+// finishState checkpoints the database and fills the log with one leaf for each
+// callback row. It returns the state directory.
+func finishState(b *testing.B, db *sql.DB, state string, n int) string {
 	mustExec(b, db, checkpointSQL)
 	root, err := os.OpenRoot(state)
 	check(b, err)
@@ -222,7 +245,8 @@ func retentionState(b *testing.B, n int) string {
 // ones.
 type loadStats struct {
 	body, hold         [14]time.Duration
-	bodyFill           [14]event.Bytes // the queue at the longest body
+	bodySum            [14]time.Duration // the sum of the chunk bodies
+	bodyFill           [14]event.Bytes   // the queue at the longest body
 	over100b, over250b [14]int
 	over100h, over250h [14]int
 	chunks             [14]int
@@ -243,6 +267,38 @@ func raise(a *atomic.Int64, v int64) {
 	}
 }
 
+// startLoad offers startedOfferRate events each second to q. A tick can be
+// late, so each tick offers all that are due. It notes the queue and disk
+// peaks in st. The result stops the load and returns the events offered.
+func startLoad(q *event.Queue, st *loadStats, dir string) (stop func() int64) {
+	stopLoad := make(chan struct{})
+	loadDone := make(chan int64)
+	go func() {
+		tick, start, sent := time.NewTicker(2*time.Millisecond), time.Now(), int64(0)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stopLoad:
+				loadDone <- sent
+				return
+			case <-tick.C:
+				for ; sent < int64(time.Since(start).Seconds()*startedOfferRate); sent++ {
+					if e, err := event.NewEvent(time.Now, event.Input{Kind: event.KindRequest, Vhost: "www.example.com", Method: "GET", Path: "/p"}); err == nil {
+						q.Enqueue(e)
+					}
+				}
+				f := q.Bytes()
+				raise(&st.maxFill, f.Bulk+f.Evidence)
+				raise(&st.maxDisk, childDisk(dir))
+			}
+		}
+	}()
+	return func() int64 {
+		close(stopLoad)
+		return <-loadDone
+	}
+}
+
 // BenchmarkRetentionChild is the child process of BenchmarkRetention. Without
 // its environment variables, it skips.
 func BenchmarkRetentionChild(b *testing.B) {
@@ -252,6 +308,10 @@ func BenchmarkRetentionChild(b *testing.B) {
 	}
 	capBytes, err := strconv.ParseInt(os.Getenv(loadChildCap), 10, 64)
 	check(b, err)
+	flood := retentionMix() == mixFlood
+	if flood {
+		printHeader()
+	}
 	root, err := os.OpenRoot(dir)
 	check(b, err)
 	defer root.Close()
@@ -259,6 +319,10 @@ func BenchmarkRetentionChild(b *testing.B) {
 	db, err := Open(root, "events.db", Options{})
 	check(b, err)
 	defer db.Close()
+	var sessions, events int64
+	if flood {
+		check(b, db.QueryRow("SELECT (SELECT count(*) FROM session), (SELECT max(id) FROM event)").Scan(&sessions, &events))
+	}
 	q, err := event.NewQueue(loadQueueDepth, event.NewCounters())
 	check(b, err)
 	lg, err := tlog.OpenLog(root, "tlog")
@@ -294,30 +358,7 @@ func BenchmarkRetentionChild(b *testing.B) {
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan struct{})
 	go func() { w.Run(ctx); close(runDone) }()
-	stopLoad := make(chan struct{})
-	loadDone := make(chan int64)
-	go func() {
-		// The load offers startedOfferRate events each second. A tick can
-		// be late, so each tick offers all that are due.
-		tick, start, sent := time.NewTicker(2*time.Millisecond), time.Now(), int64(0)
-		defer tick.Stop()
-		for {
-			select {
-			case <-stopLoad:
-				loadDone <- sent
-				return
-			case <-tick.C:
-				for ; sent < int64(time.Since(start).Seconds()*startedOfferRate); sent++ {
-					if e, err := event.NewEvent(time.Now, event.Input{Kind: event.KindRequest, Vhost: "www.example.com", Method: "GET", Path: "/p"}); err == nil {
-						q.Enqueue(e)
-					}
-				}
-				f := q.Bytes()
-				raise(&st.maxFill, f.Bulk+f.Evidence)
-				raise(&st.maxDisk, childDisk(dir))
-			}
-		}
-	}()
+	stopLoad := startLoad(q, &st, dir)
 
 	runStart := time.Now()
 	s.runOnce(context.Background())
@@ -325,8 +366,7 @@ func BenchmarkRetentionChild(b *testing.B) {
 	tr.finish()
 	total := time.Since(runStart)
 	raise(&st.maxDisk, childDisk(dir))
-	close(stopLoad)
-	offered := <-loadDone
+	offered := stopLoad()
 	q.Close()
 	cancel()
 	<-runDone
@@ -394,12 +434,18 @@ func BenchmarkRetentionChild(b *testing.B) {
 	verdict(fmt.Sprintf("extra disk %.1f MiB below the 90 %% line %.1f MiB", float64(extra)/mib, float64(line)/mib), extra < line)
 	verdict(fmt.Sprintf("p99.9 of writer holds %.1f ms <= 250 ms", ms(tr.holds.p999())), tr.holds.p999() <= 250*time.Millisecond)
 	verdict(fmt.Sprintf("p99.9 of passes %.1f ms <= 250 ms", ms(tr.passes.p999())), tr.passes.p999() <= 250*time.Millisecond)
-	fmt.Println(longestRule(gateOn, "writer hold", hold))
-	fmt.Println(longestRule(gateOn, "pass", tr.longPass))
+	if flood {
+		bad := tr.over250[holdStatement] + tr.over250[holdPass]
+		fmt.Println(floodLongestRule(gateOn, "writer hold", hold, bad))
+		fmt.Println(floodLongestRule(gateOn, "pass", tr.longPass, bad))
+	} else {
+		fmt.Println(longestRule(gateOn, "writer hold", hold))
+		fmt.Println(longestRule(gateOn, "pass", tr.longPass))
+	}
 	verdict(fmt.Sprintf("dropped events %d == 0", droppedTotal), droppedTotal == 0)
 	var idle []string
 	for i, name := range loadSteps {
-		if st.rows[i] == 0 {
+		if st.rows[i] == 0 && !(flood && slices.Contains(floodUnfed, name)) {
 			idle = append(idle, name)
 		}
 	}
@@ -410,6 +456,9 @@ func BenchmarkRetentionChild(b *testing.B) {
 	verdict(rule, len(idle) == 0)
 	fmt.Printf("ret-summary rss=%d extra=%d hold=%.3f body=%.3f pass=%.3f hold-p999=%.3f pass-p999=%.3f dropped=%d\n",
 		rss, extra, ms(hold), ms(body), ms(tr.longPass), ms(tr.holds.p999()), ms(tr.passes.p999()), droppedTotal)
+	if flood {
+		printFlood(&st, tr, floodRun{sessions: sessions, events: events, startDisk: startDisk, total: total, rss: rss, extra: extra, dropped: int64(droppedTotal), queueCap: queueCap(q)})
+	}
 }
 
 // fsyncP99Line is the fsync time over which the host gate is on.
@@ -467,6 +516,7 @@ func fsyncProbe(b *testing.B, root *os.Root) fsyncStat {
 // addBody notes the chunk body of the step.
 func (s *loadStats) addBody(step int, took time.Duration, fill event.Bytes) {
 	s.chunks[step]++
+	s.bodySum[step] += took
 	if took > s.body[step] {
 		s.body[step], s.bodyFill[step] = took, fill
 	}
@@ -572,7 +622,9 @@ type holdTrace struct {
 	longTruncate  time.Duration
 	lastCommit    time.Duration // the COMMIT time of the last batch
 	stalls        [numKinds]int // the 0-page COMMITs over 250 ms
-	passPages     func(int64)   // a test sets it; nil in the benchmark
+	over250       [numHoldKinds]int
+	batchMoved    bool        // a batch COMMIT of the hold moved a page
+	passPages     func(int64) // a test sets it; nil in the benchmark
 }
 
 // The kinds of writer work that copy pages. A COMMIT of a run copies none.
@@ -711,6 +763,7 @@ func (t *holdTrace) resolve(now time.Time) {
 	t.pend.open = false
 	pages := walPages(p.mark, next)
 	t.pages[p.kind].add(pages)
+	t.batchMoved = t.batchMoved || (p.kind == kindBatch && pages > 0)
 	if pages > 0 {
 		fmt.Printf("ret-commit-pages kind=%s step=%s pages=%d wal-bytes=%d\n", kindNames[p.kind], loadSteps[p.step], pages, next.bytes)
 	}
@@ -750,6 +803,7 @@ func (t *holdTrace) endPass(now time.Time) {
 	t.longPass = max(t.longPass, took)
 	if took > 250*time.Millisecond {
 		t.st.passOver250++
+		t.over250[holdPass]++
 	}
 	if took > 100*time.Millisecond {
 		fmt.Printf("ret-pass-long step=%s pages=%d took=%.1fms\n", loadSteps[t.hstep], pages, ms(took))
@@ -823,7 +877,7 @@ func (t *holdTrace) beforeCommit(*sql.Tx) error {
 		t.closeHold(t.begin, t.at)
 	}
 	t.open, t.start, t.startMark, t.hstep, t.body = true, t.begin, t.at, t.step, body
-	t.commit, t.batch, t.batchCom, t.commitAt = 0, 0, 0, now
+	t.commit, t.batch, t.batchCom, t.commitAt, t.batchMoved = 0, 0, 0, now, false
 	t.commitWAL = t.readWAL()
 	t.pend = commitMark{open: true, kind: kindChunk, step: t.step, mark: t.commitWAL}
 	return nil
@@ -862,6 +916,10 @@ func (t *holdTrace) closeHold(end time.Time, em loadMark) {
 	t.holds.add(hold)
 	if hold <= 100*time.Millisecond {
 		return
+	}
+	if hold > 250*time.Millisecond {
+		moved := walPages(t.commitWAL, t.next) > 0
+		t.over250[classifyHold(false, t.body, t.commit, t.batchCom, hold-t.body-t.commit-t.batchCom, moved, t.batchMoved)]++
 	}
 	delta := func(a, b int64) int64 {
 		if a < 0 || b < 0 {
