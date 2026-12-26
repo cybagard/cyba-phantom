@@ -64,7 +64,8 @@ const (
 // stop (see Paused). In a pause, SQLite can answer SQLITE_FULL. The writer
 // then gives the error "store: writer database is full", with no driver text.
 // A request (a checkpoint row or a retention run) gets this error. The hourly
-// and the shutdown key writes have no request. They log and do not stop. The
+// and the shutdown key writes have no request. They do not stop the writer. A
+// key write logs one Warn line only when a due state starts (see below). The
 // writer stays healthy. Out of a pause, the same error is a stop.
 //
 // After StartClock, the writer also keeps the meta key sensor_time (ADR-043,
@@ -72,12 +73,14 @@ const (
 // each retention run before its first chunk and at a clean stop. A clock move
 // that needs it also gives a write. A jump, its clock_jump row and the key are
 // one transaction. A failed key write is a database error: the writer stops.
-// The one exception is a Snapshot key write with a full disk, in a pause. It
-// is no stop. The key stays due. Then the writer calls no Check until a
-// Snapshot key write commits. It tries again at most one time for each minute
-// of boot clock. It logs one Warn line when the key becomes due. A failed key
-// write after a Check with Write is always a stop. The key write also runs in
-// a disk pause. A writer with no clock writes no key.
+// The one exception is a key write with a full disk, in a pause. It is no stop.
+// This holds for a Snapshot key write and for the key write after a Check with
+// Write. The key stays due, and the writer keeps the Jump of that Check. Then
+// the writer calls no Check until a key write commits. It tries again at most
+// one time for each minute of boot clock. It logs one Warn line when the key
+// becomes due. While a grace jump waits, each key write holds its clock_jump
+// row. This holds for the write of a run, of a batch and of a shutdown. The key
+// write also runs in a disk pause. A writer with no clock writes no key.
 //
 // Healthy, Err, Paused, DiskCheckErrors and Stats are safe to call from any
 // goroutine.
@@ -195,11 +198,16 @@ type Writer struct {
 	// beforeMove runs at the start of each moveEnds call. A test sets it; nil
 	// in production.
 	beforeMove func()
-	// keyDue is true after a Snapshot key write failed with a full disk in a
-	// pause. It stays true until a key write commits. keyTry is the boot clock
-	// of the last failed try. Both are for the writer goroutine.
-	keyDue bool
-	keyTry time.Duration
+	// keyDue is true after a key write failed with a full disk in a pause. The
+	// write was a Snapshot key write or the key write after a Check with Write.
+	// It stays true until a key write commits. keyTry is the boot clock of the
+	// last failed try. keyJump is the Jump of that Check, or nil. While the
+	// clock keeps a grace jump that waits, each key write carries keyJump. Then
+	// its transaction holds the clock_jump row. keyStored clears keyDue and
+	// keyJump. All three are for the writer goroutine.
+	keyDue  bool
+	keyTry  time.Duration
+	keyJump *sensortime.JumpResult
 }
 
 // NewWriter returns a writer for db, taking events from q and putting evidence
@@ -269,8 +277,8 @@ func NewWriterWithDayKey(db *sql.DB, q *event.Queue, bodyPrefix bool, log *slog.
 //
 // Each of these stops the writer:
 //   - an append error.
-//   - a database error. In a disk pause, "database is full" is not a stop
-//     (see SetDiskGuard).
+//   - a database error. In a disk pause, the error "store: writer database is
+//     full" is not a stop (see SetDiskGuard).
 //   - a record error: the kind, the event hash or the record bytes of an event
 //     cannot be made.
 //   - a failed start check.
@@ -804,6 +812,9 @@ func (w *Writer) transact(ctx context.Context, conn *sql.Conn, batch []*event.Ev
 		w.nextEvent, w.nextSession = nextEv, nextSes
 	}
 	if moved {
+		if isGrace(w.keyJump) {
+			w.graceAt = max(w.graceAt, ck.Jump.At)
+		}
 		w.keyStored(ck)
 	}
 	// A rolled-back batch counts no duplicate and no unlinked callback.

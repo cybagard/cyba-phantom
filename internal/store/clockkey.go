@@ -184,12 +184,8 @@ func (w *Writer) writeKey(st sensortime.State, jump *sensortime.JumpResult) (err
 	}
 	st.NextEvent = max(w.floorEvent, w.nextEvent, st.NextEvent, ev+1)
 	st.NextSession = max(w.floorSession, w.nextSession, st.NextSession, ses+1)
-	if jump != nil && jump.Kind == sensortime.KindGrace {
-		j := st.Jump
-		if _, err := tx.ExecContext(ctx, insertJumpSQL, j.ID, j.FirstEvent,
-			st.NextEvent-1, j.FirstSession, st.NextSession-1, j.Size, j.At); err != nil {
-			return dbFail(err)
-		}
+	if err := insertGrace(ctx, tx, st, jump); err != nil {
+		return err
 	}
 	v, err := st.Encode()
 	if err != nil {
@@ -208,22 +204,43 @@ func (w *Writer) writeKey(st sensortime.State, jump *sensortime.JumpResult) (err
 	if err != nil {
 		return dbFail(err)
 	}
-	if jump != nil && jump.Kind == sensortime.KindGrace {
+	if isGrace(jump) {
 		w.graceAt = max(w.graceAt, st.Jump.At)
 	}
 	w.keyStored(st)
 	return nil
 }
 
+// isGrace tells if j is a grace jump. A grace jump has a clock_jump row.
+func isGrace(j *sensortime.JumpResult) bool {
+	return j != nil && j.Kind == sensortime.KindGrace
+}
+
+// insertGrace inserts the clock_jump row of jump in tx. It reads the jump from
+// st. A nil jump and a jump of another kind add no row. The row ends are the
+// rowids before the floor of st. Every commit that publishes a grace jump must
+// hold its row (ADR-043).
+func insertGrace(ctx context.Context, tx *sql.Tx, st sensortime.State, jump *sensortime.JumpResult) error {
+	if !isGrace(jump) {
+		return nil
+	}
+	j := st.Jump
+	if _, err := tx.ExecContext(ctx, insertJumpSQL, j.ID, j.FirstEvent,
+		st.NextEvent-1, j.FirstSession, st.NextSession-1, j.Size, j.At); err != nil {
+		return dbFail(err)
+	}
+	return nil
+}
+
 // keyStored sets the state in memory. Call it only after a COMMIT that stored
 // the key of st. The floor is not below the values in memory. After a grace
-// jump, a new row must not get a rowid in the range of the jump. Then it calls
-// Committed.
+// jump, a new row must not get a rowid in the range of the jump. It ends the
+// due state and forgets the kept jump (see keyDue). Then it calls Committed.
 func (w *Writer) keyStored(st sensortime.State) {
 	w.floorEvent, w.floorSession = st.NextEvent, st.NextSession
 	w.nextEvent, w.nextSession = st.NextEvent, st.NextSession
 	w.lastKey = st.BootClock
-	w.keyDue = false
+	w.keyDue, w.keyJump = false, nil
 	w.clk.Committed()
 }
 
@@ -231,8 +248,10 @@ func (w *Writer) keyStored(st sensortime.State) {
 // (ADR-043). The state is the Snapshot of the clock. The rowid floor is the
 // largest of three values. The first is the floor that the writer wrote last.
 // The second is the floor of the Snapshot. The third is the next rowid of event
-// and of session after the batch. The caller calls keyStored after the COMMIT.
-// Between moveKey and keyStored, the writer calls no Check.
+// and of session after the batch. While a grace jump waits for its key write
+// (see keyDue), the Snapshot holds that jump. Then the transaction also holds
+// its clock_jump row, as writeKey does. The caller calls keyStored after the
+// COMMIT. Between moveKey and keyStored, the writer calls no Check.
 func (w *Writer) moveKey(ctx context.Context, tx *sql.Tx, nextEv, nextSes int64) (sensortime.State, error) {
 	st, err := w.clk.Snapshot()
 	if err != nil {
@@ -240,6 +259,9 @@ func (w *Writer) moveKey(ctx context.Context, tx *sql.Tx, nextEv, nextSes int64)
 	}
 	st.NextEvent = max(w.floorEvent, st.NextEvent, nextEv)
 	st.NextSession = max(w.floorSession, st.NextSession, nextSes)
+	if err := insertGrace(ctx, tx, st, w.keyJump); err != nil {
+		return st, fail(writerName, ruleDatabase)
+	}
 	v, err := st.Encode()
 	if err != nil {
 		return st, fail(clockName, ruleClock)
@@ -302,39 +324,51 @@ func (w *Writer) moveEnds(ctx context.Context, tx *sql.Tx, firstEv, lastEv, firs
 // writeSnapshot writes the key of the state that Snapshot gives. A writer with
 // no clock writes nothing. An error stops the writer and is returned. One
 // error is no stop: the full-disk error in a pause. Then the key is due (see
-// keyDue). The first such failure logs one fixed Warn line. A key write that
-// commits ends the due state.
+// keyDue). The first such failure of a due state logs one fixed Warn line. A
+// key write that commits ends the due state. While a jump waits for its key
+// write, the write carries the kept jump (see keyDue). So a grace jump gets its
+// clock_jump row in the same transaction, also in a run and at shutdown.
 func (w *Writer) writeSnapshot() error {
 	if w.clk == nil {
 		return nil
 	}
 	st, err := w.clk.Snapshot()
 	if err == nil {
-		err = w.writeKey(st, nil)
+		err = w.writeKey(st, w.keyJump)
 	} else {
 		err = fail(clockName, ruleClock)
 	}
-	switch {
-	case err == nil:
-	case w.held(err):
-		w.keyTry = st.BootClock
-		if !w.keyDue {
-			w.keyDue = true
-			w.log.Warn("store writer: the sensor time key is due and the disk is full")
-		}
-	default:
-		w.stop(err)
+	if err != nil {
+		w.holdKey(err, st.BootClock, w.keyJump)
 	}
 	return err
+}
+
+// holdKey handles the error of a failed key write. The full-disk error in a
+// pause is no stop. Then the key is due at the boot clock bc, with the jump of
+// the write (see keyDue). Only the start of a due state logs the Warn line and
+// keeps the jump. Any other error stops the writer.
+func (w *Writer) holdKey(err error, bc time.Duration, jump *sensortime.JumpResult) {
+	if !w.held(err) {
+		w.stop(err)
+		return
+	}
+	w.keyTry = bc
+	if !w.keyDue {
+		w.keyDue, w.keyJump = true, jump
+		w.log.Warn("store writer: the sensor time key is due and the disk is full")
+	}
 }
 
 // serveClock is for a tick of the flush. It runs in a pause too. It calls
 // Check at most one time for each minute of boot clock. It writes the key when
 // Check says so. Else it writes the key when 1 h of boot clock has passed
 // since the last key write. A stopped writer does nothing. An error stops the
-// writer. While a key write is due (see writeSnapshot), it calls no Check. It
-// then tries the Snapshot key write again, at most one time for each minute of
-// boot clock. The key write after a Check with Write is always a stop on error.
+// writer, with one exception. The exception is the full-disk error in a pause.
+// It holds for a Snapshot key write and for the key write after a Check with
+// Write. Then the key is due and the writer keeps the jump of that Check. While
+// a key write is due (see keyDue), it calls no Check. It then tries the key
+// write again, at most one time for each minute of boot clock.
 func (w *Writer) serveClock() {
 	if w.clk == nil || !w.Healthy() {
 		return
@@ -359,7 +393,7 @@ func (w *Writer) serveClock() {
 		}
 		if res.Write {
 			if err := w.writeKey(res.State, res.Jump); err != nil {
-				w.stop(err)
+				w.holdKey(err, bc, res.Jump)
 			}
 			return
 		}
