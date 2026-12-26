@@ -13,6 +13,7 @@ import (
 	"github.com/cybagard/cyba-phantom/internal/sensortime"
 	"github.com/cybagard/cyba-phantom/internal/session"
 	"github.com/cybagard/cyba-phantom/internal/tlog"
+	"modernc.org/sqlite"
 )
 
 const (
@@ -28,8 +29,12 @@ const (
 	maxBatch   = 500
 	flushEvery = 250 * time.Millisecond
 
+	// sqliteFull is the primary result code SQLITE_FULL.
+	sqliteFull = 13
+
 	writerName   = "writer"
 	ruleDatabase = "database write failed"
+	ruleFull     = "database is full"
 	ruleAppend   = "log append failed"
 	ruleRecord   = "evidence record cannot be made"
 	ruleFork     = "checkpoint fork signal"
@@ -45,7 +50,8 @@ const (
 //
 // The writer stops for one of five causes (see Run):
 //   - an append error.
-//   - a database error.
+//   - a database error. One case is no stop: a full disk in a pause. It is
+//     no stop for a checkpoint row, a retention run or a Snapshot key write.
 //   - a record error: the kind, the event hash or the record bytes of an event
 //     cannot be made.
 //   - a failed start check.
@@ -55,15 +61,23 @@ const (
 // checkpoint row is. An error of a retention chunk is a database error.
 //
 // With a disk guard (SetDiskGuard) the writer can also pause. A pause is not a
-// stop (see Paused).
+// stop (see Paused). In a pause, SQLite can answer SQLITE_FULL. The writer
+// then gives the error "store: writer database is full", with no driver text.
+// A request (a checkpoint row or a retention run) gets this error. The hourly
+// and the shutdown key writes have no request. They log and do not stop. The
+// writer stays healthy. Out of a pause, the same error is a stop.
 //
 // After StartClock, the writer also keeps the meta key sensor_time (ADR-043,
 // T-U-30). It writes the key at each hour of boot clock. It also writes it at
 // each retention run before its first chunk and at a clean stop. A clock move
 // that needs it also gives a write. A jump, its clock_jump row and the key are
 // one transaction. A failed key write is a database error: the writer stops.
-// The key write also runs in a disk pause. A writer with no clock writes no
-// key.
+// The one exception is a Snapshot key write with a full disk, in a pause. It
+// is no stop. The key stays due. Then the writer calls no Check until a
+// Snapshot key write commits. It tries again at most one time for each minute
+// of boot clock. It logs one Warn line when the key becomes due. A failed key
+// write after a Check with Write is always a stop. The key write also runs in
+// a disk pause. A writer with no clock writes no key.
 //
 // Healthy, Err, Paused, DiskCheckErrors and Stats are safe to call from any
 // goroutine.
@@ -181,6 +195,11 @@ type Writer struct {
 	// beforeMove runs at the start of each moveEnds call. A test sets it; nil
 	// in production.
 	beforeMove func()
+	// keyDue is true after a Snapshot key write failed with a full disk in a
+	// pause. It stays true until a key write commits. keyTry is the boot clock
+	// of the last failed try. Both are for the writer goroutine.
+	keyDue bool
+	keyTry time.Duration
 }
 
 // NewWriter returns a writer for db, taking events from q and putting evidence
@@ -250,7 +269,8 @@ func NewWriterWithDayKey(db *sql.DB, q *event.Queue, bodyPrefix bool, log *slog.
 //
 // Each of these stops the writer:
 //   - an append error.
-//   - a database error.
+//   - a database error. In a disk pause, "database is full" is not a stop
+//     (see SetDiskGuard).
 //   - a record error: the kind, the event hash or the record bytes of an event
 //     cannot be made.
 //   - a failed start check.
@@ -395,7 +415,8 @@ func (w *Writer) serveWaiting(tick <-chan time.Time, batch []*event.Event) []*ev
 // appender. Thus a writer that has not stopped keeps no count in memory after
 // shutdown. Then it writes the sensor time key, when the writer has not stopped
 // (see writeSnapshot). A stopped writer writes nothing: this holds for the key
-// too.
+// too. In a pause, a key write that fails with a full disk is no stop. The
+// shutdown then ends with the key not written.
 func (w *Writer) shutdown(batch []*event.Event) {
 	w.flush(batch)
 	for rest := w.q.Drain(); len(rest) > 0; {
@@ -860,13 +881,43 @@ type rowRequest struct {
 // serveRow answers a request of the checkpoint sink. storeRow returns a
 // database error, a fork signal or a clock error. Each such error stops the
 // writer, as the other stop causes do, before the reply goes to the sink. The
-// reply is the same error.
+// reply is the same error. One error is no stop: the full-disk error in a
+// pause. The writer then stays healthy and replies with that error.
 func (w *Writer) serveRow(rq rowRequest) {
 	err := w.storeRow(rq)
 	if err != nil {
-		w.stop(err)
+		w.stopUnlessHeld(err)
 	}
 	rq.reply <- err
+}
+
+// dbFail is the database error for a driver error. A driver error with the
+// primary code SQLITE_FULL gives the fixed rule ruleFull. Any other error gives
+// ruleDatabase. The result holds no driver text and no path.
+func dbFail(err error) error {
+	var se *sqlite.Error
+	if errors.As(err, &se) && se.Code()&0xff == sqliteFull {
+		return fail(writerName, ruleFull)
+	}
+	return fail(writerName, ruleDatabase)
+}
+
+// isFull tells if err is the full-disk error of dbFail.
+func isFull(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Name == writerName && e.Rule == ruleFull
+}
+
+// held tells if err is the full-disk error while the writer is in a disk pause.
+// Such an error is not a stop.
+func (w *Writer) held(err error) bool { return w.paused.Load() && isFull(err) }
+
+// stopUnlessHeld stops the writer on err, except for an error that held tells
+// is not a stop.
+func (w *Writer) stopUnlessHeld(err error) {
+	if !w.held(err) {
+		w.stop(err)
+	}
 }
 
 // storeRow stores the row in its own transaction, with synchronous=FULL set
@@ -877,20 +928,20 @@ func (w *Writer) storeRow(rq rowRequest) (err error) {
 	ctx := context.Background()
 	conn, err := w.db.Conn(ctx)
 	if err != nil {
-		return fail(writerName, ruleDatabase)
+		return dbFail(err)
 	}
 	defer conn.Close()
 	if err := w.pragma(ctx, conn, "PRAGMA synchronous=FULL"); err != nil {
-		return fail(writerName, ruleDatabase)
+		return dbFail(err)
 	}
 	defer func() {
 		if e := w.pragma(ctx, conn, "PRAGMA synchronous=NORMAL"); e != nil && err == nil {
-			err = fail(writerName, ruleDatabase)
+			err = dbFail(e)
 		}
 	}()
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
-		return fail(writerName, ruleDatabase)
+		return dbFail(err)
 	}
 	defer tx.Rollback() // no effect after COMMIT
 	var have string
@@ -901,7 +952,7 @@ func (w *Writer) storeRow(rq rowRequest) (err error) {
 		}
 		return nil
 	case !errors.Is(err, sql.ErrNoRows):
-		return fail(writerName, ruleDatabase)
+		return dbFail(err)
 	}
 	at, err := w.stored()
 	if err != nil {
@@ -909,7 +960,7 @@ func (w *Writer) storeRow(rq rowRequest) (err error) {
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO checkpoint (tree_size, root_hash, signed_note, created_at) VALUES (?, ?, ?, ?)",
 		rq.size, rq.root[:], string(rq.msg), at.UnixMilli()); err != nil {
-		return fail(writerName, ruleDatabase)
+		return dbFail(err)
 	}
 	err = nil
 	if w.beforeRowCommit != nil {
@@ -919,7 +970,7 @@ func (w *Writer) storeRow(rq rowRequest) (err error) {
 		err = tx.Commit()
 	}
 	if err != nil {
-		return fail(writerName, ruleDatabase)
+		return dbFail(err)
 	}
 	return nil
 }
