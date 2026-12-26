@@ -724,8 +724,8 @@ func TestTI16_BatchCommitWhileAGraceJumpWaitsWritesItsRow(t *testing.T) {
 	if n := count(t, r.db, "SELECT count(*) FROM clock_jump WHERE id = 2 AND at = "+fmt.Sprint(st.Jump.At)); n != 1 {
 		t.Fatalf("%d rows for the second jump", n)
 	}
-	// The batch key published jump 2. A later row moves the end of row 2 if
-	// its time is at or after jump 1 and before jump 2.
+	// The batch key published jump 2. A later row moves the end of row 2.
+	// Its time is at or after jump 1 and before jump 2.
 	r.writeOK(evAt(t, event.KindRequest, st.Jump.At-1))
 	if n := count(t, r.db, "SELECT count(*) FROM clock_jump WHERE id = 2 AND event_to = (SELECT max(id) FROM event)"); n != 1 {
 		t.Fatalf("%d rows for the second jump with its end at the last event; ends %s", n, ends(t, r.db))
