@@ -625,6 +625,28 @@ func TestTI16_FullKeyWriteAfterACheckHoldsTheClock(t *testing.T) {
 	}
 }
 
+// T-I-16: after the commit of a pending grace jump, the kept jump is gone. A
+// later Snapshot key write, the hourly one, commits with no second row for the
+// jump. The writer stays healthy.
+func TestTI16_KeyWriteAfterTheCommitOfAPendingGraceJumpHoldsNoJump(t *testing.T) {
+	r, f, h, _ := fullClock(t)
+	h.on.Store(true)
+	r.start()
+	f.skew.Store((3 * time.Hour).Milliseconds())
+	r.serveAt(f, 2*time.Minute) // the Check; its key write fails
+	h.on.Store(false)
+	bc := 2*time.Minute + 2*checkEvery + time.Second
+	r.serveAt(f, bc) // the retry commits the jump
+	if jumpCount(t, r.db) != 1 || r.key().Jump.ID != 1 {
+		t.Fatalf("%d rows, key %+v after the retry", jumpCount(t, r.db), r.key())
+	}
+	later := bc + time.Hour
+	r.serveAt(f, later) // the hourly key write
+	if !r.w.Healthy() || r.w.Err() != nil || jumpCount(t, r.db) != 1 || r.key().BootClock != later {
+		t.Fatalf("healthy %v, err %v, %d rows, key at %v; want a commit at %v with one row", r.w.Healthy(), r.w.Err(), jumpCount(t, r.db), r.key().BootClock, later)
+	}
+}
+
 // T-I-16: the key write after a Check with Write stops the writer out of a
 // pause. It does the same in a pause for an error that is not the full-disk
 // error. This holds for the first write and for each retry.
@@ -701,6 +723,12 @@ func TestTI16_BatchCommitWhileAGraceJumpWaitsWritesItsRow(t *testing.T) {
 	}
 	if n := count(t, r.db, "SELECT count(*) FROM clock_jump WHERE id = 2 AND at = "+fmt.Sprint(st.Jump.At)); n != 1 {
 		t.Fatalf("%d rows for the second jump", n)
+	}
+	// The batch key published jump 2, so a later row with a time at or after
+	// the `at` of jump 1 and before the `at` of jump 2 moves the end of row 2.
+	r.writeOK(evAt(t, event.KindRequest, st.Jump.At-1))
+	if n := count(t, r.db, "SELECT count(*) FROM clock_jump WHERE id = 2 AND event_to = (SELECT max(id) FROM event)"); n != 1 {
+		t.Fatalf("%d rows for the second jump with its end at the last event; ends %s", n, ends(t, r.db))
 	}
 }
 
