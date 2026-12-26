@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -1669,4 +1670,325 @@ func TestTI16_DecoyServesWhilePaused(t *testing.T) {
 	}
 	until(t, "the row of the request", func() bool { return rows() == before+1 })
 	s.stop(t)
+}
+
+// lockDir makes an empty state directory with mode 0700 and opens a root on it.
+func lockDir(t *testing.T) (*os.Root, string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	return root, dir
+}
+
+// listing gives the name, mode and size of each entry of dir.
+func listing(t *testing.T, dir string) string {
+	t.Helper()
+	es, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, e := range es {
+		fi, err := e.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.WriteString(e.Name() + " " + fi.Mode().String() + " " + strconv.FormatInt(fi.Size(), 10) + "\n")
+	}
+	return b.String()
+}
+
+// settleGC runs the collector three times and waits for the finalizers and
+// cleanups that it queued. Then an unreachable file has closed.
+func settleGC(t *testing.T) {
+	t.Helper()
+	for range 3 {
+		fin, clean := make(chan struct{}), make(chan struct{})
+		func() {
+			a, b := new([64]byte), new([64]byte)
+			runtime.SetFinalizer(a, func(*[64]byte) { close(fin) })
+			runtime.AddCleanup(b, func(struct{}) { close(clean) }, struct{}{})
+		}()
+		runtime.GC()
+		for _, c := range []chan struct{}{fin, clean} {
+			select {
+			case <-c:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the collector did not run a finalizer")
+			}
+		}
+	}
+}
+
+// tryLock calls lockStore. It fails the test when the call does not return,
+// which is the case for a lock call that waits.
+func tryLock(t *testing.T, root *os.Root, release func()) (*os.File, error) {
+	t.Helper()
+	type res struct {
+		f   *os.File
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() { f, err := lockStore(root); ch <- res{f, err} }()
+	select {
+	case r := <-ch:
+		return r.f, r.err
+	case <-time.After(10 * time.Second):
+		release() // the held lock goes, so the call can end
+		t.Fatal("lockStore waits for the lock")
+		return nil, nil
+	}
+}
+
+// T-U-30: the helper takes a free lock, and gives the sensor runs error while
+// another holder has it. The lock is free again after the holder closes.
+func TestTU30_LockStore(t *testing.T) {
+	root, dir := lockDir(t)
+	f1, err := lockStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(filepath.Join(dir, lockName))
+	if err != nil || fi.Mode() != 0o600 {
+		t.Errorf("new lock file: %v, %v; want mode 0600", fi, err)
+	}
+	f2, err := tryLock(t, root, func() { f1.Close() })
+	if f2 != nil || !errors.Is(err, errSensorRuns) {
+		t.Fatalf("second lock = %v, %v; want %v", f2, err, errSensorRuns)
+	}
+	if err := f1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f3, err := lockStore(root)
+	if err != nil {
+		t.Fatalf("lock after the holder closed: %v", err)
+	}
+	f3.Close()
+}
+
+// T-U-30: the lock stays held while the part lives, also after the collector
+// ran. The file is in a field, so the collector does not close it.
+func TestTU30_LockSurvivesCollector(t *testing.T) {
+	p := testParams(t, "events.db")
+	s, _ := launch(t, p, realDeps)
+	settleGC(t)
+	root, err := os.OpenRoot(p.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if f, err := tryLock(t, root, func() {}); f != nil || !errors.Is(err, errSensorRuns) {
+		t.Errorf("lock after the collector = %v, %v; want %v", f, err, errSensorRuns)
+	}
+	runtime.KeepAlive(s)
+}
+
+// T-U-30: the lock call uses a non-blocking exclusive lock, and repeats after
+// EINTR. Another error is an error, and the file closes.
+func TestTU30_LockCall(t *testing.T) {
+	root, _ := lockDir(t)
+	orig := flockFn
+	t.Cleanup(func() { flockFn = orig })
+	calls := 0
+	flockFn = func(fd, how int) error {
+		calls++
+		if how != syscall.LOCK_EX|syscall.LOCK_NB {
+			t.Errorf("lock mode %d, want LOCK_EX|LOCK_NB", how)
+		}
+		if calls < 3 {
+			return syscall.EINTR
+		}
+		return orig(fd, how)
+	}
+	f, err := lockStore(root)
+	if err != nil || calls != 3 {
+		t.Fatalf("lockStore = %v after %d calls; want success after 3", err, calls)
+	}
+	f.Close()
+	flockFn = func(int, int) error { return syscall.EBADF }
+	f, err = lockStore(root)
+	if f != nil || !errors.Is(err, syscall.EBADF) || errors.Is(err, errSensorRuns) {
+		t.Errorf("other lock error = %v, %v", f, err)
+	}
+}
+
+// T-U-30: a lock file that fails the rule is refused with an error that is
+// not the sensor runs error. A closed root gives an error too.
+func TestTU30_LockFileRefused(t *testing.T) {
+	write := func(t *testing.T, p string, mode os.FileMode) {
+		t.Helper()
+		if err := os.WriteFile(p, nil, mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil { // the umask does not apply
+			t.Fatal(err)
+		}
+	}
+	rows := []struct {
+		name string
+		prep func(t *testing.T, dir string)
+	}{
+		{"symlink", func(t *testing.T, dir string) {
+			write(t, filepath.Join(dir, "other"), 0o600)
+			if err := os.Symlink("other", filepath.Join(dir, lockName)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"directory", func(t *testing.T, dir string) {
+			if err := os.Mkdir(filepath.Join(dir, lockName), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"mode 0644", func(t *testing.T, dir string) {
+			write(t, filepath.Join(dir, lockName), 0o644)
+		}},
+		{"mode 0604", func(t *testing.T, dir string) {
+			write(t, filepath.Join(dir, lockName), 0o604)
+		}},
+		{"second link", func(t *testing.T, dir string) {
+			p := filepath.Join(dir, lockName)
+			write(t, p, 0o600)
+			if err := os.Link(p, filepath.Join(dir, "link")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			root, dir := lockDir(t)
+			r.prep(t, dir)
+			f, err := lockStore(root)
+			if f != nil || err == nil || errors.Is(err, errSensorRuns) {
+				t.Errorf("lockStore = %v, %v; want a refusal that is not %v", f, err, errSensorRuns)
+			}
+		})
+	}
+	root, _ := lockDir(t)
+	root.Close()
+	if f, err := lockStore(root); f != nil || err == nil || errors.Is(err, errSensorRuns) {
+		t.Errorf("closed root: lockStore = %v, %v", f, err)
+	}
+}
+
+// T-U-30: a second start, while the lock is held, gives the fixed line. It
+// opens no log and no store, and it changes nothing in the state directory.
+func TestTU30_SecondStartRefused(t *testing.T) {
+	p := testParams(t, "events.db")
+	root, err := os.OpenRoot(p.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	holder, err := lockStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	before := listing(t, p.Root)
+	var o opens
+	s, _ := launch(t, p, o.deps())
+	if got := s.refusal(); got != "phantom: sensor runs" {
+		t.Errorf("refusal = %q, want the sensor runs line", got)
+	}
+	if o != (opens{}) || s.log != nil || s.db != nil || s.writer != nil || s.Healthy() {
+		t.Errorf("opens %+v, log %v, db %v; want nothing opened", o, s.log, s.db)
+	}
+	s.Stop()
+	if after := listing(t, p.Root); after != before {
+		t.Errorf("state directory changed:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+	if _, err := os.Lstat(filepath.Join(p.Root, "writer.stop")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("writer.stop: %v; want no file", err)
+	}
+}
+
+// T-U-30: with a first sensor started, a second start refuses and opens
+// nothing. After the first Stop, a new start works.
+func TestTU30_SecondStartAfterFirst(t *testing.T) {
+	p := testParams(t, "events.db")
+	first, _ := launch(t, p, realDeps)
+	if first.refusal() != "" || !first.Healthy() {
+		t.Fatalf("first start: refusal %q, healthy %v", first.refusal(), first.Healthy())
+	}
+	var o opens
+	second, _ := launch(t, p, o.deps())
+	if got := second.refusal(); got != "phantom: sensor runs" || o != (opens{}) {
+		t.Errorf("second start: refusal %q, opens %+v", got, o)
+	}
+	second.Stop()
+	first.Stop()
+	third, _ := launch(t, p, realDeps)
+	if third.refusal() != "" || !third.Healthy() {
+		t.Errorf("start after Stop: refusal %q, healthy %v", third.refusal(), third.Healthy())
+	}
+}
+
+// T-U-30: a lock file that fails the rule refuses the start. The fixed line
+// is not the sensor runs line. No log or store opens.
+func TestTU30_StartRefusesBadLockFile(t *testing.T) {
+	p := testParams(t, "events.db")
+	lock := filepath.Join(p.Root, lockName)
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lock, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var o opens
+	s, _ := launch(t, p, o.deps())
+	if got := s.refusal(); got != "phantom: store lock does not open" || o != (opens{}) {
+		t.Errorf("refusal %q, opens %+v", got, o)
+	}
+}
+
+// T-S-11: --check refuses store.lock and a path in it, also in another case.
+// This holds for store.path, tlog.dir, acme.cache_dir and bundle.path. The
+// text names the key. A name that starts like store.lock loads.
+func TestTS11_CheckStoreLock(t *testing.T) {
+	const s = "/var/lib/phantom/"
+	file := writeFile(t, validBody(t))
+	type key struct{ key, env, suffix string }
+	keys := []key{
+		{"store.path", "PHANTOM_STORE_PATH", ""},
+		{"tlog.dir", "PHANTOM_TLOG_DIR", ""},
+		{"acme.cache_dir", "PHANTOM_ACME_CACHE_DIR", ""},
+		// The directory of the bundle file is the path.
+		{"bundle.path", "PHANTOM_BUNDLE_PATH", "/x.cbnd"},
+	}
+	check := func(k key, v string) (int, string, error) {
+		env := []string{"CKPT_TOKEN=" + strings.Repeat("t", 32), k.env + "=" + v}
+		var so, se strings.Builder
+		code := run([]string{"--check", file}, env, &so, &se)
+		_, err := config.Load(file, env)
+		return code, se.String(), err
+	}
+	for _, k := range keys {
+		for _, c := range []struct{ name, path string }{
+			{"store.lock", s + "store.lock"},
+			{"in store.lock", s + "store.lock/a"},
+			{"in other case", s + "STORE.LOCK/a"},
+			{"itself in other case", s + "Store.Lock"},
+		} {
+			t.Run(k.key+" "+c.name, func(t *testing.T) {
+				code, se, loadErr := check(k, c.path+k.suffix)
+				want := k.key + " at " + k.env + ": "
+				if code != 1 || loadErr == nil || !strings.Contains(se, want) ||
+					!strings.Contains(se, "store.lock") || se != loadErr.Error()+"\n" {
+					t.Errorf("exit %d, stderr %q, load error %v; want key %q", code, se, loadErr, want)
+				}
+			})
+		}
+		t.Run(k.key+" name that starts like store.lock", func(t *testing.T) {
+			if code, se, err := check(k, s+"store.lock2"+k.suffix); code != 0 || err != nil {
+				t.Errorf("exit %d, stderr %q, load error %v; want a load", code, se, err)
+			}
+		})
+	}
 }
