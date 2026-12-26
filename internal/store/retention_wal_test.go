@@ -1,11 +1,13 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -945,5 +947,118 @@ func TestTU26ChunkHoldDoesNotHoldThePass(t *testing.T) {
 	tr.finish()
 	if tr.passes.n != 3 || tr.passes.max < 300*time.Millisecond || tr.holds.max >= 300*time.Millisecond {
 		t.Fatalf("%d passes, longest pass %v, longest chunk hold %v (want 3, at least 300 ms, below 300 ms)", tr.passes.n, tr.passes.max, tr.holds.max)
+	}
+}
+
+// T-U-26: the byte count of a WAL has the 32-byte WAL header. Each frame adds a
+// 24-byte header and one page. A WAL at the bound is not above it. One byte
+// more is above it.
+func TestTU26WALBoundCountsHeadersAndIsAboveOnly(t *testing.T) {
+	cases := []struct {
+		name         string
+		frames, page int64
+		want         bool
+	}{
+		{"exactly the bound", 1, walHeldBound - 56, false},
+		{"one byte above", 1, walHeldBound - 55, true},
+		{"4 KiB pages, last frame below", 16288, 4096, false},
+		{"4 KiB pages, first frame above", 16289, 4096, true},
+	}
+	for _, c := range cases {
+		if got := walOverBound(c.frames, c.page); got != c.want {
+			t.Errorf("%s: %d frames of %d bytes: %v, want %v", c.name, c.frames, c.page, got, c.want)
+		}
+	}
+}
+
+// T-U-26: the bound of a held reader is the journal_size_limit of the open.
+func TestTU26WALBoundEqualsJournalSizeLimit(t *testing.T) {
+	r := newRig(t, 4)
+	var got int64
+	if err := r.db.QueryRow("PRAGMA journal_size_limit").Scan(&got); err != nil || got != walHeldBound || walHeldBound != 64<<20 {
+		t.Fatalf("journal_size_limit %d (%v), bound %d; want both 67108864", got, err, int64(walHeldBound))
+	}
+}
+
+// holdReader starts a read transaction on a second connection. The snapshot
+// stays until the returned function ends it.
+func holdReader(t *testing.T, r *rig) (release func()) {
+	t.Helper()
+	ctx := context.Background()
+	db := mustOpen(t, r.root, "events.db")
+	c, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if _, err := c.ExecContext(ctx, "BEGIN DEFERRED"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.QueryRowContext(ctx, "SELECT count(*) FROM event").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if _, err := c.ExecContext(ctx, "COMMIT"); err != nil {
+			t.Error(err)
+		}
+		c.Close()
+		db.Close()
+	}
+}
+
+// T-U-26: a pass that leaves frames to a held reader, with the WAL above
+// 64 MiB, ends the run. The end adds 1 to the early-end count and writes the
+// run event. It writes one fixed line with no value, and not the generic line.
+// It sets no lock. After the reader ends, the next run moves the frames, so the
+// WAL has only the run event. With no reader, or with a WAL below the bound,
+// the run goes on.
+func TestTU26HeldReaderEndsTheRunAboveTheWALBound(t *testing.T) {
+	cases := []struct {
+		name   string
+		reader bool
+		kib    int
+		ends   bool
+	}{
+		{"reader, WAL above the bound", true, 66 << 10, true},
+		{"no reader, WAL above the bound", false, 66 << 10, false},
+		{"reader, WAL below the bound", true, frameKiB, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			step := heavy(deleteRange(seedTS, math.MaxInt64), c.kib)
+			r := retentionRig(t, 2000, step)
+			var buf bytes.Buffer
+			s, _ := fakeSchedule(t, r, time.UTC, time.Date(2026, 6, 10, 10, 0, 0, 0, time.UTC), slog.New(slog.NewTextHandler(&buf, nil)))
+			r.launchCancelable(context.Background())
+			release := func() {}
+			if c.reader {
+				release = holdReader(t, r)
+			}
+			exec := func() error {
+				ctx, cancel := context.WithTimeout(context.Background(), hangBound)
+				defer cancel()
+				return s.exec(ctx, &retentionRun{}, []retentionStep{step})
+			}
+			err := exec()
+			if !c.ends {
+				release()
+				if err != nil || s.EarlyEnds() != 0 || buf.Len() != 0 || r.events() != 1 {
+					t.Fatalf("run %v, %d early ends, log %q, %d events; want nil, 0, none, 1 (the run event)", err, s.EarlyEnds(), buf.String(), r.events())
+				}
+				return
+			}
+			wantRule(t, err, writerName, ruleWALHeld)
+			if s.EarlyEnds() != 1 || strings.Count(buf.String(), "\n") != 1 || !strings.Contains(buf.String(), `msg="retention run ended early: a reader holds the WAL"`) || s.capLocked() || r.events() != 1001 {
+				t.Fatalf("%d early ends, log %q, lock %v, %d events; want 1, one held-reader line, no lock, 1001 (1000 rows and the run event)",
+					s.EarlyEnds(), buf.String(), s.capLocked(), r.events())
+			}
+			release()
+			if err := exec(); err != nil || s.EarlyEnds() != 1 || strings.Count(buf.String(), "\n") != 1 || r.events() != 1 {
+				t.Fatalf("next run %v, %d early ends, log %q, %d events; want nil, 1, one line, 1 (the run event; the step deleted the first one)", err, s.EarlyEnds(), buf.String(), r.events())
+			}
+			if fi, err := os.Stat(filepath.Join(r.state, "events.db-wal")); err != nil || fi.Size() > 1<<20 {
+				t.Fatalf("WAL after the next run: %v (%v), want at most 1 MiB (the run event only)", fi, err)
+			}
+		})
 	}
 }

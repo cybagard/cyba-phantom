@@ -90,6 +90,11 @@ var (
 // retention checkpoint sets it again after its run.
 const busyTimeout = "5000"
 
+// walHeldBound is the WAL size in bytes at which a busy retention pass ends the
+// run: 64 MiB. It is the value of journal_size_limit in pragmas, and a test
+// fails when the two differ.
+const walHeldBound = 64 << 20
+
 // pragmas are the 03 pragmas, with secure_delete(ON) at the end (SEC-39). Each
 // is in the connection string, so SQLite applies it to each new connection.
 var pragmas = []string{

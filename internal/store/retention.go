@@ -40,7 +40,23 @@ const (
 	passFrames = 1000
 
 	ruleRetention = "retention run ended early"
+	ruleWALHeld   = "retention run ended early: a reader holds the WAL above its bound"
+
+	// A WAL frame is its 24-byte header and one page. The WAL has a 32-byte
+	// header (sqlite.org/fileformat2.html).
+	walHeaderBytes, frameHeaderBytes = 32, 24
 )
+
+// walBytes is the size of a WAL with frames frames of pageSize bytes.
+func walBytes(frames, pageSize int64) int64 {
+	return walHeaderBytes + frames*(frameHeaderBytes+pageSize)
+}
+
+// walOverBound tells if the WAL is above walHeldBound. A WAL at the bound is
+// not above it.
+func walOverBound(frames, pageSize int64) bool {
+	return walBytes(frames, pageSize) > walHeldBound
+}
 
 // A retentionStep runs its statements in the transaction of a chunk. It changes
 // at most limit rows. It returns a count that is an upper bound of the rows
@@ -290,8 +306,9 @@ func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*
 		}
 		batch = w.betweenChunks(tick, batch)
 		due, err := w.passDue()
+		held := false
 		if err == nil && due {
-			err = w.passiveCheckpoint()
+			held, err = w.passiveCheckpoint()
 		}
 		if err != nil {
 			w.stop(err)
@@ -299,6 +316,9 @@ func (w *Writer) runChunks(ctx context.Context, tick <-chan time.Time, batch []*
 		}
 		if due {
 			batch = w.betweenChunks(tick, batch)
+		}
+		if held {
+			return batch, w.endRun(rq.run, fail(writerName, ruleWALHeld))
 		}
 		if ended() {
 			return batch, w.endRun(rq.run, fail(writerName, ruleRetention))
@@ -464,7 +484,7 @@ func (w *Writer) truncateWAL(count bool) (err error) {
 			err = fail(writerName, ruleDatabase)
 		}
 	}()
-	busy, err := w.walCheckpoint(ctx, conn, checkpointSQL)
+	busy, _, _, err := w.walCheckpoint(ctx, conn, checkpointSQL)
 	if err != nil {
 		return err
 	}
@@ -475,36 +495,49 @@ func (w *Writer) truncateWAL(count bool) (err error) {
 }
 
 // walCheckpoint runs one checkpoint statement on conn. It calls beforePragma
-// first. It tells if the result was busy. A failed statement is a database
+// first. It tells if the result was busy. It also gives the frames in the WAL
+// and the frames that the statement moved. A failed statement is a database
 // error.
-func (w *Writer) walCheckpoint(ctx context.Context, conn *sql.Conn, stmt string) (busy bool, err error) {
+func (w *Writer) walCheckpoint(ctx context.Context, conn *sql.Conn, stmt string) (busy bool, frames, moved int64, err error) {
 	if w.beforePragma != nil {
 		if err := w.beforePragma(stmt); err != nil {
-			return false, fail(writerName, ruleDatabase)
+			return false, 0, 0, fail(writerName, ruleDatabase)
 		}
 	}
-	var b, logFrames, moved int
-	if err := conn.QueryRowContext(ctx, stmt).Scan(&b, &logFrames, &moved); err != nil {
-		return false, fail(writerName, ruleDatabase)
+	var b int
+	if err := conn.QueryRowContext(ctx, stmt).Scan(&b, &frames, &moved); err != nil {
+		return false, 0, 0, fail(writerName, ruleDatabase)
 	}
-	return b == 1, nil
+	return b == 1, frames, moved, nil
 }
 
 // passiveCheckpoint is the pass between two chunks: one PASSIVE checkpoint on
 // the pool connection. It has no deadline and no busy_timeout change. A busy
 // result is not an error and is not in the busy count. After the pass, the
-// frame count restarts. A failed statement is a database error.
-func (w *Writer) passiveCheckpoint() error {
+// frame count restarts. It tells if a reader holds frames and the WAL is above
+// walHeldBound. A reader holds frames when the result is busy, or when the pass
+// moved fewer frames than the WAL has. Only then does it read the page size. A
+// failed statement is a database error. A failed read of the page size is one
+// too.
+func (w *Writer) passiveCheckpoint() (held bool, err error) {
 	ctx := context.Background()
 	conn, err := w.db.Conn(ctx)
 	if err != nil {
-		return fail(writerName, ruleDatabase)
+		return false, fail(writerName, ruleDatabase)
 	}
 	defer conn.Close()
-	if _, err := w.walCheckpoint(ctx, conn, passiveSQL); err != nil {
-		return err
+	busy, frames, moved, err := w.walCheckpoint(ctx, conn, passiveSQL)
+	if err != nil {
+		return false, err
 	}
-	return w.restartFrames(conn)
+	if busy || moved < frames {
+		var page int64
+		if err := conn.QueryRowContext(ctx, "PRAGMA page_size").Scan(&page); err != nil {
+			return false, fail(writerName, ruleDatabase)
+		}
+		held = walOverBound(frames, page)
+	}
+	return held, w.restartFrames(conn)
 }
 
 // newConn tells if the pool opened a connection since the last restart of the
