@@ -445,7 +445,7 @@ func BenchmarkRetentionChild(b *testing.B) {
 	verdict(fmt.Sprintf("dropped events %d == 0", droppedTotal), droppedTotal == 0)
 	var idle []string
 	for i, name := range loadSteps {
-		if st.rows[i] == 0 && !(flood && slices.Contains(floodUnfed, name)) {
+		if st.rows[i] == 0 {
 			idle = append(idle, name)
 		}
 	}
@@ -457,7 +457,7 @@ func BenchmarkRetentionChild(b *testing.B) {
 	fmt.Printf("ret-summary rss=%d extra=%d hold=%.3f body=%.3f pass=%.3f hold-p999=%.3f pass-p999=%.3f dropped=%d\n",
 		rss, extra, ms(hold), ms(body), ms(tr.longPass), ms(tr.holds.p999()), ms(tr.passes.p999()), droppedTotal)
 	if flood {
-		printFlood(&st, tr, floodRun{sessions: sessions, events: events, startDisk: startDisk, total: total, rss: rss, extra: extra, dropped: int64(droppedTotal), queueCap: queueCap(q)})
+		printFlood(&st, tr, floodRun{sessions: sessions, events: events, startDisk: startDisk, total: total, rss: rss, extra: extra, dropped: int64(droppedTotal), queueCap: queueCap(b, q)})
 	}
 }
 

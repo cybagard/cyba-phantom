@@ -24,7 +24,9 @@ const (
 	mixEnv   = "PHANTOM_RETENTION_MIX"
 	mixFlood = "flood"
 	// floodAddressDays is the age below which a session row has an address.
-	floodAddressDays = 7
+	// It is 8 days, not 7. A daily run finds the rows of one day that just
+	// crossed the 7-day line with their address set. The 7-day step clears them.
+	floodAddressDays = 8
 
 	pauseChildDir  = "STORE_PAUSE_CHILD_DIR"
 	pauseChildNeed = "STORE_PAUSE_CHILD_NEED"
@@ -69,11 +71,6 @@ func fillRows(tb testing.TB, db *sql.DB, span int64, total int, insert string, e
 		mustExec(tb, db, rec+insert, append(args, extra(inc)...)...)
 	}
 }
-
-// floodUnfed lists the steps that the flood mix cannot feed. Only a session
-// row of the last 7 days has an address, as in production. So the 7-day
-// step finds no address to clear. The rule "every step changed rows" skips it.
-var floodUnfed = []string{"ip-7d"}
 
 // retentionMix returns the mix of the benchmark: "default" or mixFlood.
 func retentionMix() string {
@@ -172,10 +169,20 @@ func floodLongestRule(gateOn bool, name string, d time.Duration, bad int) string
 }
 
 // queueCap returns the byte cap of the two lanes of q. The queue has no
-// accessor, so it reads the fields.
-func queueCap(q *event.Queue) int64 {
+// accessor, so it reads the fields. It fails when a field is gone or not an
+// integer, for example after a rename.
+func queueCap(tb testing.TB, q *event.Queue) int64 {
+	tb.Helper()
 	v := reflect.ValueOf(q).Elem()
-	return v.FieldByName("bulkCap").Int() + v.FieldByName("evidenceCap").Int()
+	var sum int64
+	for _, name := range []string{"bulkCap", "evidenceCap"} {
+		f := v.FieldByName(name)
+		if !f.IsValid() || !f.CanInt() {
+			tb.Fatalf("event.Queue field %s: want an integer field, it is missing or has another type", name)
+		}
+		sum += f.Int()
+	}
+	return sum
 }
 
 // floodRun is what the child of the flood mix knows besides the trace.
@@ -223,7 +230,8 @@ func printFlood(st *loadStats, tr *holdTrace, r floodRun) {
 // PHANTOM_FLOOD_ROWS is a list of request rows. It is also the count of
 // session rows (default 20000,40000). The event table has more rows: refused,
 // beacon and callback rows are added. The session rows cover 120 days that end
-// now. An address is on the rows of the last 7 days.
+// now. An address is on the rows of the last 8 days. The rows of 7 to 8 days
+// give the 7-day address step its work, as one day of rows does in production.
 func BenchmarkRetentionFlood(b *testing.B) {
 	sizes := []int{20_000, 40_000}
 	if s := os.Getenv("PHANTOM_FLOOD_ROWS"); s != "" {
@@ -434,7 +442,8 @@ func BenchmarkRetentionPauseChild(b *testing.B) {
 
 // TestTP15FloodFixtureShape checks the flood mix at a small size (T-P-15). Each
 // request row has one session row and one mint row. Only a session row of the
-// last 7 days has an address.
+// last 8 days has an address. The rows of 7 to 8 days are the work of the
+// 7-day address step.
 func TestTP15FloodFixtureShape(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "state")
 	check(t, os.Mkdir(state, 0o700))
@@ -446,7 +455,9 @@ func TestTP15FloodFixtureShape(t *testing.T) {
 	defer db.Close()
 	check(t, Migrate(db, "origin"))
 	const n = 1000
-	cut := time.Now().Add(-floodAddressDays * 24 * time.Hour).UnixMilli()
+	now := time.Now()
+	cut := now.Add(-floodAddressDays * 24 * time.Hour).UnixMilli()
+	line7 := now.Add(-7 * 24 * time.Hour).UnixMilli()
 	populate(t, db, n, true)
 	count := func(where string) (v int) {
 		check(t, db.QueryRow("SELECT count(*) FROM "+where).Scan(&v))
@@ -463,7 +474,10 @@ func TestTP15FloodFixtureShape(t *testing.T) {
 		}
 	}
 	if old := count(fmt.Sprintf("session WHERE ip IS NOT NULL AND last_seen <= %d", cut)); old != 0 {
-		t.Errorf("%d session rows older than 7 days have an address", old)
+		t.Errorf("%d session rows older than 8 days have an address", old)
+	}
+	if step := count(fmt.Sprintf("session WHERE ip IS NOT NULL AND last_seen <= %d AND last_seen > %d", line7, cut)); step == 0 {
+		t.Error("no session row of 7 to 8 days has an address")
 	}
 	if recent, none := count("session WHERE ip IS NOT NULL"), count("session WHERE ip IS NULL"); recent == 0 || none == 0 {
 		t.Errorf("%d rows with an address, %d with none: want both", recent, none)
