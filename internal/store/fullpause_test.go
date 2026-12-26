@@ -259,9 +259,12 @@ func fullClock(t *testing.T) (*rig, *fakeSrc, *fullHook, *lockedBuf) {
 func TestTI16_FullSnapshotKeyWriteHoldsTheClock(t *testing.T) {
 	r, f, h, buf := fullClock(t)
 	r.start()
+	// The writer reads a tick only after it has served the one before. So the
+	// third tick shows that the writer has served the second one.
 	serve := func(at time.Duration) {
 		f.at(at)
 		r.twoTicks()
+		r.fire()
 	}
 	h.on.Store(true)
 	serve(time.Hour) // the hourly key write fails
