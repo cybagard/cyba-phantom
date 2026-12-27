@@ -289,17 +289,48 @@ func Load(path string, env []string) (*Config, error) {
 // TestTS10_NoSystemNetwork fails on the source forms listed in its doc
 // comment. It does not detect every way to use the network.
 func LoadWith(path string, env []string, n Net) (*Config, error) {
-	if n.Dialer == nil {
-		return nil, errors.New("config: Net.Dialer is nil")
+	if err := checkNet(n); err != nil {
+		return nil, err
 	}
-	if n.Resolver == nil {
-		return nil, errors.New("config: Net.Resolver is nil")
-	}
-	return load(path, env, keys, n)
+	return load(path, env, keys, lists, n)
 }
 
-func load(path string, env []string, table []key, n Net) (*Config, error) {
-	return newLoader().load(path, env, table, n)
+// Paths holds the three values that LoadPaths returns.
+type Paths struct {
+	StorePath, TLogDir, TLogOrigin string
+}
+
+// LoadPaths runs the steps of LoadWith on the config file at path and
+// returns store.path, tlog.dir and tlog.origin. All rules of the full load
+// apply, with the same PHANTOM_* precedence and the same error text.
+// It needs no *_env variable: a *_env key keeps its name rules and has no
+// check of the variable. It does not use the network.
+// It returns all errors together and the zero Paths on an error.
+// It returns an error if n.Dialer or n.Resolver is nil.
+// The result holds no *Config and no other value.
+func LoadPaths(path string, env []string, n Net) (Paths, error) {
+	if err := checkNet(n); err != nil {
+		return Paths{}, err
+	}
+	c, err := load(path, env, pathKeys, pathLists, n)
+	if err != nil {
+		return Paths{}, err
+	}
+	return Paths{c.Must("store.path").Str, c.Must("tlog.dir").Str, c.Must("tlog.origin").Str}, nil
+}
+
+func checkNet(n Net) error {
+	if n.Dialer == nil {
+		return errors.New("config: Net.Dialer is nil")
+	}
+	if n.Resolver == nil {
+		return errors.New("config: Net.Resolver is nil")
+	}
+	return nil
+}
+
+func load(path string, env []string, table []key, listTable []listKey, n Net) (*Config, error) {
+	return newLoader().load(path, env, table, listTable, n)
 }
 
 func envName(path string) string {
@@ -315,7 +346,7 @@ func keyError(k key, raw, src string, line int, detail string) error {
 	return &Error{Key: k.path, Source: src, Line: line, Detail: detail, Value: raw}
 }
 
-func (l *loader) load(path string, env []string, table []key, n Net) (*Config, error) {
+func (l *loader) load(path string, env []string, table []key, listTable []listKey, n Net) (*Config, error) {
 	l.env, l.net = env, n
 	byPath := make(map[string]key, len(table))
 	byEnv := make(map[string]key, len(table))
@@ -337,7 +368,7 @@ func (l *loader) load(path string, env []string, table []key, n Net) (*Config, e
 			}
 			return nil
 		}
-		return nil, errors.Join(append([]error{readError(path, err, table, lists)}, envEach(env, byEnv, check)...)...)
+		return nil, errors.Join(append([]error{readError(path, err, table, listTable)}, envEach(env, byEnv, check)...)...)
 	}
 	vals := make(map[string]Value)
 	raws := make(map[string]string) // raws holds the text of each value in vals.
@@ -367,7 +398,7 @@ func (l *loader) load(path string, env []string, table []key, n Net) (*Config, e
 	// Lists: the list keys have no PHANTOM_ override, so byEnv does not hold the item keys.
 	// The loader handles an item key like a scalar key from here: set, required, and check.
 	// The loader reports listErrs after the required scalar keys.
-	itemKeys, listErrs := expandLists(doc, path, lists)
+	itemKeys, listErrs := expandLists(doc, path, listTable)
 	table = append(slices.Clone(table), itemKeys...)
 	for _, k := range itemKeys {
 		if leaf, ok := doc.Leaves[k.path]; ok {
@@ -386,16 +417,16 @@ func (l *loader) load(path string, env []string, table []key, n Net) (*Config, e
 		k, isKey := byPath[p]
 		leaf, isLeaf := doc.Leaves[p]
 		switch {
-		case isListPath(p): // expandLists reads the list and its items.
+		case isListPath(p, listTable): // expandLists reads the list.
 		case isKey && isLeaf:
 			set(k, leaf.Value, leaf.Tag, path, line)
 		case isKey:
 			errs = append(errs, &Error{Key: p, Source: path, Line: line, Detail: "the key needs a scalar value"})
-		case isSection(p, table):
+		case isSection(p, table, listTable):
 			if !doc.Mappings[p] {
 				errs = append(errs, &Error{Key: p, Source: path, Line: line, Detail: "the section needs a mapping"})
 			}
-		case doc.Mappings[parent(p)] && isSection(parent(p), table):
+		case doc.Mappings[parent(p)] && isSection(parent(p), table, listTable):
 			errs = append(errs, &Error{Key: p, Source: path, Line: line, Detail: "unknown key"})
 		}
 	}
@@ -528,9 +559,9 @@ var decimal = regexp.MustCompile(`^(0|-?[1-9][0-9]*)$`)
 
 // isSection reports whether p is the root or a section of the table or
 // of a list key.
-func isSection(p string, table []key) bool {
+func isSection(p string, table []key, listTable []listKey) bool {
 	return p == "" || slices.ContainsFunc(table, func(k key) bool { return strings.HasPrefix(k.path, p+".") }) ||
-		slices.ContainsFunc(lists, func(l listKey) bool { return strings.HasPrefix(l.path, p+".") })
+		slices.ContainsFunc(listTable, func(l listKey) bool { return strings.HasPrefix(l.path, p+".") })
 }
 
 func parent(p string) string {

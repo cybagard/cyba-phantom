@@ -789,7 +789,7 @@ func tlogConflict(root string, vals map[string]Value, p string) string {
 // stateDirs and stateFiles are the names in the state directory that
 // other keys must not use.
 var (
-	stateDirs  = []string{"keys", "checkpoints"}
+	stateDirs  = []string{"keys", "checkpoints", "retired"}
 	stateFiles = []string{"checkpoint.state", "checkpoint.state.tmp", "writer.stop", "store.lock"}
 )
 
