@@ -36,8 +36,8 @@ type sessionEntry struct {
 // has at most maxBatch entries. Only the writer goroutine uses it.
 type sessionBatch struct {
 	m map[string]sessionEntry
-	// onExec runs before each upsert statement. A test sets it; nil in
-	// production.
+	// onExec runs before each upsert statement and before each last_seen UPDATE
+	// of a callback-only entry. A test sets it; nil in production.
 	onExec func()
 }
 
@@ -69,7 +69,7 @@ func (s *sessionBatch) add(rec event.Record, ip string) {
 	e.last = max(e.last, rec.TS)
 	if rec.Kind != event.KindCallback {
 		if e.count == 0 {
-			e.first, e.ip, e.ja4 = rec.TS, ip, ""
+			e.first, e.ip = rec.TS, ip
 			if rec.FP != nil && rec.FP.JA4 != nil {
 				e.ja4 = *rec.FP.JA4
 			}

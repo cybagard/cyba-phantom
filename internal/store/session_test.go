@@ -370,6 +370,29 @@ func TestTS31CallbackOfAnUnknownSessionMakesNoRowAndTakesNoRowid(t *testing.T) {
 	}
 }
 
+// T-S-31: one batch of a new session with a callback at 300 and then a request
+// at 100. The request sets first_seen. It does not move last_seen back below
+// the callback. The row has first 100, last 300 and count 1.
+func TestTS31RequestAfterCallbackKeepsTheCallbackLastTime(t *testing.T) {
+	r := newRig(t, 100)
+	seedKeys(t, 1)
+	r.w.clock = func() time.Time { return day("2026-03-01T10:00:00Z") }
+	r.writeOK(
+		sessEvent(t, event.KindCallback, "s", "", "", 300),
+		sessEvent(t, event.KindRequest, "s", "192.0.2.1", "", 100),
+	)
+	if n := r.sessionCount(); n != 1 {
+		t.Fatalf("%d session rows, want 1", n)
+	}
+	s, ok := r.session("s")
+	if !ok {
+		t.Fatal("no session row")
+	}
+	if s.first != 100 || s.last != 300 || s.count != 1 {
+		t.Errorf("first %d last %d count %d, want 100 300 1", s.first, s.last, s.count)
+	}
+}
+
 // T-S-31: one batch with a callback before the first request of the session.
 // first_seen, the address and the JA4 text come from the request rows only. The
 // callback moves last_seen, and it adds no count.
