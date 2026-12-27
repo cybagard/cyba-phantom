@@ -2,13 +2,16 @@ package config
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -1006,5 +1009,160 @@ func TestTU10_ItemFieldRules(t *testing.T) {
 	got := panicText(func() { c.ItemField("tlog.publish", 0, "token_env") })
 	if !strings.Contains(got, "tlog.publish[0].token_env") {
 		t.Errorf("required field with no value: panic text %q", got)
+	}
+}
+
+// failNet is a Dialer and a Resolver that fail the test on each call.
+type failNet struct{ t *testing.T }
+
+func (f failNet) DialContext(context.Context, string, string) (net.Conn, error) {
+	f.t.Fatal("LoadPaths dialed")
+	return nil, nil
+}
+
+func (f failNet) LookupHost(context.Context, string) ([]string, error) {
+	f.t.Fatal("LoadPaths resolved a name")
+	return nil, nil
+}
+
+// pathsEnv returns env with the htpasswd override, like loadProd. It holds no
+// *_env variable.
+func pathsEnv(env ...string) []string {
+	return append([]string{"PHANTOM_OPS_BASIC_AUTH_HTPASSWD=" + filepath.Join(testDir, "htpasswd")}, env...)
+}
+
+// TestTS39_LoadPathsNoSecrets checks that LoadPaths returns the three values
+// with no *_env variable set. The file has a webhook sink. The PHANTOM_*
+// overrides apply as for Load (T-S-39).
+func TestTS39_LoadPathsNoSecrets(t *testing.T) {
+	const s = "/var/lib/phantom/"
+	file := snk(hookItem)
+	rows := []struct {
+		name string
+		env  []string
+		want Paths
+	}{
+		{"default", nil, Paths{s + "events.db", s + "tlog", "test/origin"}},
+		{"overrides", []string{"PHANTOM_STORE_PATH=" + s + "d/e.db", "PHANTOM_TLOG_DIR=" + s + "t2", "PHANTOM_TLOG_ORIGIN=new/origin"},
+			Paths{s + "d/e.db", s + "t2", "new/origin"}},
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			got, err := LoadPaths(writeConfig(t, file), pathsEnv(r.env...), testNet)
+			if err != nil || got != r.want {
+				t.Errorf("got %+v, %v; want %+v", got, err, r.want)
+			}
+			// Load needs the variables. It gives the same three values.
+			c, err := loadProd(t, file, append(slices.Clone(listEnv), r.env...)...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.Must("store.path").Str != got.StorePath || c.Must("tlog.dir").Str != got.TLogDir || c.Must("tlog.origin").Str != got.TLogOrigin {
+				t.Errorf("Load and LoadPaths differ: %+v", got)
+			}
+		})
+	}
+}
+
+// TestTS39_LoadPathsRefuses checks each bad path and a bad tlog.origin.
+// LoadPaths must fail with the zero Paths and the error text of Load.
+// Load runs with the secret variables set (T-S-39).
+func TestTS39_LoadPathsRefuses(t *testing.T) {
+	const s = "/var/lib/phantom/"
+	type row struct {
+		name, file string
+		env        []string
+	}
+	rows := []row{
+		{"bad character", base, []string{"PHANTOM_STORE_PATH=" + s + "my events.db"}},
+		{"outside the state directory", base, []string{"PHANTOM_TLOG_DIR=/etc/tlog"}},
+		{"bad origin", base, []string{"PHANTOM_TLOG_ORIGIN=bad origin"}},
+		{"secret name rule", strings.Replace(base, "CKPT_TOKEN", "ckpt_token", 1), nil},
+	}
+	for _, k := range []struct{ env, tail string }{
+		{"PHANTOM_STORE_PATH", "/e.db"}, {"PHANTOM_TLOG_DIR", "/t"},
+		{"PHANTOM_ACME_CACHE_DIR", "/c"}, {"PHANTOM_BUNDLE_PATH", "/x.cbnd"},
+	} {
+		for _, name := range []string{"keys", "checkpoints", "retired", "RETIRED", "checkpoint.state", "checkpoint.state.tmp", "writer.stop", "store.lock"} {
+			rows = append(rows, row{k.env + " " + name, base, []string{k.env + "=" + s + name + k.tail}})
+		}
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			_, want := loadProd(t, r.file, append(slices.Clone(listEnv), r.env...)...)
+			if want == nil {
+				t.Fatal("Load accepted the file")
+			}
+			got, err := LoadPaths(writeConfig(t, r.file), pathsEnv(r.env...), testNet)
+			if err == nil || err.Error() != want.Error() || got != (Paths{}) {
+				t.Errorf("got %+v, %v; want the zero Paths and %v", got, err, want)
+			}
+		})
+	}
+}
+
+// TestTS39_LoadPathsNoNet checks that LoadPaths makes no dial and no lookup.
+// It also checks that LoadPaths refuses a Net with a nil field (T-S-39).
+func TestTS39_LoadPathsNoNet(t *testing.T) {
+	if _, err := LoadPaths(writeConfig(t, base), pathsEnv(), Net{Dialer: failNet{t}, Resolver: failNet{t}}); err != nil {
+		t.Error(err)
+	}
+	for _, n := range []Net{{Resolver: stubNet{}}, {Dialer: stubNet{}}} {
+		if got, err := LoadPaths(writeConfig(t, base), pathsEnv(), n); err == nil || got != (Paths{}) {
+			t.Errorf("got %+v, %v; want an error for %+v", got, err, n)
+		}
+	}
+}
+
+// TestTS39_PathTables checks that the tables of LoadPaths hold the same key
+// paths as keys and lists. So a later key cannot drop out of LoadPaths. It
+// compares the kind, default, required, secret, maxItems, optList and unique
+// fields and the check of each key. It also compares min, max, req and unique
+// of each list. Of the compared fields, only the check of a secret key can
+// differ. It does not compare reqIf, canon or endpoint.
+func TestTS39_PathTables(t *testing.T) {
+	flat := func(ks []key, ls []listKey) map[string]key {
+		out := make(map[string]key)
+		for _, k := range ks {
+			out[k.path] = k
+		}
+		for _, l := range ls {
+			out[l.path+fmt.Sprint(l.min, l.max, l.req, l.unique)] = key{}
+			if l.item != nil {
+				out[l.path+"[]"] = *l.item
+			}
+			for _, f := range l.fields {
+				out[l.path+"."+f.path] = f
+			}
+			for typ, s := range l.schemas {
+				for _, f := range s {
+					out[l.path+"<"+typ+">."+f.path] = f
+				}
+			}
+		}
+		return out
+	}
+	want, got := flat(keys, lists), flat(pathKeys, pathLists)
+	if len(want) != len(got) || len(want) < 40 {
+		t.Fatalf("the tables hold %d keys, want %d", len(got), len(want))
+	}
+	secrets := 0
+	for p, a := range want {
+		b, ok := got[p]
+		if !ok || a.kind != b.kind || a.def != b.def || a.req != b.req || a.secret != b.secret || a.maxItems != b.maxItems ||
+			a.optList != b.optList || a.unique != b.unique || (a.check == nil) != (b.check == nil) {
+			t.Errorf("%s: the tables differ: %+v and %+v", p, a, b)
+			continue
+		}
+		if a.secret {
+			secrets++
+			continue
+		}
+		if a.check != nil && reflect.ValueOf(a.check).Pointer() != reflect.ValueOf(b.check).Pointer() {
+			t.Errorf("%s: the check differs", p)
+		}
+	}
+	if secrets != 2 {
+		t.Errorf("the tables hold %d secret keys, want 2", secrets)
 	}
 }

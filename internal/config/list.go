@@ -85,8 +85,8 @@ var lists = []listKey{
 }
 
 // isListPath reports whether p is a list key or a node below one.
-func isListPath(p string) bool {
-	return slices.ContainsFunc(lists, func(l listKey) bool { return p == l.path || strings.HasPrefix(p, l.path+"[") })
+func isListPath(p string, table []listKey) bool {
+	return slices.ContainsFunc(table, func(l listKey) bool { return p == l.path || strings.HasPrefix(p, l.path+"[") })
 }
 
 // count returns the number of entries of the list at p.
@@ -280,6 +280,56 @@ func children(doc *Doc, p string) []string {
 // envVarName is the rule for the name in a *_env key (SEC-13).
 var envVarName = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
 
+// checkSecretName checks the name rules of a *_env value (SEC-13). It does
+// not read the environment. checkSecretEnv and the tables of LoadPaths use it.
+func checkSecretName(_ *loader, raw string) string {
+	switch {
+	case !envVarName.MatchString(raw):
+		return "the value must be a variable name that matches ^[A-Z_][A-Z0-9_]*$"
+	case strings.HasPrefix(envFold(raw), "PHANTOM"):
+		return "the variable name must not start with PHANTOM"
+	}
+	return ""
+}
+
+// pathKeys and pathLists are the tables of LoadPaths. They are copies of keys
+// and lists. A secret key has the name rules only, with no variable check.
+var (
+	pathKeys  = nameOnlyKeys(keys)
+	pathLists = nameOnlyLists(lists)
+)
+
+// nameOnlyKeys returns a copy of in. Each secret key gets checkSecretName.
+func nameOnlyKeys(in []key) []key {
+	out := slices.Clone(in)
+	for i := range out {
+		if out[i].secret {
+			out[i].check = checkSecretName
+		}
+	}
+	return out
+}
+
+// nameOnlyLists returns a copy of in with nameOnlyKeys applied to each key
+// of each list schema.
+func nameOnlyLists(in []listKey) []listKey {
+	out := slices.Clone(in)
+	for i, l := range out {
+		if l.schemas != nil {
+			l.schemas = make(map[string][]key, len(in[i].schemas))
+			for t, s := range in[i].schemas {
+				l.schemas[t] = nameOnlyKeys(s)
+			}
+		}
+		l.fields = nameOnlyKeys(l.fields)
+		if l.item != nil {
+			l.item = &nameOnlyKeys([]key{*l.item})[0]
+		}
+		out[i] = l
+	}
+	return out
+}
+
 // checkSecretEnv returns a check for a *_env key. The value is the name of a variable
 // that must be set in the environment of the loader, with at least minBytes bytes. The
 // detail never holds the variable name, because an operator can paste a secret in place of
@@ -287,11 +337,8 @@ var envVarName = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
 // never holds the value of the variable or its length either (SEC-13).
 func checkSecretEnv(minBytes int) func(*loader, string) string {
 	return func(l *loader, raw string) string {
-		switch {
-		case !envVarName.MatchString(raw):
-			return "the value must be a variable name that matches ^[A-Z_][A-Z0-9_]*$"
-		case strings.HasPrefix(envFold(raw), "PHANTOM"):
-			return "the variable name must not start with PHANTOM"
+		if d := checkSecretName(l, raw); d != "" {
+			return d
 		}
 		v, n := "", 0
 		for _, kv := range l.env { // os.Environ holds one entry for each name.

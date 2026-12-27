@@ -1464,6 +1464,11 @@ func TestTS11_StorePathLoad(t *testing.T) {
 		{"keys itself", s + "keys", nil, "keys directory"},
 		{"checkpoints", s + "checkpoints/e.db", nil, "checkpoints directory"},
 		{"checkpoints itself", s + "checkpoints", nil, "checkpoints directory"},
+		{"retired", s + "retired/e.db", nil, "retired directory"},
+		{"retired itself", s + "retired", nil, "retired directory"},
+		{"retired in other case", s + "RETIRED/x.db", nil, "retired directory"},
+		{"retired itself in other case", s + "Retired", nil, "retired directory"},
+		{"name that starts like retired", s + "retired2/e.db", nil, ""},
 		{"checkpoint.state", s + "checkpoint.state", nil, "must not be or be in checkpoint.state"},
 		{"checkpoint.state.tmp", s + "checkpoint.state.tmp", nil, "must not be or be in checkpoint.state.tmp"},
 		{"writer.stop", s + "writer.stop", nil, "must not be or be in writer.stop"},
@@ -1575,7 +1580,7 @@ func TestTS11_TLogDirText(t *testing.T) {
 				"PHANTOM_STORE_PATH=" + tr.root + "/events.db",
 				"PHANTOM_TLOG_DIR=" + r.dir,
 			}
-			_, err := tr.l.load(writeConfig(t, base), env, keys, testNet)
+			_, err := tr.l.load(writeConfig(t, base), env, keys, lists, testNet)
 			switch {
 			case r.want == "" && err != nil:
 				t.Errorf("got %v", err)
@@ -1615,6 +1620,11 @@ func TestTS11_TLogDirLoad(t *testing.T) {
 		{"keys", s + "keys", nil, "in or above the keys directory"},
 		{"in keys", s + "keys/t", nil, "in or above the keys directory"},
 		{"checkpoints", s + "checkpoints", nil, "in or above the checkpoints directory"},
+		{"retired", s + "retired", nil, "in or above the retired directory"},
+		{"in retired", s + "retired/t", nil, "in or above the retired directory"},
+		{"retired in other case", s + "RETIRED", nil, "in or above the retired directory"},
+		{"in retired in other case", s + "Retired/t", nil, "in or above the retired directory"},
+		{"name that starts like retired", s + "retired2/t", nil, ""},
 		{"checkpoint.state", s + "checkpoint.state", nil, "must not be or be in checkpoint.state"},
 		{"checkpoint.state.tmp", s + "checkpoint.state.tmp", nil, "must not be or be in checkpoint.state.tmp"},
 		{"writer.stop", s + "writer.stop", nil, "must not be or be in writer.stop"},
@@ -1749,6 +1759,11 @@ func TestTS11_BundlePathLoad(t *testing.T) {
 		{"in keys", s + "keys/a/x.cbnd", nil, "keys directory"},
 		{"checkpoints", s + "checkpoints/x.cbnd", nil, "checkpoints directory"},
 		{"in checkpoints", s + "checkpoints/a/x.cbnd", nil, "checkpoints directory"},
+		{"retired", s + "retired/x.cbnd", nil, "retired directory"},
+		{"in retired", s + "retired/a/x.cbnd", nil, "retired directory"},
+		{"retired in other case", s + "RETIRED/x.cbnd", nil, "retired directory"},
+		{"in retired in other case", s + "Retired/a/x.cbnd", nil, "retired directory"},
+		{"name that starts like retired", s + "retired2/x.cbnd", nil, ""},
 		{"store.path", s + "b2/x.cbnd", []string{"PHANTOM_STORE_PATH=" + s + "b2/x.cbnd"}, "must not be store.path"},
 		{"file name .cbnd alone", s + "bundle/.cbnd", nil, "character before .cbnd"},
 		{"file name one character", s + "bundle/a.cbnd", nil, ""},
@@ -2122,6 +2137,7 @@ func TestTS11_Lists(t *testing.T) {
 		{"env empty", pub(strings.Replace(pubItem, "CKPT_TOKEN", "EMPTY_TOKEN", 1)), []string{"EMPTY_TOKEN="}, "tlog.publish[0].token_env"},
 		{"env twice", pub(pubItem), []string{tokenVar + "=" + strings.Repeat("u", 32)}, "tlog.publish[0].token_env"},
 		{"env hmac unset", snk(hookItem), nil, "alerts.sinks[0].hmac_secret_env"},
+		{"env hmac short", snk(hookItem), []string{"ALERT_HMAC=" + strings.Repeat("h", 31)}, "alerts.sinks[0].hmac_secret_env"},
 		{"env hmac PHANTOM_ prefix", snk(hmac("PHANTOM_HMAC")), []string{"PHANTOM_HMAC=" + strings.Repeat("h", 32)}, "alerts.sinks[0].hmac_secret_env"},
 		{"env hmac not string", snk(hmac("5")), nil, "alerts.sinks[0].hmac_secret_env"},
 	}
@@ -3370,6 +3386,11 @@ func TestTS11_ACMECacheDir(t *testing.T) {
 		{"in keys", s + "keys/c", nil, "keys directory"},
 		{"checkpoints", s + "checkpoints", nil, "checkpoints directory"},
 		{"in checkpoints", s + "checkpoints/c", nil, "checkpoints directory"},
+		{"retired", s + "retired", nil, "retired directory"},
+		{"in retired", s + "retired/c", nil, "retired directory"},
+		{"retired in other case", s + "RETIRED", nil, "retired directory"},
+		{"in retired in other case", s + "Retired/c", nil, "retired directory"},
+		{"name that starts like retired", s + "retired2", nil, ""},
 		{"checkpoint.state", s + "checkpoint.state", nil, "must not be or be in checkpoint.state"},
 		{"checkpoint.state.tmp", s + "checkpoint.state.tmp", nil, "must not be or be in checkpoint.state.tmp"},
 		{"in checkpoint.state.tmp", s + "checkpoint.state.tmp/c", nil, "must not be or be in checkpoint.state.tmp"},

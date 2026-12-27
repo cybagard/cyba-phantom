@@ -434,6 +434,10 @@ func TestTS11_CheckStorePath(t *testing.T) {
 		{"directory of bundle.path", s + "bundle/e.db", nil, "must not be in the directory of bundle.path"},
 		{"keys", s + "keys/e.db", nil, "must not be in the keys directory"},
 		{"checkpoints", s + "checkpoints/e.db", nil, "must not be in the checkpoints directory"},
+		{"retired", s + "retired/e.db", nil, "must not be in the retired directory"},
+		{"retired itself", s + "retired", nil, "must not be in the retired directory"},
+		{"retired in other case", s + "RETIRED/x.db", nil, "must not be in the retired directory"},
+		{"retired itself in other case", s + "Retired", nil, "must not be in the retired directory"},
 		{"checkpoint.state", s + "checkpoint.state", nil, "must not be or be in checkpoint.state\n"},
 		{"checkpoint.state.tmp", s + "checkpoint.state.tmp", nil, "must not be or be in checkpoint.state.tmp"},
 		{"writer.stop", s + "writer.stop", nil, "must not be or be in writer.stop"},
@@ -480,6 +484,14 @@ func TestTS11_CheckTLogDir(t *testing.T) {
 		{"tlog.dir is a store file", "PHANTOM_TLOG_DIR=" + s + "events.db-wal", "tlog.dir at PHANTOM_TLOG_DIR: ", "must not be or be in a file of store.path"},
 		{"tlog.dir in a temporary store file", "PHANTOM_TLOG_DIR=" + s + "events.db.new-wal/t", "tlog.dir at PHANTOM_TLOG_DIR: ", "must not be or be in a file of store.path"},
 		{"tlog.dir is a store file in other case", "PHANTOM_TLOG_DIR=" + s + "EVENTS.DB.NEW", "tlog.dir at PHANTOM_TLOG_DIR: ", "must not be or be in a file of store.path"},
+		{"tlog.dir is retired", "PHANTOM_TLOG_DIR=" + s + "retired", "tlog.dir at PHANTOM_TLOG_DIR: ", "must not be in or above the retired directory"},
+		{"tlog.dir in retired", "PHANTOM_TLOG_DIR=" + s + "retired/t", "tlog.dir at PHANTOM_TLOG_DIR: ", "must not be in or above the retired directory"},
+		{"tlog.dir is retired in other case", "PHANTOM_TLOG_DIR=" + s + "RETIRED", "tlog.dir at PHANTOM_TLOG_DIR: ", "must not be in or above the retired directory"},
+		{"tlog.dir in retired in other case", "PHANTOM_TLOG_DIR=" + s + "Retired/t", "tlog.dir at PHANTOM_TLOG_DIR: ", "must not be in or above the retired directory"},
+		{"acme.cache_dir is retired", "PHANTOM_ACME_CACHE_DIR=" + s + "retired", "acme.cache_dir at PHANTOM_ACME_CACHE_DIR: ", "must not be in or above the retired directory"},
+		{"acme.cache_dir in retired", "PHANTOM_ACME_CACHE_DIR=" + s + "retired/c", "acme.cache_dir at PHANTOM_ACME_CACHE_DIR: ", "must not be in or above the retired directory"},
+		{"acme.cache_dir is retired in other case", "PHANTOM_ACME_CACHE_DIR=" + s + "RETIRED", "acme.cache_dir at PHANTOM_ACME_CACHE_DIR: ", "must not be in or above the retired directory"},
+		{"acme.cache_dir in retired in other case", "PHANTOM_ACME_CACHE_DIR=" + s + "Retired/c", "acme.cache_dir at PHANTOM_ACME_CACHE_DIR: ", "must not be in or above the retired directory"},
 		{"acme.cache_dir is store.path", "PHANTOM_ACME_CACHE_DIR=" + s + "events.db", "acme.cache_dir at PHANTOM_ACME_CACHE_DIR: ", "must not be or be in store.path or a file of it"},
 		{"acme.cache_dir is a temporary store file", "PHANTOM_ACME_CACHE_DIR=" + s + "events.db.new", "acme.cache_dir at PHANTOM_ACME_CACHE_DIR: ", "must not be or be in store.path or a file of it"},
 		{"acme.cache_dir in store.path", "PHANTOM_ACME_CACHE_DIR=" + s + "events.db/c", "acme.cache_dir at PHANTOM_ACME_CACHE_DIR: ", "must not be or be in store.path or a file of it"},
@@ -514,7 +526,7 @@ func TestTS11_CheckBundlePath(t *testing.T) {
 	if code, se, _ := check(); code != 0 {
 		t.Errorf("default: exit %d, stderr %q", code, se)
 	}
-	for _, p := range []string{"db2/x.cbnd", "writer.stop2/x.cbnd"} {
+	for _, p := range []string{"db2/x.cbnd", "writer.stop2/x.cbnd", "retired2/x.cbnd"} {
 		if code, se, _ := check("PHANTOM_BUNDLE_PATH="+s+p, "PHANTOM_STORE_PATH="+s+"db"); code != 0 {
 			t.Errorf("%s: exit %d, stderr %q", p, code, se)
 		}
@@ -533,6 +545,10 @@ func TestTS11_CheckBundlePath(t *testing.T) {
 		{"above acme.cache_dir", s + "c/x.cbnd", []string{"PHANTOM_ACME_CACHE_DIR=" + s + "c/d"}, "in or above acme.cache_dir"},
 		{"keys", s + "keys/x.cbnd", nil, "keys directory"},
 		{"checkpoints", s + "checkpoints/x.cbnd", nil, "checkpoints directory"},
+		{"retired", s + "retired/x.cbnd", nil, "retired directory"},
+		{"in retired", s + "retired/a/x.cbnd", nil, "retired directory"},
+		{"retired in other case", s + "RETIRED/x.cbnd", nil, "retired directory"},
+		{"in retired in other case", s + "Retired/a/x.cbnd", nil, "retired directory"},
 		{"store.path", s + "b2/x.cbnd", []string{"PHANTOM_STORE_PATH=" + s + "b2/x.cbnd"}, "must not be store.path"},
 		{"keys in other case", s + "Keys/x.cbnd", nil, "keys directory"},
 		{"writer.stop in other case", s + "WRITER.STOP/x.cbnd", nil, "be in writer.stop"},
@@ -651,6 +667,11 @@ func TestTS11_CheckACME(t *testing.T) {
 		{"cache dir in keys", body, "acme.cache_dir", []string{"PHANTOM_ACME_CACHE_DIR=/var/lib/phantom/keys/c"}, ""},
 		{"cache dir is checkpoints", body, "acme.cache_dir", []string{"PHANTOM_ACME_CACHE_DIR=/var/lib/phantom/checkpoints"}, ""},
 		{"cache dir in checkpoints", body, "acme.cache_dir", []string{"PHANTOM_ACME_CACHE_DIR=/var/lib/phantom/checkpoints/c"}, ""},
+		{"cache dir is retired", body, "acme.cache_dir", []string{"PHANTOM_ACME_CACHE_DIR=/var/lib/phantom/retired"}, ""},
+		{"cache dir in retired", body, "acme.cache_dir", []string{"PHANTOM_ACME_CACHE_DIR=/var/lib/phantom/retired/c"}, ""},
+		{"cache dir is retired in other case", body, "acme.cache_dir", []string{"PHANTOM_ACME_CACHE_DIR=/var/lib/phantom/RETIRED"}, ""},
+		{"cache dir in retired in other case", body, "acme.cache_dir", []string{"PHANTOM_ACME_CACHE_DIR=/var/lib/phantom/Retired/c"}, ""},
+		{"cache dir is a name that starts like retired", body, "", []string{"PHANTOM_ACME_CACHE_DIR=/var/lib/phantom/retired2"}, ""},
 		{"cache dir is keys in other case", body, "acme.cache_dir", []string{"PHANTOM_ACME_CACHE_DIR=/var/lib/phantom/Keys"}, ""},
 		{"cache dir is tlog.dir in other case", body, "acme.cache_dir", []string{"PHANTOM_ACME_CACHE_DIR=/var/lib/phantom/TLOG"}, ""},
 		{"cache dir in tlog.dir in other case", body, "acme.cache_dir", []string{"PHANTOM_ACME_CACHE_DIR=/var/lib/phantom/Tlog/c"},
