@@ -62,11 +62,11 @@ type Options struct {
 	// itself. An entry may have only the bytes A-Z a-z 0-9 . _ - and "/"
 	// between its parts. Open refuses any other byte as "reserved directory",
 	// also when store.path does not match the entry. The store adds the fixed
-	// directories keys and checkpoints itself. It also adds the fixed names
-	// checkpoint.state, checkpoint.state.tmp, writer.stop and store.lock
-	// (ADR-020, ADR-022). The match changes A-Z to a-z in the path and in
-	// each reserved path. No other byte changes. The store does not import
-	// internal/config.
+	// directories keys, checkpoints and retired itself. It also adds the fixed
+	// names checkpoint.state, checkpoint.state.tmp, writer.stop and
+	// store.lock (ADR-020, ADR-022). The match changes A-Z to a-z in the path
+	// and in each reserved path. No other byte changes. The store does not
+	// import internal/config.
 	Reserved []string
 }
 
@@ -82,7 +82,7 @@ var (
 )
 
 var (
-	fixedDirs  = []string{"keys", "checkpoints"}
+	fixedDirs  = []string{"keys", "checkpoints", "retired"}
 	fixedNames = []string{"checkpoint.state", "checkpoint.state.tmp", "writer.stop", "store.lock"}
 )
 

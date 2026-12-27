@@ -127,6 +127,9 @@ func TestTS15RefusedPathsOpenNothing(t *testing.T) {
 		{"Checkpoint.State", ruleReserved}, {"checkpoint.STATE.tmp", ruleReserved},
 		{"TLOG/events.db", ruleReserved}, {"Bundle/x/events.db", ruleReserved},
 		{"CERTS", ruleReserved}, {"cErTs/x/events.db", ruleReserved},
+		{"retired", ruleReserved}, {"retired/events.db", ruleReserved},
+		{"Retired/e.db", ruleReserved}, {"RETIRED", ruleReserved},
+		{"rEtIrEd/x/events.db", ruleReserved},
 	}
 	root, state, outside := newState(t)
 	before := snapshot(t, state) + snapshot(t, outside)
@@ -171,6 +174,9 @@ func TestTS15RefusedPathsOpenNothing(t *testing.T) {
 	// A reserved entry with U+212A (Kelvin sign) is refused for its characters.
 	_, err = Open(root, "kibana/events.db", Options{Reserved: []string{"\xe2\x84\xaaibana"}})
 	wantRule(t, err, "reserved directory", ruleChars)
+	// A name that only starts like the fixed directory retired is not reserved.
+	_, err = Open(root, "retired2/events.db", opt)
+	wantRule(t, err, "retired2", ruleParent)
 	// A name that only starts like a reserved directory is allowed by the path
 	// rules; the parent check then refuses it because it does not exist.
 	_, err = Open(root, "tlog2/events.db", opt)
