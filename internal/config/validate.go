@@ -817,7 +817,8 @@ func keyClash(p string, vals map[string]Value, above bool, names ...string) stri
 // dirClash is like keyClash for the directories in stateDirs. It returns
 // the name, for example "the keys directory".
 // For tlogConflict and cacheConflict, the above half is a second check only.
-// Only the state directory and its parents are above keys and checkpoints.
+// Only the state directory and its parents are above keys, checkpoints and
+// retired.
 // checkStorePath refuses each of them first.
 func dirClash(p, root string, above bool) string {
 	for _, d := range stateDirs {
