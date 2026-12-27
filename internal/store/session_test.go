@@ -349,7 +349,8 @@ func TestTS31CallbackMovesLastSeenWithMax(t *testing.T) {
 
 // T-S-31: a callback of an unknown session makes no row and takes no rowid.
 // The writer has a clock, so it gives rowids. Two callback-only entries and one
-// request entry in one batch move the next rowid by one.
+// request entry in one batch move the next rowid by one. The callbacks move no
+// other row: the session of the first batch keeps its last time.
 func TestTS31CallbackOfAnUnknownSessionMakesNoRowAndTakesNoRowid(t *testing.T) {
 	r, _ := clockRig(t)
 	r.writeOK(sessEvent(t, event.KindRequest, "a", "192.0.2.1", "", 100))
@@ -367,6 +368,9 @@ func TestTS31CallbackOfAnUnknownSessionMakesNoRowAndTakesNoRowid(t *testing.T) {
 	}
 	if got := r.w.nextSession; got != before+1 {
 		t.Errorf("next session rowid %d, want %d: only the request entry takes one", got, before+1)
+	}
+	if s, ok := r.session("a"); !ok || s.last != 100 {
+		t.Errorf("session a last_seen %d (found %v), want 100: a callback of another session moved it", s.last, ok)
 	}
 }
 

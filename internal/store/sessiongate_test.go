@@ -105,10 +105,10 @@ func TestTU11CapTierTwoEvictsTheSessionOfAPendingDay(t *testing.T) {
 // It has a callback in the day of the cutoff, and that day is not done. The
 // run keeps the session row. Run 2, a day later, counts the day. Then
 // aggregate_day has the band of the session, not human. Run 2 deletes the
-// row. The request row and the callback go through the writer as one batch. The
-// band and the family are set by one UPDATE, as no scoring path sets them. The
-// day of the request is counted in run 1, so only the day of the callback is
-// checked.
+// row. The request row and the callback go through the writer as one batch.
+// One UPDATE sets the band and the family, as no scoring path sets them. Run 1
+// counts the day of the request, so the test checks only the day of the
+// callback.
 func TestTU11CallbackBandSurvivesEventsEqualRaw(t *testing.T) {
 	r, _ := rollRig(t, runSteps(rollTDel, rollTDel, rollTDel, 7, 30, 30)...)
 	r.w.clock = func() time.Time { return rollTDel }
