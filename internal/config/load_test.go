@@ -1116,9 +1116,10 @@ func TestTS39_LoadPathsNoNet(t *testing.T) {
 
 // TestTS39_PathTables checks that the tables of LoadPaths hold the same key
 // paths as keys and lists. So a later key cannot drop out of LoadPaths. It
-// compares the kind, default, required flag, list bounds and check of each
-// key. Only the check of a secret key can differ. It does not compare reqIf,
-// canon or endpoint.
+// compares the kind, default, required, secret, maxItems, optList and unique
+// fields and the check of each key. It also compares min, max, req and unique
+// of each list. Of the compared fields, only the check of a secret key can
+// differ. It does not compare reqIf, canon or endpoint.
 func TestTS39_PathTables(t *testing.T) {
 	flat := func(ks []key, ls []listKey) map[string]key {
 		out := make(map[string]key)
