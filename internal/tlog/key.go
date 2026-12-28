@@ -78,6 +78,70 @@ func missing(err error) bool {
 // outside this package.
 const VKeyName = vkeyName
 
+// KeyPart is what ReadKeyParts found in one key file. Present is false when
+// the file is absent. Name and Hash are the name and the key hash of the
+// public key. VKey is the public key text.
+type KeyPart struct {
+	Present bool
+	Name    string
+	Hash    uint32
+	VKey    string
+}
+
+// ReadKeyParts reads the two key files below root, the state directory. It
+// changes nothing on disk: it removes no temporary file and writes no file.
+// The key is read with the rules of the signer, and its public key is derived
+// from it. The public key file is read with its own rule. An absent file, or
+// an absent keys directory, gives a part with Present false. A file that
+// breaks a rule, or has bad text, gives an error. The error has no path, no
+// file byte and no key text.
+func ReadKeyParts(root *os.Root) (key, vkey KeyPart, err error) {
+	errRead := errors.New("checkpoint key files cannot be read")
+	keys, err := safefile.OpenRoot(root, keysDir, keysDirRule)
+	switch {
+	case missing(err):
+		return key, vkey, nil
+	case err != nil:
+		return key, vkey, errRead
+	}
+	defer keys.Close()
+	b, err := safefile.ReadFile(keys, keyFile, keyRule)
+	switch {
+	case err == nil:
+		signer, serr := note.NewSigner(string(b))
+		if serr != nil {
+			clear(b)
+			return KeyPart{}, vkey, errRead
+		}
+		text, derr := deriveVkey(string(b), signer.Name(), signer)
+		clear(b)
+		if derr != nil {
+			return KeyPart{}, vkey, errRead
+		}
+		key = KeyPart{Present: true, Name: signer.Name(), Hash: signer.KeyHash(), VKey: text}
+	case !missing(err):
+		return key, vkey, errRead
+	}
+	b, err = safefile.ReadFile(keys, vkeyFile, vkeyRule)
+	switch {
+	case err == nil:
+		text := strings.TrimSpace(string(b))
+		// The text goes to an output. A byte outside 0x21 to 0x7e is an error.
+		// A CR or an LF inside the text is one.
+		if strings.IndexFunc(text, func(r rune) bool { return r < 0x21 || r > 0x7e }) >= 0 {
+			return key, KeyPart{}, errRead
+		}
+		v, verr := note.NewVerifier(text)
+		if verr != nil {
+			return key, KeyPart{}, errRead
+		}
+		vkey = KeyPart{Present: true, Name: v.Name(), Hash: v.KeyHash(), VKey: text}
+	case !missing(err):
+		return key, vkey, errRead
+	}
+	return key, vkey, nil
+}
+
 // LoadOrCreateSigner returns the checkpoint signer. It opens the key through
 // root, the state directory that the caller opened one time. The key name must
 // equal origin (tlog.origin).

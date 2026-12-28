@@ -36,9 +36,10 @@ func main() {
 // run returns the exit code of the process.
 //
 // Exit code 2 means a usage error: the flags do not parse, or there is not
-// exactly one config path. An unrecovered panic or a fatal runtime error
-// also ends the process with code 2. The decoy HTTP servers recover a panic
-// in a TLS handshake or a request.
+// exactly one config path. A first argument "key" with any form other than
+// "key retire <config-path>" also gives code 2. An unrecovered panic or a
+// fatal runtime error also ends the process with code 2. The decoy HTTP
+// servers recover a panic in a TLS handshake or a request.
 //
 // Exit code 1 means one of these causes:
 //   - The config file does not load, or a file that it names is not valid.
@@ -46,9 +47,17 @@ func main() {
 //     or the decoy listener does not start.
 //   - In serve mode, the close at stop does not end in its time bound.
 //   - In serve mode, a serve call ends with an error.
+//   - With key retire, the config does not load, or the user does not own
+//     the state directory.
+//   - With key retire, the state directory cannot be opened.
+//   - With key retire, a sensor runs on the state directory.
+//   - With key retire, the store lock cannot be taken.
+//   - With key retire, a key part or the signer state names another origin.
+//   - With key retire, a key part or the signer state cannot be read.
 //
 // Exit code 0 means one of these causes:
 //   - With --check, the config is valid.
+//   - With key retire, all checks pass and the command prints the result.
 //   - In serve mode, the close ends in its time bound, and no serve call
 //     ends with an error.
 //
@@ -57,6 +66,11 @@ func main() {
 // second SIGINT or SIGTERM during the stop kills the process. See serveWith
 // for the detail.
 func run(args, env []string, stdout, stderr io.Writer) int {
+	// A first argument that is exactly "key" always goes to the key commands.
+	// A config file with that name is reached as "./key".
+	if len(args) > 0 && args[0] == "key" {
+		return keyCommand(args[1:], env, stdout, stderr)
+	}
 	fs := flag.NewFlagSet("phantom", flag.ContinueOnError)
 	fs.SetOutput(io.Discard) // The flag package prints a flag name raw, so run prints a fixed usage line.
 	check := fs.Bool("check", false, "validate the config file and exit")

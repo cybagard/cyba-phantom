@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -1301,4 +1302,180 @@ func TestTS13_RootOpenFileFlags(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the open of a FIFO blocks")
 	}
+}
+
+// putVKey writes the public key file below dir with the text.
+func putVKey(t *testing.T, dir, text string) {
+	t.Helper()
+	p := filepath.Join(dir, vkeyName)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// listTree returns the name, the size and the mode of each entry below dir.
+func listTree(t *testing.T, dir string) []string {
+	t.Helper()
+	var out []string
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		out = append(out, fmt.Sprintf("%s %d %v", p, fi.Size(), fi.Mode()))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// genVKey returns the public key text of a new key with the given name.
+func genVKey(t *testing.T, name string) string {
+	t.Helper()
+	_, v, err := note.GenerateKey(rand.Reader, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// TestTS39_ReadKeyParts checks the result for each part: the derived public
+// key, the public key file, or nothing. It also checks that no file changes.
+// The requirement is SEC-46.
+func TestTS39_ReadKeyParts(t *testing.T) {
+	skey, vkey, err := note.GenerateKey(rand.Reader, testOrigin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := note.NewSigner(skey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ovkey, err := note.GenerateKey(rand.Reader, "other/origin")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("no keys directory", func(t *testing.T) {
+		root, _ := newState(t)
+		k, v, err := ReadKeyParts(root)
+		if err != nil || k.Present || v.Present {
+			t.Errorf("got %+v, %+v, %v; want two absent parts", k, v, err)
+		}
+	})
+	t.Run("key only gives the derived text", func(t *testing.T) {
+		root, dir := newState(t)
+		putKey(t, dir, skey, 0o600)
+		k, v, err := ReadKeyParts(root)
+		want := KeyPart{true, testOrigin, signer.KeyHash(), vkey}
+		if err != nil || k != want || v.Present {
+			t.Errorf("got %+v, %+v, %v; want %+v and an absent vkey", k, v, err, want)
+		}
+	})
+	t.Run("vkey only gives the file text", func(t *testing.T) {
+		root, dir := newState(t)
+		putVKey(t, dir, ovkey+"\n")
+		k, v, err := ReadKeyParts(root)
+		ver, _ := note.NewVerifier(ovkey)
+		want := KeyPart{true, "other/origin", ver.KeyHash(), ovkey}
+		if err != nil || k.Present || v != want {
+			t.Errorf("got %+v, %+v, %v; want an absent key and %+v", k, v, err, want)
+		}
+	})
+	t.Run("both parts stay apart", func(t *testing.T) {
+		root, dir := newState(t)
+		putKey(t, dir, skey, 0o600)
+		putVKey(t, dir, ovkey)
+		k, v, err := ReadKeyParts(root)
+		if err != nil || k.VKey != vkey || v.VKey != ovkey {
+			t.Errorf("got %+v, %+v, %v; want the derived and the file text apart", k, v, err)
+		}
+	})
+	t.Run("vkey name with the bytes 0x21 and 0x7e is read", func(t *testing.T) {
+		root, dir := newState(t)
+		text := genVKey(t, "a!b~c")
+		putVKey(t, dir, text+"\n")
+		k, v, err := ReadKeyParts(root)
+		if err != nil || k.Present || !v.Present || v.VKey != text {
+			t.Errorf("got %+v, %+v, %v; want an absent key and the text %q", k, v, err, text)
+		}
+	})
+	t.Run("a bad part is an error with no secret", func(t *testing.T) {
+		rows := map[string]func(dir string){
+			"key mode 0644":  func(dir string) { putKey(t, dir, skey, 0o644) },
+			"key bad text":   func(dir string) { putKey(t, dir, "not a key\n", 0o600) },
+			"key bad base64": func(dir string) { putKey(t, dir, "PRIVATE+KEY+a+00000000+@@@@\n", 0o600) },
+			"vkey bad text":  func(dir string) { putVKey(t, dir, "not a key\n") },
+			"vkey too large": func(dir string) { putVKey(t, dir, strings.Repeat("a", maxKeySize+1)) },
+			"vkey LF inside": func(dir string) { putVKey(t, dir, vkey[:len(vkey)-8]+"\n"+vkey[len(vkey)-8:]+"\n") },
+			"vkey CR inside": func(dir string) { putVKey(t, dir, vkey[:len(vkey)-8]+"\r"+vkey[len(vkey)-8:]+"\n") },
+			"vkey space inside, the note parser refuses it": func(dir string) {
+				putVKey(t, dir, vkey[:len(vkey)-8]+" "+vkey[len(vkey)-8:]+"\n")
+			},
+			"vkey DEL in the name": func(dir string) { putVKey(t, dir, genVKey(t, "a\x7fb")+"\n") },
+			"vkey non-ASCII name":  func(dir string) { putVKey(t, dir, genVKey(t, "té")+"\n") },
+			"key is a symlink": func(dir string) {
+				putKey(t, dir, skey, 0o600)
+				p := filepath.Join(dir, keyName)
+				if err := os.Rename(p, p+".real"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("checkpoint.key.real", p); err != nil {
+					t.Fatal(err)
+				}
+			},
+		}
+		for name, set := range rows {
+			t.Run(name, func(t *testing.T) {
+				root, dir := newState(t)
+				set(dir)
+				_, _, err := ReadKeyParts(root)
+				if err == nil {
+					t.Fatal("no error")
+				}
+				for _, s := range append(secretsOf(skey), dir) {
+					if strings.Contains(err.Error(), s) {
+						t.Errorf("the error %q holds %q", err, s)
+					}
+				}
+			})
+		}
+	})
+	t.Run("keys is a symlink", func(t *testing.T) {
+		root, dir := newState(t)
+		putKey(t, dir, skey, 0o600)
+		if err := os.Rename(filepath.Join(dir, keysDir), filepath.Join(dir, "real")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("real", filepath.Join(dir, keysDir)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ReadKeyParts(root); err == nil {
+			t.Error("no error for a symlink at keys")
+		}
+	})
+	t.Run("no change on disk", func(t *testing.T) {
+		root, dir := newState(t)
+		putKey(t, dir, skey, 0o600)
+		for _, n := range []string{keyName + ".tmp", vkeyName + ".tmp"} {
+			if err := os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before := listTree(t, dir)
+		if _, _, err := ReadKeyParts(root); err != nil {
+			t.Fatal(err)
+		}
+		if after := listTree(t, dir); !slices.Equal(before, after) {
+			t.Errorf("the tree changed:\nbefore %q\nafter  %q", before, after)
+		}
+	})
 }
