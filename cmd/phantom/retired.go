@@ -1,11 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"errors"
 	"io/fs"
 	"os"
 	"regexp"
+	"slices"
 
 	"github.com/cybagard/cyba-phantom/internal/safefile"
 )
@@ -60,19 +60,11 @@ func checkRetired(root *os.Root, origin string) string {
 	if err != nil {
 		return retiredUnsafeLine
 	}
-	// A file with no byte, or a last line with no LF, is not a record that the
-	// retire wrote. So both refuse.
-	if len(data) == 0 || data[len(data)-1] != '\n' {
+	origins, ok := parseOrigins(data)
+	if !ok {
 		return retiredUnsafeLine
 	}
-	found := false
-	for _, l := range bytes.Split(data[:len(data)-1], []byte{'\n'}) {
-		if !retiredOriginLine1.Match(l) {
-			return retiredUnsafeLine
-		}
-		found = found || string(l) == origin
-	}
-	if found {
+	if slices.Contains(origins, origin) {
 		return retiredOriginLine
 	}
 	return ""

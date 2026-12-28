@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -35,6 +36,8 @@ const (
 		" set tlog.origin back to the old origin first"
 	wantPart = "phantom: key retire: a key part or the signer state" +
 		" cannot be read"
+	wantKeysSync = "phantom: key retire: keys/ cannot be synced;" +
+		" retired/pending stays"
 )
 
 // retireFx is one state directory and one config file for a retire run.
@@ -43,6 +46,7 @@ type retireFx struct {
 	dir  string
 	cfg  string
 	code int
+	env  []string
 	out  strings.Builder
 	err  strings.Builder
 }
@@ -94,7 +98,7 @@ func (f *retireFx) run() *retireFx {
 	f.t.Helper()
 	f.out.Reset()
 	f.err.Reset()
-	f.code = retire(f.dir, f.cfg, nil, &f.out, &f.err)
+	f.code = retire(f.dir, f.cfg, f.env, &f.out, &f.err)
 	return f
 }
 
@@ -537,9 +541,18 @@ func TestTS39_RetirePrintout(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.run()
+		db, _ := f.rels()
+		b := path.Base(db)
 		want := "old origin: test/origin\n" +
 			"retired public key: " + vkey + "\n" +
 			fmt.Sprintf("retired key hash: %08x\n", s.KeyHash()) +
+			"retired directory: retired/2026-12-28\n" +
+			"absent: store/" + b + "\nabsent: store/" + b + "-wal\n" +
+			"absent: store/" + b + "-shm\nabsent: store/" + b + "-journal\n" +
+			"absent: tlog\nabsent: checkpoints\n" +
+			"absent: checkpoint.state\nabsent: checkpoint.state.tmp\n" +
+			"absent: keys/checkpoint.vkey\nremoved: keys/checkpoint.key\n" +
+			"absent: writer.stop\n" +
 			"set a new tlog.origin before the next start\n" +
 			"delete the retired database by: 2027-01-04\n"
 		if f.code != 0 || f.out.String() != want || f.err.Len() != 0 {
@@ -582,27 +595,20 @@ func TestTS39_RetirePrintout(t *testing.T) {
 			f := newRetireFx(t)
 			retireNow = func() time.Time { return d.now }
 			f.run()
-			if want := "delete the retired database by: " + d.want + "\n"; !strings.HasSuffix(f.out.String(), want) {
-				t.Errorf("stdout %q; want the end %q", f.out.String(), want)
+			if want := "delete the retired database by: " + d.want + "\n"; !strings.Contains(f.out.String(), want) {
+				t.Errorf("stdout %q; want the line %q", f.out.String(), want)
 			}
 		})
 	}
 }
 
 // TestTS39_RetireNoDatabase checks that the retire does not open the database.
-// The bytes and the mtime of a file at store.path stay.
-// No -wal, -shm or -journal file appears.
+// The file at store.path moves to retired/<date>/store with its bytes and its
+// mtime. No -wal, -shm or -journal file appears.
 // The temporary files of keys/ stay.
 func TestTS39_RetireNoDatabase(t *testing.T) {
 	f := newRetireFx(t)
-	paths, err := config.LoadPaths(f.cfg, nil, netFor(true))
-	if err != nil {
-		t.Fatal(err)
-	}
-	rel, err := filepath.Rel(config.DefaultStateRoot, paths.StorePath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	rel, _ := f.rels()
 	// This is a SQLite file header with no valid page.
 	db := append([]byte("SQLite format 3\x00"), bytes.Repeat([]byte{7}, 4096)...)
 	f.put(rel, db, 0o600)
@@ -613,26 +619,34 @@ func TestTS39_RetireNoDatabase(t *testing.T) {
 	f.key(retireOrigin)
 	f.put("keys/checkpoint.key.tmp", []byte("x"), 0o600)
 	f.put("keys/checkpoint.vkey.tmp", []byte("y"), 0o644)
-	before := snapshot(t, f.dir, true)
 	if f.run(); f.code != 0 {
 		t.Fatalf("exit %d, stderr %q", f.code, f.err.String())
 	}
-	if after := snapshot(t, f.dir, true); !slices.Equal(before, after) {
-		t.Errorf("the state directory changed:\nbefore %q\nafter  %q", before, after)
+	// The temporary files of keys/ are not in the move list.
+	for _, name := range []string{"keys/checkpoint.key.tmp", "keys/checkpoint.vkey.tmp"} {
+		if !f.exists(name) {
+			t.Errorf("%s is gone", name)
+		}
 	}
-	fi, err := os.Stat(filepath.Join(f.dir, rel))
+	target := filepath.Join(f.dir, "retired", retireDay, "store", path.Base(rel))
+	fi, err := os.Stat(target)
 	if err != nil || !fi.ModTime().Equal(old) {
 		t.Errorf("the database file: %v, %v; want the old mtime", fi, err)
 	}
+	if got := f.read("retired/" + retireDay + "/store/" + path.Base(rel)); got != string(db) {
+		t.Error("the database bytes changed")
+	}
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-		if _, err := os.Lstat(filepath.Join(f.dir, rel+suffix)); err == nil {
-			t.Errorf("a %s file appeared", suffix)
+		for _, p := range []string{rel + suffix, "retired/" + retireDay + "/store/" + path.Base(rel) + suffix} {
+			if f.exists(p) {
+				t.Errorf("a %s file appeared", p)
+			}
 		}
 	}
 }
 
-// TestTS39_RetireMakesLock checks that the lock file is the one change: a run
-// with no store.lock makes it, and nothing else.
+// TestTS39_RetireMakesLock checks that a run with no store.lock makes it.
+// The only other change is the record in retired/.
 func TestTS39_RetireMakesLock(t *testing.T) {
 	f := newRetireFx(t)
 	if err := os.Remove(filepath.Join(f.dir, lockName)); err != nil {
@@ -642,8 +656,14 @@ func TestTS39_RetireMakesLock(t *testing.T) {
 	if f.run(); f.code != 0 {
 		t.Fatalf("exit %d, stderr %q", f.code, f.err.String())
 	}
-	after := snapshot(t, f.dir, false)
-	if len(after) != len(before)+1 || !strings.Contains(after[len(after)-1], lockName) {
-		t.Errorf("before %q, after %q; want only store.lock added", before, after)
+	var added []string
+	for _, l := range snapshot(t, f.dir, false) {
+		if !slices.Contains(before, l) && !strings.HasPrefix(l, f.dir+"|") &&
+			!strings.HasPrefix(l, filepath.Join(f.dir, "retired")) {
+			added = append(added, l)
+		}
+	}
+	if len(added) != 1 || !strings.HasPrefix(added[0], filepath.Join(f.dir, lockName)+"|") {
+		t.Errorf("added %q; want only store.lock outside retired/", added)
 	}
 }

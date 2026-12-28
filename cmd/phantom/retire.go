@@ -67,8 +67,9 @@ func keyCommand(args, env []string, stdout, stderr io.Writer) int {
 
 // retire runs phantom key retire for the state directory dir. It reads the
 // config with LoadPaths only, so it needs no *_env variable and holds no
-// *config.Config. It opens no database. The only file that it can make is an
-// absent store.lock. It returns the exit code: 0, or 1 for each refusal.
+// *config.Config. It opens no database. It can make an absent store.lock, and
+// after the origin check it makes the record in retired/. It returns the exit
+// code: 0, or 1 for each refusal.
 func retire(dir, cfgPath string, env []string, stdout, stderr io.Writer) int {
 	paths, err := config.LoadPaths(cfgPath, env, netFor(true))
 	if err != nil {
@@ -100,6 +101,12 @@ func retire(dir, cfgPath string, env []string, stdout, stderr io.Writer) int {
 	if !ok {
 		return 1
 	}
+	now := retireNow()
+	name, moved, line := recordRetire(root, paths.TLogOrigin, pub, now, retireList(paths))
+	if line != "" {
+		fmt.Fprintln(stderr, line)
+		return 1
+	}
 	fmt.Fprintf(stdout, "old origin: %s\n", paths.TLogOrigin)
 	if pub.Present {
 		fmt.Fprintf(stdout, "retired public key: %s\n", pub.VKey)
@@ -107,8 +114,12 @@ func retire(dir, cfgPath string, env []string, stdout, stderr io.Writer) int {
 	} else {
 		fmt.Fprintln(stdout, "retired public key: absent")
 	}
+	fmt.Fprintf(stdout, "retired directory: retired/%s\n", name)
+	for _, l := range moved {
+		fmt.Fprintln(stdout, l)
+	}
 	fmt.Fprintln(stdout, "set a new tlog.origin before the next start")
-	by := retireNow().UTC().AddDate(0, 0, retireDeleteDays)
+	by := now.UTC().AddDate(0, 0, retireDeleteDays)
 	fmt.Fprintf(stdout, "delete the retired database by: %s\n", by.Format(time.DateOnly))
 	return 0
 }
@@ -124,34 +135,91 @@ func ownsState(root *os.Root) bool {
 	return ok && uint64(st.Uid) == uint64(retireEUID())
 }
 
-// checkOrigin reads the three parts that can name an origin. They are the key,
-// the public key file and the first line of checkpoint.state.
-// It skips a part that is absent.
-// It writes one fixed line and returns false in two cases. One case is a
-// present part that names another origin. The other is a part that cannot be
-// read. Else it returns the public key part to print. That is the key if it is
-// present, else the public key file, else a part with Present false.
+// originParts are the parts that can name an origin below one directory.
+// They are the key, the public key file and the first line of checkpoint.state.
+type originParts struct {
+	key, vkey tlog.KeyPart
+	first     string
+	has       bool // checkpoint.state is present
+}
+
+// readOriginParts reads the parts below root. An absent part is skipped.
+func readOriginParts(root *os.Root) (p originParts, err error) {
+	p.key, p.vkey, err = tlog.ReadKeyParts(root)
+	if err != nil {
+		return p, err
+	}
+	p.first, p.has, err = stateOrigin(root)
+	return p, err
+}
+
+// names reports whether each present part names origin.
+func (p originParts) names(origin string) bool {
+	return (!p.key.Present || p.key.Name == origin) &&
+		(!p.vkey.Present || p.vkey.Name == origin) &&
+		(!p.has || p.first == origin)
+}
+
+// openPending opens retired/pending with the rule of the retired directory. It
+// returns nil with no error when retired/ or pending is absent.
+func openPending(root *os.Root) (*os.Root, error) {
+	rd, err := safefile.OpenRoot(root, "retired", retiredDirRule)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rd.Close()
+	pd, err := safefile.OpenRoot(rd, "pending", retiredDirRule)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return pd, err
+}
+
+// checkOrigin reads the parts that can name an origin. They are the key, the
+// public key file and the first line of checkpoint.state. It reads them at the
+// state directory and in retired/pending. An earlier run moves the public key
+// file and checkpoint.state there. A key there is read too, but no run moves
+// it there. It skips a part that is absent. It never reads retire.txt.
+// It writes one fixed line and returns false in three cases. One case is a
+// present part that names another origin. One is a part that cannot be read.
+// One is a retired/ or pending that breaks the rule of the retired directory.
+// Else it returns the public key part to print. That is the key if it is
+// present. Else it is the public key file at the state directory. Else it is
+// the one in pending, else a part with Present false.
 func checkOrigin(root *os.Root, origin string, stderr io.Writer) (tlog.KeyPart, bool) {
-	key, vkey, err := tlog.ReadKeyParts(root)
+	src, err := readOriginParts(root)
 	if err != nil {
 		fmt.Fprintln(stderr, retirePartLine)
 		return tlog.KeyPart{}, false
 	}
-	first, has, err := stateOrigin(root)
+	var moved originParts
+	pd, err := openPending(root)
 	if err != nil {
-		fmt.Fprintln(stderr, retirePartLine)
+		fmt.Fprintln(stderr, retireDirLine)
 		return tlog.KeyPart{}, false
 	}
-	if key.Present && key.Name != origin ||
-		vkey.Present && vkey.Name != origin ||
-		has && first != origin {
+	if pd != nil {
+		moved, err = readOriginParts(pd)
+		pd.Close()
+		if err != nil {
+			fmt.Fprintln(stderr, retirePartLine)
+			return tlog.KeyPart{}, false
+		}
+	}
+	if !src.names(origin) || !moved.names(origin) {
 		fmt.Fprintln(stderr, retireOriginLine)
 		return tlog.KeyPart{}, false
 	}
-	if key.Present {
-		return key, true
+	switch {
+	case src.key.Present:
+		return src.key, true
+	case src.vkey.Present:
+		return src.vkey, true
 	}
-	return vkey, true
+	return moved.vkey, true
 }
 
 // stateOrigin returns the first line of checkpoint.state. The has result
