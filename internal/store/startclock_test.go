@@ -23,7 +23,8 @@ import (
 // A writer that takes its times from S never shows it.
 func otherWall() time.Time { return time.UnixMilli(wall0).Add(40 * 24 * time.Hour) }
 
-// evSrc is a source with a wall clock 2 d after S at boot clock 0.
+// evSrc is a source with a wall clock s0 + 2 d. At boot clock 0, S is that
+// wall time.
 func evSrc(boot *atomic.Int64, fail *atomic.Bool) (sensortime.Source, int64) {
 	s0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
 	return sensortime.Source{
@@ -38,17 +39,24 @@ func evSrc(boot *atomic.Int64, fail *atomic.Bool) (sensortime.Source, int64) {
 	}, s0 + 2*24*3600*1000
 }
 
-// T-U-30: the event clock gives S, and S follows the boot clock. The wall
-// clock of the source only sets the start.
-func TestTU30EventClockGivesS(t *testing.T) {
-	var boot atomic.Int64
-	var fail atomic.Bool
-	src, s := evSrc(&boot, &fail)
-	clk, _, err := sensortime.Start(src, sensortime.StartInput{NextEvent: 1, NextSession: 1})
+// evClock starts a clock on evSrc. It gives the clock, the S of the start,
+// the boot clock and the switch that fails the boot clock.
+func evClock(t *testing.T) (*sensortime.Clock, int64, *atomic.Int64, *atomic.Bool) {
+	t.Helper()
+	boot, fail := new(atomic.Int64), new(atomic.Bool)
+	src, _ := evSrc(boot, fail)
+	clk, res, err := sensortime.Start(src, sensortime.StartInput{NextEvent: 1, NextSession: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := EventClock(clk)
+	return clk, res.State.S, boot, fail
+}
+
+// T-U-30: the event clock gives S, and S follows the boot clock. The wall
+// clock of the source only sets the start.
+func TestTU30EventClockGivesS(t *testing.T) {
+	clk, s, boot, _ := evClock(t)
+	now := EventClock(clk, s)
 	if got := now().UnixMilli(); got != s {
 		t.Fatalf("event time %d, want S %d", got, s)
 	}
@@ -62,14 +70,8 @@ func TestTU30EventClockGivesS(t *testing.T) {
 // gave. It does not give the wall clock, and the time does not move back. It
 // gives S again when the error ends.
 func TestTU30EventClockKeepsTheLastSOnAnError(t *testing.T) {
-	var boot atomic.Int64
-	var fail atomic.Bool
-	src, s := evSrc(&boot, &fail)
-	clk, _, err := sensortime.Start(src, sensortime.StartInput{NextEvent: 1, NextSession: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := EventClock(clk)
+	clk, s, boot, fail := evClock(t)
+	now := EventClock(clk, s)
 	boot.Store(int64(time.Minute))
 	last := s + time.Minute.Milliseconds()
 	if got := now().UnixMilli(); got != last {
@@ -88,32 +90,37 @@ func TestTU30EventClockKeepsTheLastSOnAnError(t *testing.T) {
 	}
 }
 
-// T-U-30: a clock that starts with an error gives the epoch, not the wall.
-func TestTU30EventClockWithNoSGivesTheEpoch(t *testing.T) {
+// T-U-30: a boot clock error at once gives the seed, the S of the start. It
+// does not give 0 or the wall clock.
+func TestTU30EventClockErrorAtOnceGivesTheSeed(t *testing.T) {
+	clk, s, _, fail := evClock(t)
+	fail.Store(true)
+	if got := EventClock(clk, s)().UnixMilli(); got != s {
+		t.Fatalf("event time %d after an error at once, want the seed %d", got, s)
+	}
+}
+
+// T-U-30: a writer with a start key gives the S of the start when the boot
+// clock fails at once.
+func TestTU30WriterEventClockStartsAtTheStartKey(t *testing.T) {
 	var boot atomic.Int64
 	var fail atomic.Bool
-	src, _ := evSrc(&boot, &fail)
-	clk, _, err := sensortime.Start(src, sensortime.StartInput{NextEvent: 1, NextSession: 1})
-	if err != nil {
+	src, s := evSrc(&boot, &fail)
+	w := newRig(t, 8).w
+	if err := w.StartClock(src); err != nil {
 		t.Fatal(err)
 	}
 	fail.Store(true)
-	if got := EventClock(clk)().UnixMilli(); got != 0 {
-		t.Fatalf("event time %d with no S, want 0", got)
+	if got := w.EventClock()().UnixMilli(); got != s {
+		t.Fatalf("event time %d after an error at once, want the S of the start %d", got, s)
 	}
 }
 
 // T-U-30: many goroutines read the event clock. Under the race detector this
 // checks the shared state, and no value is below the first S.
 func TestTU30EventClockManyGoroutines(t *testing.T) {
-	var boot atomic.Int64
-	var fail atomic.Bool
-	src, s := evSrc(&boot, &fail)
-	clk, _, err := sensortime.Start(src, sensortime.StartInput{NextEvent: 1, NextSession: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := EventClock(clk)
+	clk, s, boot, _ := evClock(t)
+	now := EventClock(clk, s)
 	var wg sync.WaitGroup
 	for g := range 8 {
 		wg.Go(func() {

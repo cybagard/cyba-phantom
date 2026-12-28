@@ -54,7 +54,7 @@ import (
 const decoyName = "decoy.host.zz"
 
 // refusedRows counts the refused events of the store of p on its own
-// connection. It gives 0 when the store cannot be read.
+// connection. It returns 0 when the store cannot be read.
 func refusedRows(p startParams) (n int) {
 	root, err := os.OpenRoot(p.Root)
 	if err != nil {
@@ -73,9 +73,9 @@ func refusedRows(p startParams) (n int) {
 }
 
 // T-U-30, T-U-18: the real serve stores a request event, a refused event and
-// their session rows with S. The wall clock of the source is 2 d after the
-// host time. At the first start, S is that wall time. So a stored time
-// from the host wall clock is 2 d before S.
+// their session rows with S. The wall clock of the source is 2 d before the
+// host time. At the first start, S is that wall time. So a stored time from
+// the host wall clock is 2 d after S.
 func TestTU30_ListenerEventsAndSessionRowsCarryS(t *testing.T) {
 	const ahead = 48 * time.Hour
 	https, plain, caAddr := openListeners(t)
@@ -86,10 +86,10 @@ func TestTU30_ListenerEventsAndSessionRowsCarryS(t *testing.T) {
 	d := realDeps
 	d.startClock = func(w *store.Writer) error {
 		src := sensortime.DefaultSource()
-		src.Wall = func() time.Time { return time.Now().Add(ahead) }
+		src.Wall = func() time.Time { return time.Now().Add(-ahead) }
 		return w.StartClock(src)
 	}
-	lo := time.Now().Add(ahead).UnixMilli()
+	lo := time.Now().Add(-ahead).UnixMilli()
 	r := launchServe(t, cfg, p, d)
 	r.waitStarted(t)
 	addr := https.Addr().String()
@@ -117,55 +117,70 @@ func TestTU30_ListenerEventsAndSessionRowsCarryS(t *testing.T) {
 	testutil.WaitFor(t, func() bool { return refusedRows(p) > 0 }, 10*time.Second)
 	r.cancel()
 	<-r.done
-	hi := time.Now().Add(ahead).UnixMilli()
+	hi := time.Now().Add(-ahead).UnixMilli()
 
 	withState(t, p, p.StorePath, func(db *sql.DB) {
 		for _, kind := range []string{"request", "refused"} {
 			var n int
-			var min, max int64
-			err := db.QueryRow("SELECT count(*), coalesce(min(ts), 0), coalesce(max(ts), 0) FROM event WHERE kind = ?", kind).Scan(&n, &min, &max)
+			var first, last int64
+			err := db.QueryRow("SELECT count(*), coalesce(min(ts), 0), coalesce(max(ts), 0) FROM event WHERE kind = ?", kind).Scan(&n, &first, &last)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if n == 0 {
 				t.Errorf("no %s event stored", kind)
 			}
-			if n > 0 && (min < lo || max > hi) {
-				t.Errorf("%s event ts in [%d, %d], want S in [%d, %d]", kind, min, max, lo, hi)
+			if n > 0 && (first < lo || last > hi) {
+				t.Errorf("%s event ts in [%d, %d], want S in [%d, %d]", kind, first, last, lo, hi)
 			}
 		}
 		var n int
-		var min, max int64
-		if err := db.QueryRow("SELECT count(*), coalesce(min(first_seen), 0), coalesce(max(last_seen), 0) FROM session").Scan(&n, &min, &max); err != nil {
+		var first, last int64
+		if err := db.QueryRow("SELECT count(*), coalesce(min(first_seen), 0), coalesce(max(last_seen), 0) FROM session").Scan(&n, &first, &last); err != nil {
 			t.Fatal(err)
 		}
 		if n == 0 {
 			t.Error("no session row stored")
 		}
-		if n > 0 && (min < lo || max > hi) {
-			t.Errorf("session times in [%d, %d], want S in [%d, %d]", min, max, lo, hi)
+		if n > 0 && (first < lo || last > hi) {
+			t.Errorf("session times in [%d, %d], want S in [%d, %d]", first, last, lo, hi)
 		}
 	})
 }
 
 // wallUse is one allowed time.Now site (ADR-043 decision 1). It has the file
 // and the function or var that holds the site. It also has the reason that
-// the site stores no time. A count of 0 means one site.
-type wallUse struct {
-	file, fn, why string
-	count         int
-}
+// the site stores no time. Each entry allows one site.
+type wallUse struct{ file, fn, why string }
 
 var wallUses = []wallUse{
-	{"cmd/phantom/main.go", "run", "bundle expires: an external time", 0},
-	{"cmd/phantom/retire.go", "retireNow", "prints a date; stores no time", 0},
-	{"internal/event/record.go", "NewEvent", "nil default; production passes S", 0},
-	{"internal/listener/server.go", "serverStart", "monotonic: elapsed time only", 0},
-	{"internal/listener/static.go", "CertSource.warnExpiry", "TLS validity", 0},
+	{"cmd/phantom/main.go", "run", "bundle expires and TLS validity: external times"},
+	{"cmd/phantom/retire.go", "retireNow", "prints a date; stores no time"},
+	{"internal/event/record.go", "NewEvent", "nil default: bait callers still pass nil"},
+	{"internal/listener/server.go", "serverStart", "monotonic: elapsed time only"},
+	{"internal/listener/static.go", "CertSource.warnExpiry", "TLS validity"},
+}
+
+// timeNames gives the local names of the "time" imports of f. A name is
+// "time", an alias, or "." for a dot import.
+func timeNames(f *ast.File) map[string]bool {
+	names := map[string]bool{}
+	for _, im := range f.Imports {
+		if p, _ := strconv.Unquote(im.Path.Value); p != "time" {
+			continue
+		}
+		name := "time"
+		if im.Name != nil {
+			name = im.Name.Name
+		}
+		names[name] = true
+	}
+	return names
 }
 
 // declName gives the name of a func ("Type.Method" for a method) or of a var.
-func declName(d ast.Decl) string {
+// A var gives the name of the spec that holds the position at.
+func declName(d ast.Decl, at token.Pos) string {
 	switch d := d.(type) {
 	case *ast.FuncDecl:
 		if d.Recv == nil || len(d.Recv.List) == 0 {
@@ -179,8 +194,8 @@ func declName(d ast.Decl) string {
 			return id.Name + "." + d.Name.Name
 		}
 	case *ast.GenDecl:
-		if len(d.Specs) > 0 {
-			if v, ok := d.Specs[0].(*ast.ValueSpec); ok {
+		for _, s := range d.Specs {
+			if v, ok := s.(*ast.ValueSpec); ok && v.Pos() <= at && at < v.End() {
 				return v.Names[0].Name
 			}
 		}
@@ -189,7 +204,8 @@ func declName(d ast.Decl) string {
 }
 
 // T-U-30: each time.Now of internal/event, internal/listener and cmd/phantom
-// is in wallUses by file and function, and has a comment.
+// is in wallUses by file and function, and has a comment. The test finds the
+// "time" import of each file, also under an alias or as a dot import.
 func TestTU30TimeNowUsesAreTheListedWallUses(t *testing.T) {
 	found := map[[2]string]int{}
 	for _, dir := range []string{".", "../../internal/event", "../../internal/listener"} {
@@ -210,25 +226,40 @@ func TestTU30TimeNowUsesAreTheListedWallUses(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			names := timeNames(f)
+			if len(names) == 0 {
+				continue
+			}
 			commented := map[int]bool{}
 			for _, g := range f.Comments {
 				for l := fset.Position(g.Pos()).Line; l <= fset.Position(g.End()).Line; l++ {
 					commented[l] = true
 				}
 			}
+			sels := map[*ast.Ident]bool{} // the Sel of each selector
 			for _, d := range f.Decls {
 				ast.Inspect(d, func(n ast.Node) bool {
-					sel, ok := n.(*ast.SelectorExpr)
-					if !ok {
+					at := token.NoPos
+					switch n := n.(type) {
+					case *ast.SelectorExpr:
+						sels[n.Sel] = true
+						if id, ok := n.X.(*ast.Ident); ok && id.Name != "." && names[id.Name] && n.Sel.Name == "Now" {
+							at = n.Pos()
+						}
+					case *ast.Ident:
+						// Dot import: an undeclared Now is time.Now.
+						if names["."] && n.Name == "Now" && n.Obj == nil && !sels[n] {
+							at = n.Pos()
+						}
+					}
+					if at == token.NoPos {
 						return true
 					}
-					if id, ok := sel.X.(*ast.Ident); ok && id.Name == "time" && sel.Sel.Name == "Now" {
-						line := fset.Position(sel.Pos()).Line
-						if !commented[line] && !commented[line-1] {
-							t.Errorf("%s:%d: time.Now has no comment on its line or the line above", file, line)
-						}
-						found[[2]string{file, declName(d)}]++
+					line := fset.Position(at).Line
+					if !commented[line] && !commented[line-1] {
+						t.Errorf("%s:%d: time.Now has no comment on its line or the line above", file, line)
 					}
+					found[[2]string{file, declName(d, at)}]++
 					return true
 				})
 			}
@@ -236,12 +267,11 @@ func TestTU30TimeNowUsesAreTheListedWallUses(t *testing.T) {
 	}
 	for _, u := range wallUses {
 		key := [2]string{u.file, u.fn}
-		n, want := found[key], max(u.count, 1)
-		switch {
+		switch n := found[key]; {
 		case n == 0:
 			t.Errorf("%s %s: the list has this entry (%s) but the code has no time.Now there", u.file, u.fn, u.why)
-		case n != want:
-			t.Errorf("%s %s: %d time.Now sites, the list says %d", u.file, u.fn, n, want)
+		case n != 1:
+			t.Errorf("%s %s: %d time.Now sites, the list says 1", u.file, u.fn, n)
 		}
 		delete(found, key)
 	}

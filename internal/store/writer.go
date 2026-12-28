@@ -186,6 +186,8 @@ type Writer struct {
 	// The fields below are for the writer goroutine, after StartClock.
 	clk *sensortime.Clock
 	src sensortime.Source
+	// startS is the S of the start key. StartClock sets it.
+	startS int64
 	// floorEvent and floorSession are the rowid floor that the writer wrote
 	// last. A key write never gives a lower floor.
 	floorEvent, floorSession int64

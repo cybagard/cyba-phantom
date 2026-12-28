@@ -46,8 +46,8 @@ func benchRecorder(b *testing.B, now event.Clock) (*recorder, *http.Request, *ev
 	return &recorder{q: q, now: now}, r, q
 }
 
-// BenchmarkRecord measures one request event. The case wall is the clock that
-// production had before S: nil, which reads time.Now. The case sensor reads S.
+// BenchmarkRecord (T-U-30) measures one request event. The case wall is the old
+// nil clock, which reads time.Now. The case sensor reads S.
 func BenchmarkRecord(b *testing.B) {
 	boot := time.Minute
 	src := sensortime.Source{
@@ -55,14 +55,14 @@ func BenchmarkRecord(b *testing.B) {
 		BootClock: func() (time.Duration, error) { return boot, nil },
 		BootID:    func() (string, error) { return "11111111-1111-4111-8111-111111111111", nil },
 	}
-	clk, _, err := sensortime.Start(src, sensortime.StartInput{NextEvent: 1, NextSession: 1})
+	clk, res, err := sensortime.Start(src, sensortime.StartInput{NextEvent: 1, NextSession: 1})
 	if err != nil {
 		b.Fatal(err)
 	}
 	for _, c := range []struct {
 		name string
 		now  event.Clock
-	}{{"wall", nil}, {"sensor", store.EventClock(clk)}} {
+	}{{"wall", nil}, {"sensor", store.EventClock(clk, res.State.S)}} {
 		b.Run(c.name, func(b *testing.B) {
 			rc, r, q := benchRecorder(b, c.now)
 			b.ReportAllocs()

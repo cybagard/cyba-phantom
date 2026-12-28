@@ -114,33 +114,32 @@ func (w *Writer) StartClock(src sensortime.Source) error {
 		return err
 	}
 	w.lastCheck = res.State.BootClock
+	w.startS = res.State.S
 	return nil
 }
 
 // EventClock returns the clock for the time of an event: S (ADR-043). Call it
-// after StartClock. It gives nil when the writer has no clock. NewEvent then
-// reads the wall clock. The store never keeps that time. A writer with no
-// clock has stopped at its start check, and it stores no event.
+// after StartClock. It gives nil when the writer has no clock. A stop marker
+// stopped it, or StartClock failed and the start refuses. NewEvent then reads
+// the wall clock.
 func (w *Writer) EventClock() event.Clock {
 	if w.clk == nil {
 		return nil
 	}
-	return EventClock(w.clk)
+	return EventClock(w.clk, w.startS)
 }
 
 // EventClock returns the function that gives the time of an event: S as a
 // time. Many goroutines can call it. A call starts no goroutine. It never reads
 // the wall clock.
 //
-// When Now returns an error, the function gives the last S that it gave. So the
-// time of an event does not move back. The writer stops on the same error, so
-// it stores no row with that time. If no S was ever read, it gives the unix
-// epoch. That is not a wall time, and the writer stores no such event.
-func EventClock(c *sensortime.Clock) event.Clock {
+// When Now returns an error, the function gives the last S that it gave. If it
+// gave none, it gives the seed. The seed is the S of the start key. So the time
+// never moves back and is never a wall time. On an error, an event can get an
+// S that lags.
+func EventClock(c *sensortime.Clock, seed int64) event.Clock {
 	var last atomic.Int64
-	if ms, err := c.Now(); err == nil {
-		last.Store(ms)
-	}
+	last.Store(seed)
 	return func() time.Time {
 		ms, err := c.Now()
 		if err != nil {

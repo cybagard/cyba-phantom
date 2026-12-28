@@ -266,9 +266,9 @@ func (s *storePart) GuardClosed() bool { return s.guardErr }
 func (s *storePart) DayKey() *session.DayKey { return s.dk }
 
 // EventClock gives the clock of the event time of the listener: S (ADR-043).
-// Call it after start. It gives nil when the store did not open. The events
-// then get the wall time of NewEvent. The drain drops them and stores no row,
-// so no stored time comes from the wall clock.
+// Call it after start. It gives nil when the store did not open or the writer
+// saw a stop marker. In both cases no row stores the wall time: the drain or
+// the stopped writer drops the event.
 func (s *storePart) EventClock() event.Clock {
 	if s.writer == nil {
 		return nil
