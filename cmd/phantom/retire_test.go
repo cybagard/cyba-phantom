@@ -139,7 +139,8 @@ func (f *retireFx) exit1(line string) {
 }
 
 // refused checks exit 1, the fixed line, no stdout and an equal snapshot.
-// The snapshot before is taken before the run.
+// The caller takes the snapshot before the run, or in a hook before the
+// refusal.
 func (f *retireFx) refused(before []string, line string) {
 	f.t.Helper()
 	f.exit1(line)
