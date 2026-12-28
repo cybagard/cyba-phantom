@@ -99,6 +99,7 @@ type Writer struct {
 	stopErr              atomic.Pointer[error] // the first error; nil while the writer runs
 	writeFailed, orphans atomic.Uint64
 	mintDups             atomic.Uint64 // mint rows that the table already had
+	cappedJumps          atomic.Uint64 // grace jumps with no row, at the cap
 	drops                DropCount
 	markerMade           atomic.Bool // writer.stop exists
 	markerLogged         atomic.Bool // the failed create has a log line
@@ -772,12 +773,13 @@ func (w *Writer) transact(ctx context.Context, conn *sql.Conn, batch []*event.Ev
 	// process. The move of the ranges and the key with the rowid floor are in
 	// this transaction. A batch that moves no end writes no key.
 	var ck sensortime.State
+	var capped bool
 	moved := w.clk != nil && minTS < w.graceAt
 	if moved {
 		if err := w.moveEnds(ctx, tx, firstEv, nextEv-1, firstSes, nextSes-1, minTS); err != nil {
 			return false, err
 		}
-		if ck, err = w.moveKey(ctx, tx, nextEv, nextSes); err != nil {
+		if ck, capped, err = w.moveKey(ctx, tx, nextEv, nextSes); err != nil {
 			return false, err
 		}
 	}
@@ -819,6 +821,9 @@ func (w *Writer) transact(ctx context.Context, conn *sql.Conn, batch []*event.Ev
 			w.graceAt = max(w.graceAt, ck.Jump.At)
 		}
 		w.keyStored(ck)
+		if capped {
+			w.cappedJump()
+		}
 	}
 	// A rolled-back batch counts no duplicate and no unlinked callback.
 	w.mintDups.Add(mints.dups)

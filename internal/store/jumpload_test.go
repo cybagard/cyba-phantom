@@ -16,19 +16,19 @@ const (
 	loadRows = 5000
 )
 
-// addNested adds 360 grace rows, as one grace jump each minute of a 6 h grace
-// gives them. Row i has the rowids 1 to n-359+i in both tables, so the ranges
-// nest. Its `at` is at0 plus i minutes. Its J is 1 h plus (i+1) times jStep.
-// The writer puts the `at` of two grace rows at least J apart. So these rows
-// are not a shape that the writer makes. The tests still hold. One call costs
-// one compare for each grace row for each entry, for any shape. The oracle
-// reads the same rows as the step.
-func addNested(tb testing.TB, db *sql.DB, n, at0, jStep int64) []graceRow {
+// addNested adds n grace rows, as one grace jump each minute gives them. A 6 h
+// grace gives 360 of them. Row i has the rowids 1 to top-n+1+i in both tables,
+// so the ranges nest. Its `at` is at0 plus i minutes. Its J is j0 plus (i+1)
+// times jStep. The writer puts the `at` of two grace rows at least J apart. So
+// these rows are not a shape that the writer makes. The tests still hold. One
+// call costs one compare for each grace row for each entry, for any shape. The
+// oracle reads the same rows as the step.
+func addNested(tb testing.TB, db *sql.DB, top int64, n int, at0, j0, jStep int64) []graceRow {
 	tb.Helper()
-	rows := make([]graceRow, 360)
+	rows := make([]graceRow, n)
 	for i := range rows {
 		k := int64(i)
-		rows[i] = graceRow{1, n - 359 + k, hourMs + (k+1)*jStep, at0 + k*minuteMs}
+		rows[i] = graceRow{1, top - int64(n) + 1 + k, j0 + (k+1)*jStep, at0 + k*minuteMs}
 		addGrace(tb, db, k+1, rows[i].from, rows[i].to, rows[i].j, rows[i].at)
 	}
 	return rows
@@ -54,7 +54,7 @@ func graceSum(rows []graceRow, id, ts int64) (sum int64) {
 // temporary B-tree.
 func TestTU27ReadPlansWithGraceRowsSearchTheirIndexes(t *testing.T) {
 	db := migrated(t)
-	addNested(t, db, loadRows, rollCutoff(1), minuteMs)
+	addNested(t, db, loadRows, 360, rollCutoff(1), hourMs, minuteMs)
 	bulkEvent("request")(t, db, 1, loadRows, rollCutoff(30))
 	bulkSession(t, db, 1, loadRows, rollCutoff(7))
 	for _, c := range []struct {
@@ -106,7 +106,7 @@ func TestTU27GraceRowsActAtTheirSum(t *testing.T) {
 				cutoff, db := rollCutoff(c.days), migrated(t)
 				// The row 359 is the last row. Its j is the J of the row 4999.
 				last := hourMs + 360*minuteMs
-				rows := addNested(t, db, loadRows, cutoff+off-last-358*minuteMs, minuteMs)
+				rows := addNested(t, db, loadRows, 360, cutoff+off-last-358*minuteMs, hourMs, minuteMs)
 				c.fill(t, db, 1, loadRows, cutoff+1)
 				var want []string
 				for _, id := range ids {
@@ -148,6 +148,10 @@ const (
 	// In 400 runs without -race, the longest call of a run took 2.4 to
 	// 4.5 ms. The bound is more than 5 times the longest of these.
 	loadCallMax = 25 * time.Millisecond
+	// loadCallMaxCapped is the bound for the case of 4 096 grace rows. It is
+	// the chunk budget of ADR-040 in real time. One step call reads all the
+	// rows, and the host load changes its time.
+	loadCallMaxCapped = 100 * time.Millisecond
 )
 
 // A loadClock reports the real elapsed time times loadFactor. It does not
@@ -224,22 +228,43 @@ func loadCheckAges(t *testing.T, db *sql.DB, grace []graceRow) {
 	}
 }
 
-// T-U-27, ADR-040: there are 360 grace rows. A run ends each chunk in its
+// T-U-27, SEC-40: the budget test runs two times. The first run has the 360
+// grace rows of a 6 h grace. The second run has 4 096 rows, the most that the
+// writer adds. The second run has a J of 1 s plus 1 ms for each row. So the
+// sums of the entries stay small. The cost of a call does not depend on J.
+func TestTU27ChunksWithGraceRowsEndInTheirBudget(t *testing.T) {
+	for _, c := range []struct {
+		rows        int
+		j0, jStep   int64
+		callMaxReal time.Duration
+	}{{360, hourMs, 1000, loadCallMax}, {4096, 1000, 1, loadCallMaxCapped}} {
+		t.Run(fmt.Sprint(c.rows, " rows"), func(t *testing.T) {
+			start := time.Now()
+			loadBudgetRun(t, c.rows, c.j0, c.jStep, c.callMaxReal)
+			t.Logf("%d rows: one pass took %v", c.rows, time.Since(start))
+		})
+	}
+}
+
+// loadBudgetRun is the run of TestTU27ChunksWithGraceRowsEndInTheirBudget for
+// rows nested grace rows.
+//
+// T-U-27, ADR-040: there are grace rows. A run ends each chunk in its
 // budget plus one step call. The test clock is the real time times loadFactor.
 // So 100 ms of budget is 20 µs of real time. The runner and the test read that
 // clock. At least 5 chunks end on the budget. Such a chunk changed fewer
 // than 1 000 rows, and it is not the last chunk of the run. No step call
 // starts after its chunk reached the budget. No chunk takes more than the
 // budget plus its last step call plus loadSlack. Without -race, one step call
-// takes less than loadCallMax of real time. With -race, the test logs the
+// takes less than callMax of real time. With -race, the test logs the
 // longest call. The probes find the step of a call by the rows that it
 // changes. Only one step can lower the count of each probe column. Each
 // corrected step has work in 2 or more chunks.
-func TestTU27ChunksWith360GraceRowsEndInTheirBudget(t *testing.T) {
+func loadBudgetRun(t *testing.T, rows int, j0, jStep int64, callMax time.Duration) {
 	r := newRig(t, 8)
 	clk := &loadClock{t0: time.Now()}
 	r.w.clock = clk.now
-	grace := addNested(t, r.db, 4500, rollTDel.UnixMilli()-6*hourMs, 1000)
+	grace := addNested(t, r.db, 4500, rows, rollTDel.UnixMilli()-6*hourMs, j0, jStep)
 	bulkEvent("refused")(t, r.db, 1, 1500, rollCutoff(60))
 	addEvents(t, r.db, "callback", 1500, rollCutoff(120), 1, nil, nil)
 	addEvents(t, r.db, "callback", 1500, rollCutoff(60), 1, nil, nil)
@@ -326,8 +351,8 @@ func TestTU27ChunksWith360GraceRowsEndInTheirBudget(t *testing.T) {
 	if onBudget < 5 {
 		t.Errorf("%d chunks end on the budget, want 5 or more", onBudget)
 	}
-	if !loadRace && longCall >= loadCallMax {
-		t.Errorf("one step call took %v, want less than %v", longCall, loadCallMax)
+	if !loadRace && longCall >= callMax {
+		t.Errorf("one step call took %v, want less than %v", longCall, callMax)
 	}
 	for s, name := range correctedNames {
 		if work[s] < 2 {
