@@ -118,7 +118,7 @@ func ReadKeyParts(root *os.Root) (key, vkey KeyPart, err error) {
 		if derr != nil {
 			return KeyPart{}, vkey, errRead
 		}
-		key = KeyPart{true, signer.Name(), signer.KeyHash(), text}
+		key = KeyPart{Present: true, Name: signer.Name(), Hash: signer.KeyHash(), VKey: text}
 	case !missing(err):
 		return key, vkey, errRead
 	}
@@ -126,11 +126,16 @@ func ReadKeyParts(root *os.Root) (key, vkey KeyPart, err error) {
 	switch {
 	case err == nil:
 		text := strings.TrimSpace(string(b))
+		// The text goes to an output. A byte that is not printable ASCII, a
+		// CR, an LF, a tab or a space inside the text, is an error.
+		if strings.IndexFunc(text, func(r rune) bool { return r < 0x21 || r > 0x7e }) >= 0 {
+			return key, KeyPart{}, errRead
+		}
 		v, verr := note.NewVerifier(text)
 		if verr != nil {
 			return key, KeyPart{}, errRead
 		}
-		vkey = KeyPart{true, v.Name(), v.KeyHash(), text}
+		vkey = KeyPart{Present: true, Name: v.Name(), Hash: v.KeyHash(), VKey: text}
 	case !missing(err):
 		return key, vkey, errRead
 	}

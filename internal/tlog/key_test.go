@@ -1337,10 +1337,10 @@ func listTree(t *testing.T, dir string) []string {
 	return out
 }
 
-// TestReadKeyParts checks the result for each part: the derived public key,
-// the public key file, or nothing. It also checks that no file changes.
+// TestTS39_ReadKeyParts checks the result for each part: the derived public
+// key, the public key file, or nothing. It also checks that no file changes.
 // The requirement is SEC-46.
-func TestReadKeyParts(t *testing.T) {
+func TestTS39_ReadKeyParts(t *testing.T) {
 	skey, vkey, err := note.GenerateKey(rand.Reader, testOrigin)
 	if err != nil {
 		t.Fatal(err)
@@ -1396,6 +1396,11 @@ func TestReadKeyParts(t *testing.T) {
 			"key bad base64": func(dir string) { putKey(t, dir, "PRIVATE+KEY+a+00000000+@@@@\n", 0o600) },
 			"vkey bad text":  func(dir string) { putVKey(t, dir, "not a key\n") },
 			"vkey too large": func(dir string) { putVKey(t, dir, strings.Repeat("a", maxKeySize+1)) },
+			"vkey LF inside": func(dir string) { putVKey(t, dir, vkey[:len(vkey)-8]+"\n"+vkey[len(vkey)-8:]+"\n") },
+			"vkey CR inside": func(dir string) { putVKey(t, dir, vkey[:len(vkey)-8]+"\r"+vkey[len(vkey)-8:]+"\n") },
+			"vkey space inside": func(dir string) {
+				putVKey(t, dir, vkey[:len(vkey)-8]+" "+vkey[len(vkey)-8:]+"\n")
+			},
 			"key is a symlink": func(dir string) {
 				putKey(t, dir, skey, 0o600)
 				p := filepath.Join(dir, keyName)
