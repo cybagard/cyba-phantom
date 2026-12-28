@@ -85,7 +85,7 @@ func TestTS39_RetireRecord(t *testing.T) {
 				}
 				vkey, hash = v, s.KeyHash()
 			}
-			if f.run(); f.code != 0 || !strings.HasSuffix(f.out.String(), "retired directory: retired/"+retireDay+"\n") {
+			if f.run(); f.code != 0 || !strings.Contains(f.out.String(), "retired directory: retired/"+retireDay+"\n") {
 				t.Fatalf("exit %d, stdout %q, stderr %q", f.code, f.out.String(), f.err.String())
 			}
 			f.mode("retired", os.ModeDir|0o700)
@@ -211,7 +211,7 @@ func TestTS39_RetireName(t *testing.T) {
 		f.run()
 		f.cfg = writeFile(t, strings.Replace(validBody(t), "origin: test/origin", "origin: second/origin", 1))
 		f.run()
-		if f.code != 0 || !strings.HasSuffix(f.out.String(), "retired directory: retired/"+retireDay+".2\n") {
+		if f.code != 0 || !strings.Contains(f.out.String(), "retired directory: retired/"+retireDay+".2\n") {
 			t.Fatalf("exit %d, stdout %q, stderr %q", f.code, f.out.String(), f.err.String())
 		}
 		if f.read("retired/"+retireDay+"/retire.txt") == f.read("retired/"+retireDay+".2/retire.txt") {
@@ -231,7 +231,7 @@ func TestTS39_RetireName(t *testing.T) {
 	t.Run("the name .99 is the last", func(t *testing.T) {
 		f := newRetireFx(t)
 		taken(f, 98)
-		if f.run(); f.code != 0 || !strings.HasSuffix(f.out.String(), "retired/"+retireDay+".99\n") {
+		if f.run(); f.code != 0 || !strings.Contains(f.out.String(), "retired/"+retireDay+".99\n") {
 			t.Errorf("exit %d, stdout %q, stderr %q", f.code, f.out.String(), f.err.String())
 		}
 	})

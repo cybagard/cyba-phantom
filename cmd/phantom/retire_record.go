@@ -59,52 +59,58 @@ func parseOrigins(data []byte) ([]string, bool) {
 }
 
 // recordRetire makes retired/pending, writes retire.txt and adds the origin
-// to retired/origins. Then it renames retired/pending to retired/<date>. It
-// returns the name of the new directory, or the fixed line of a refusal. A
-// failure after a change leaves retired/pending. When retired/pending exists,
+// to retired/origins. Then it does the moves of the list into retired/pending
+// and renames retired/pending to retired/<date>. It returns the name of the
+// new directory and the line of each entry. A refusal gives its fixed line
+// instead. A failure after a change leaves retired/pending. When it exists,
 // the run resumes into it. It keeps retire.txt and never reads it.
-func recordRetire(root *os.Root, origin string, pub tlog.KeyPart, now time.Time) (string, string) {
+func recordRetire(root *os.Root, origin string, pub tlog.KeyPart, now time.Time, list []retireEntry) (string, []string, string) {
 	rd, err := openOrMake(root, "retired", stateSyncRule)
 	if err != nil {
-		return "", retireDirLine
+		return "", nil, retireDirLine
 	}
 	defer rd.Close()
 	data, err := safefile.ReadFile(rd, "origins", retiredOriginsRule)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return "", retireOriginsLine
+		return "", nil, retireOriginsLine
 	}
 	known, ok := parseOrigins(data)
 	if err == nil && !ok {
-		return "", retireOriginsLine
+		return "", nil, retireOriginsLine
 	}
 	has := slices.Contains(known, origin)
 	_, perr := rd.Lstat("pending")
 	resume := perr == nil
 	if perr != nil && !errors.Is(perr, fs.ErrNotExist) {
-		return "", retireDirLine
+		return "", nil, retireDirLine
 	}
 	if !resume && has {
-		return "", retireDoneLine
+		return "", nil, retireDoneLine
 	}
 	if !has && int64(len(data)+len(origin)+1) > retiredOriginsRule.MaxSize {
-		return "", retireOriginsLine
+		return "", nil, retireOriginsLine
 	}
 	pd, err := openOrMake(rd, "pending", retiredDirRule)
 	if err != nil {
-		return "", retireDirLine
+		return "", nil, retireDirLine
 	}
+	defer pd.Close()
 	err = safefile.CreateNew(pd, "retire.txt", retireText(origin, pub, now), retireWrite)
-	pd.Close()
 	if err != nil && !errors.Is(err, safefile.ErrExist) {
-		return "", retireDirLine
+		return "", nil, retireDirLine
 	}
 	if !has {
 		err = safefile.Replace(rd, "origins", append(data, origin+"\n"...), retireWrite)
 		if err != nil {
-			return "", retireOriginsLine
+			return "", nil, retireOriginsLine
 		}
 	}
-	return finishRetire(rd, now)
+	lines, line := moveEntries(root, pd, list)
+	if line != "" {
+		return "", nil, line
+	}
+	name, line := finishRetire(rd, now)
+	return name, lines, line
 }
 
 // openOrMake opens the directory name below root with the rule of the retired
