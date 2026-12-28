@@ -50,10 +50,11 @@ func main() {
 //   - In serve mode, a serve call ends with an error.
 //   - With key retire, the config does not load, or the user does not own
 //     the state directory.
-//   - With key retire, the state directory cannot be opened, or a sensor
-//     runs on it, or the store lock cannot be taken.
-//   - With key retire, a key part or the signer state names another origin,
-//     or cannot be read.
+//   - With key retire, the state directory cannot be opened.
+//   - With key retire, a sensor runs on the state directory.
+//   - With key retire, the store lock cannot be taken.
+//   - With key retire, a key part or the signer state names another origin.
+//   - With key retire, a key part or the signer state cannot be read.
 //
 // Exit code 0 means one of these causes:
 //   - With --check, the config is valid.

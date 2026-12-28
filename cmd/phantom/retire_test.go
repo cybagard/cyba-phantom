@@ -22,8 +22,9 @@ import (
 
 const retireOrigin = "test/origin" // the tlog.origin of validBody
 
-// The fixed stderr lines, as full text. A test compares with this text and not
-// with the constant of the command, so a change of the text fails a test.
+// The fixed stderr lines, as full text. A test compares with this text.
+// It does not compare with the constant of the command.
+// So a change of the text fails a test.
 const (
 	wantNotOwner = "phantom: key retire: run as the owner of the state directory"
 	wantState    = "phantom: key retire: the state directory cannot be opened"
