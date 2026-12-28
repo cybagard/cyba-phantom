@@ -571,7 +571,7 @@ func runSteps(st, tDel, tPriv time.Time, ip, raw, events int) []retentionStep {
 // of S. The mark step takes `st`, the S at the start of the run. The clock_jump
 // delete reads *known when it runs: the largest clock_jump id at StartClock
 // (see newJumpExpireStep). A nil known gives no protected row. The mint step
-// calls `stored` at its first call (see newMintStep).
+// calls `stored` at each call (see newMintStep).
 func runStepsKnown(st, tDel, tPriv time.Time, ip, raw, events int, known *int64, stored func() (time.Time, error)) []retentionStep {
 	return []retentionStep{
 		newRollupStep(tDel, raw),

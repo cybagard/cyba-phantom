@@ -470,9 +470,9 @@ func stepRuns(t *testing.T, db *sql.DB, step retentionStep) (int, error) {
 	return step(endedCtx(), tx, chunkRows)
 }
 
-// T-S-34: a run that crosses a unit boundary keeps the units that it mints. S
-// is in unit u at the start and in unit u + 1 at the step. The step reads the
-// clock at its first call, one time. It does not read the clock at its
+// T-S-34: a run that crosses a unit boundary keeps the units that the sensor
+// mints. S is in unit u at the start and in unit u + 1 at the step. The step
+// reads the clock at each call. It does not read the clock at its
 // construction. Lo is from the S of the start, so the unit lo stays.
 func TestTS34MintRunThatCrossesAUnitBoundary(t *testing.T) {
 	const u = 400_000
@@ -488,8 +488,161 @@ func TestTS34MintRunThatCrossesAUnitBoundary(t *testing.T) {
 	}
 	callWithin(t, db, step, chunkRows)
 	callWithin(t, db, step, chunkRows)
-	if got, want := unitsLeft(t, db), wantUnits(u-mintDays, u, u+1, u+7); got != want || calls != 1 {
-		t.Fatalf("units left %q, %d clock reads; want %q and 1", got, calls, want)
+	if got, want := unitsLeft(t, db), wantUnits(u-mintDays, u, u+1, u+7); got != want || calls != 2 {
+		t.Fatalf("units left %q, %d clock reads; want %q and 2", got, calls, want)
+	}
+}
+
+// T-S-34: the step reads S at each call. After the first call, the sensor
+// stores rows in a later set_id, and S moves 7 units, 1 d or 20 d on. The rows
+// of the unit of S and of the unit + 6 stay. The row of the unit + 7 goes. When
+// the clock then steps back, the end of the window does not go back: a row at
+// the later end + 6 stays. An error of the clock at a later call is the error
+// of that call, and no row goes.
+func TestTS34MintReadsSAtEachCall(t *testing.T) {
+	const u = 400_000
+	for _, adv := range []int{7, 144, 2880} {
+		t.Run(fmt.Sprint(adv, " units later"), func(t *testing.T) {
+			db := migrated(t)
+			addMintRow(t, db, 1, u-mintDays-1, 0, 0)
+			addMintRow(t, db, 1, u-mintDays-2, 0, 0)
+			now := unitTime(u)
+			step := newMintStep(unitTime(u), 30, func() (time.Time, error) { return now, nil })
+			if n := callWithin(t, db, step, 1); n != 1 {
+				t.Fatalf("first call returned %d, want 1", n)
+			}
+			now = unitTime(u + adv)
+			for _, d := range []int{0, 6, 7} {
+				addMintRow(t, db, 2, int64(u+adv+d), 0, 0)
+			}
+			callWithin(t, db, step, chunkRows)
+			want := fmt.Sprintf("02/%d/0 02/%d/0", u+adv, u+adv+6)
+			if got := mintLeft(t, db); got != want {
+				t.Fatalf("rows left %q, want %q", got, want)
+			}
+		})
+	}
+	t.Run("clock steps back", func(t *testing.T) {
+		db := migrated(t)
+		now := unitTime(u + 144)
+		step := newMintStep(unitTime(u), 30, func() (time.Time, error) { return now, nil })
+		callWithin(t, db, step, chunkRows)
+		addMintRow(t, db, 2, u+144+6, 0, 0)
+		addMintRow(t, db, 2, u+144+7, 0, 0)
+		now = unitTime(u)
+		callWithin(t, db, step, chunkRows)
+		if got, want := mintLeft(t, db), fmt.Sprintf("02/%d/0", u+144+6); got != want {
+			t.Fatalf("rows left %q, want %q", got, want)
+		}
+	})
+	t.Run("clock error at a later call", func(t *testing.T) {
+		db := migrated(t)
+		addUnitPairs(t, db, u-mintDays-1, u-mintDays-2)
+		bad := errors.New("no clock")
+		var fail bool
+		step := newMintStep(unitTime(u), 30, func() (time.Time, error) {
+			if fail {
+				return time.Time{}, bad
+			}
+			return unitTime(u), nil
+		})
+		callWithin(t, db, step, 2)
+		fail = true
+		tx, err := db.Begin()
+		check(t, err)
+		n, err := step(context.Background(), tx, chunkRows)
+		check(t, tx.Rollback())
+		if n != 0 || !errors.Is(err, bad) {
+			t.Fatalf("step returned %d, %v; want 0 and the clock error", n, err)
+		}
+		if n := count(t, db, "SELECT count(*) FROM mint"); n != 2 {
+			t.Fatalf("%d rows left, want 2", n)
+		}
+	})
+}
+
+// T-S-34: a run of the writer, with the S of its clock. The sensor stores rows
+// between two chunks of the mint step, and S moves 100 min, 10 units. The step
+// uses the new S. The rows at the unit of S and at the unit + 6 stay. The row
+// at the unit + 7 goes. A step with the S of the run start deletes them. This
+// test also fails when the run gives the step a clock that returns the S of the
+// run start, in place of the clock of the writer.
+func TestTS34MintRunKeepsRowsStoredBetweenChunks(t *testing.T) {
+	start := token.Epoch().Add(500_000 * 10 * time.Minute)
+	k := sSchedule(t, start, time.UTC)
+	u := int64(token.Unit(start))
+	addMintRows(t, k.r.db, 1, u-mintDays-1, chunkRows)
+	addMintRows(t, k.r.db, 1, u-mintDays-2, chunkRows)
+	addMintRow(t, k.r.db, 3, u, 0, 0)
+	var calls int
+	serve := serveWithRun(k.r)
+	k.s.run = func(ctx context.Context, steps []retentionStep) error {
+		// The mint step is the 11th step, before the mark step.
+		mint := steps[10]
+		steps[10] = func(c context.Context, tx *sql.Tx, limit int) (int, error) {
+			if calls++; calls == 2 {
+				k.f.at(100 * time.Minute)
+				for _, unit := range []int64{u + 10, u + 16, u + 17} {
+					if _, err := tx.ExecContext(c, "INSERT INTO mint VALUES (x'02', ?, 0, 10, 's', 0)", unit); err != nil {
+						return 0, err
+					}
+				}
+			}
+			return mint(c, tx, limit)
+		}
+		return serve(ctx, steps)
+	}
+	k.s.runOnce(context.Background())
+	want := fmt.Sprintf("02/%d/0 02/%d/0 03/%d/0", u+10, u+16, u)
+	if got := mintLeft(t, k.r.db); got != want || calls != 3 {
+		t.Fatalf("rows left %q after %d calls, want %q after 3", got, calls, want)
+	}
+}
+
+// T-S-34: a clock error at the mint step of a run stops the writer. The error
+// of the run is the fixed database error of the writer. No row goes.
+func TestTS34MintClockErrorStopsTheWriter(t *testing.T) {
+	const u = 400_000
+	r, _ := rollRig(t, newMintStep(unitTime(u), 30, func() (time.Time, error) {
+		return time.Time{}, errors.New("no clock")
+	}))
+	addUnitPairs(t, r.db, u-mintDays-1, u)
+	err := r.runDirect()
+	if err == nil || err.Error() != "store: writer database write failed" || r.w.Healthy() {
+		t.Fatalf("run error %v, healthy %v; want the writer database error and a stopped writer", err, r.w.Healthy())
+	}
+	if got, want := unitsLeft(t, r.db), wantUnits(u-mintDays-1, u); got != want {
+		t.Fatalf("units left %q, want %q", got, want)
+	}
+}
+
+// T-S-34: the ranges that are outside the window are in ascending unit number.
+// In the wrap case, the range from 0 is first. The step with a limit of 1 then
+// deletes unit 0 before unit 2^20 - 1.
+func TestTS34MintOutsideRangesAreAscending(t *testing.T) {
+	const top = event.MintUnitLimit
+	for _, c := range []struct {
+		name   string
+		lo, hi uint32
+		want   [][2]int64
+	}{
+		{"window inside", 100, 200, [][2]int64{{0, 99}, {201, top - 1}}},
+		{"window over the wrap", top - 10, 5, [][2]int64{{6, top - 11}}},
+		{"window at the start", 0, 5, [][2]int64{{6, top - 1}}},
+	} {
+		if got := mintOutside(c.lo, c.hi); !slices.Equal(got, c.want) {
+			t.Errorf("%s: ranges %v, want %v", c.name, got, c.want)
+		}
+	}
+	const u = 400_000
+	db := migrated(t)
+	addUnitPairs(t, db, top-1, 0)
+	step := newMintStep(unitTime(u), 30, fixedS(unitTime(u)))
+	if n := callWithin(t, db, step, 2); n != 2 {
+		t.Fatalf("first call returned %d, want 2", n)
+	}
+	if got, want := unitsLeft(t, db), wantUnits(top-1); got != want {
+		t.Fatalf("units left %q, want %q", got, want)
 	}
 }
 
@@ -552,7 +705,8 @@ func TestTS34MintClockEdges(t *testing.T) {
 	from := boundary.Add(-30 * 24 * time.Hour)
 	lo := int64(token.Unit(from))
 	t.Run("window of all units", func(t *testing.T) {
-		// The second S is so late that the units of the window wrap twice.
+		// The second S is 5000 units after the first edge. The window goes once
+		// round all units and 5000 units more.
 		for _, late := range []time.Duration{0, 5000 * 10 * time.Minute} {
 			db := migrated(t)
 			addUnitPairs(t, db, 1, lo-1, lo, 500_000)
@@ -621,9 +775,9 @@ func TestTS34MintEarlyEndLeavesUnitsWhole(t *testing.T) {
 }
 
 // T-S-34: four set_ids, one of them with no row to delete, and a limit of 4.
-// The position crosses set_ids and chunks. The window is units 3 to 4329, so
-// each set_id has rows in both unit ranges outside it. The calls return the
-// rows that they deleted.
+// The position crosses set_ids and chunks. The window is units 3 to 4329. Sets
+// 1, 2 and 4 have rows in both unit ranges outside it. Set 3 has rows inside
+// it only. The calls return the rows that they deleted.
 func TestTS34MintPositionCrossesSetsAndChunks(t *testing.T) {
 	db := migrated(t)
 	for set := byte(1); set <= 4; set++ {

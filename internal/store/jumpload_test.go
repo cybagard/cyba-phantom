@@ -283,7 +283,7 @@ func loadBudgetRun(t *testing.T, rows int, j0, jStep int64, callMax time.Duratio
 		check(t, tx.QueryRow(loadProbeSQL, cut).Scan(&v[0], &v[1], &v[2], &v[3], &v[4]))
 		return v
 	}
-	steps := runStepsKnown(rollTDel, rollTDel, rollTDel, 7, 30, 90, nil, func() (time.Time, error) { return rollTDel, nil })
+	steps := runStepsKnown(rollTDel, rollTDel, rollTDel, 7, 30, 90, nil, fixedS(rollTDel))
 	for i, step := range steps {
 		steps[i] = func(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
 			if len(chunks) == 0 {

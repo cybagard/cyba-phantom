@@ -153,7 +153,8 @@ func newJumpRawDeleteStep(tDel time.Time, days int) retentionStep {
 // mintOutside returns the unit ranges, both ends included, that are outside the
 // window of units from lo to hi. Units are modulo 2^20. A unit u is outside
 // when (u - lo) mod 2^20 is more than (hi - lo) mod 2^20. The ranges are in
-// ascending order. A window of all units has no range outside.
+// ascending unit number. In the wrap case, the range from 0 is first. A window
+// of all units has no range outside.
 func mintOutside(lo, hi uint32) [][2]int64 {
 	const mask = event.MintUnitLimit - 1
 	from, to := (int64(hi)+1)&mask, (int64(lo)-1)&mask
@@ -167,7 +168,8 @@ func mintOutside(lo, hi uint32) [][2]int64 {
 }
 
 // mintFresh is the number of units after the unit of S that the window keeps.
-// A run that crosses a unit boundary thus keeps the units that it mints.
+// The + 6 keeps the units that the sensor mints while the run goes. It keeps
+// them until S of the latest read is 1 h later.
 const mintFresh = 6
 
 // mintAll is the age from which the window holds each unit: 2^20 - 7 units of
@@ -176,20 +178,25 @@ const mintAll = (event.MintUnitLimit - mintFresh - 1) * 10 * time.Minute
 
 // newMintStep returns the step that deletes the mint rows of the units outside
 // a window (SEC-39, FR-11). The window starts at the unit of tStart minus
-// `days` x 24 h. It ends at the unit of S at the first call, plus 6. Both ends
-// are in the window. Units are modulo 2^20. Here tStart is the S of the run
-// start. The step reads S with `stored`, at its first call only. It uses the
-// later of that S and tStart, as a writer with no clock can step back.
+// `days` x 24 h. It ends at the unit of the latest S, plus 6. Both ends are in
+// the window. Units are modulo 2^20. Here tStart is the S of the run start. The
+// step reads S with `stored` at each call. The latest S is the latest of tStart
+// and each S read. A writer with no clock can step back. The end of the window
+// thus does not go back. The step makes the ranges again at each call, before
+// its first statement.
 //
 // The step deletes no row, and runs no statement, in two cases. In the first
 // case, tStart is before the token epoch. The step then does not read S. In
-// the second case, S is 2^20 - 7 units of 10 min or more after the window
-// start. The window then holds each unit. An error of `stored` is the error of
-// the first call.
+// the second case, the latest S is 2^20 - 7 units of 10 min or more after the
+// window start. The window then holds each unit. An error of `stored` is the
+// error of the call, at each call.
 //
 // The step works for each set_id in turn. It keeps the position of the set_id
-// in memory. For each set_id and each range of mintOutside, oldest unit first,
-// it finds the next unit. It counts the rows of the unit, at most one more
+// in memory. The units outside the window only get fewer. A unit that an
+// earlier call deleted stays outside, or goes into the window with no row.
+// For each set_id, it goes through the ranges of mintOutside. In each range
+// it finds the units in ascending unit number. In the wrap case, the range
+// from 0 goes first. It counts the rows of the unit, at most one more
 // than the rows that the call can still delete. A unit that fits is deleted
 // whole, in one statement. A unit that does not fit is not deleted. The call
 // then returns `limit`. The next chunk starts the step again with a full
@@ -213,27 +220,26 @@ func newMintStep(tStart time.Time, days int, stored func() (time.Time, error)) r
 	if !ok {
 		return rollupRefused
 	}
-	var begun bool
-	var ranges [][2]int64
+	// The end of the window is the latest S that the step has read. It never
+	// goes back.
+	tMint := tStart
 	// A text is below each blob, so it is before the first set_id.
 	var set any = ""
 	return func(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
-		if !begun {
-			if tStart.Before(token.Epoch()) {
-				return 0, nil
-			}
-			tMint, err := stored()
-			if err != nil {
-				return 0, err
-			}
-			if tMint.Before(tStart) {
-				tMint = tStart
-			}
-			begun = true
-			from := time.UnixMilli(cutoff)
-			if tMint.Sub(from) < mintAll {
-				ranges = mintOutside(token.Unit(from), token.Unit(tMint)+mintFresh)
-			}
+		if tStart.Before(token.Epoch()) {
+			return 0, nil
+		}
+		now, err := stored()
+		if err != nil {
+			return 0, err
+		}
+		if now.After(tMint) {
+			tMint = now
+		}
+		var ranges [][2]int64
+		from := time.UnixMilli(cutoff)
+		if tMint.Sub(from) < mintAll {
+			ranges = mintOutside(token.Unit(from), token.Unit(tMint)+mintFresh)
 		}
 		if len(ranges) == 0 {
 			return 0, nil
