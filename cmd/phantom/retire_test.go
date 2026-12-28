@@ -185,8 +185,8 @@ func TestTS39_RetireConfig(t *testing.T) {
 	}
 }
 
-// TestTS39_RetireOwner checks that a user other than the owner of the state
-// directory is refused, also root, and that no file is made.
+// TestTS39_RetireOwner checks that a user other than the owner is refused.
+// This holds for root too. The refused run makes no file.
 func TestTS39_RetireOwner(t *testing.T) {
 	f := newRetireFx(t)
 	if err := os.Remove(filepath.Join(f.dir, lockName)); err != nil {
