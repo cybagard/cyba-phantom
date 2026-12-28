@@ -54,7 +54,7 @@ import (
 const decoyName = "decoy.host.zz"
 
 // refusedRows counts the refused events of the store of p on its own
-// connection. It returns 0 when the store cannot be read.
+// connection. It returns 0 when it cannot read the store.
 func refusedRows(p startParams) (n int) {
 	root, err := os.OpenRoot(p.Root)
 	if err != nil {

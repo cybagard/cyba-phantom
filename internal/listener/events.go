@@ -14,7 +14,8 @@ import (
 type recorder struct {
 	q *event.Queue
 	// now is the clock of the event time. Production sets S. Nil is the wall
-	// clock. With no S the store has no writer, so it stores no wall time.
+	// clock. With no S, the store did not open or its writer stopped, so no
+	// row stores the wall time.
 	now  event.Clock
 	errs atomic.Uint64 // requests for which NewEvent returned an error
 }
