@@ -32,7 +32,8 @@ const (
 )
 
 // retireDeleteDays is the number of days from the retire to the delete-by
-// date. After it, each raw address in the retired database is old enough.
+// date. After it, each raw address in the retired database is older than 7
+// days, the raw address limit.
 const retireDeleteDays = 7
 
 // retireRoot is the state directory of the retire. Only tests change it.
@@ -54,7 +55,8 @@ var stateFileRule = safefile.Rule{
 // keyCommand runs the key commands. The caller gives the arguments after
 // "key". Each form other than "retire <config-path>" is a usage error.
 func keyCommand(args, env []string, stdout, stderr io.Writer) int {
-	if len(args) != 2 || args[0] != "retire" || strings.HasPrefix(args[1], "-") {
+	if len(args) != 2 || args[0] != "retire" || args[1] == "" ||
+		strings.HasPrefix(args[1], "-") {
 		fmt.Fprintln(stderr, retireUsage)
 		return 2
 	}
@@ -77,7 +79,7 @@ func retire(dir, cfgPath string, env []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer root.Close()
-	// The owner check comes first, so a refused user makes no file.
+	// The owner check comes before the lock, so a refused user makes no file.
 	if !ownsState(root) {
 		fmt.Fprintln(stderr, retireNotOwner)
 		return 1
@@ -95,9 +97,6 @@ func retire(dir, cfgPath string, env []string, stdout, stderr io.Writer) int {
 	pub, ok := checkOrigin(root, paths.TLogOrigin, stderr)
 	if !ok {
 		return 1
-	}
-	if pub == nil {
-		pub = &tlog.KeyPart{}
 	}
 	fmt.Fprintf(stdout, "old origin: %s\n", paths.TLogOrigin)
 	if pub.Present {
@@ -129,35 +128,32 @@ func ownsState(root *os.Root) bool {
 // It writes one fixed line and returns false in two cases. One case is a
 // present part that names another origin. The other is a part that cannot be
 // read. Else it returns the public key part to print. That is the key if it is
-// present, else the public key file, else nil.
-func checkOrigin(root *os.Root, origin string, stderr io.Writer) (*tlog.KeyPart, bool) {
+// present, else the public key file, else a part with Present false.
+func checkOrigin(root *os.Root, origin string, stderr io.Writer) (tlog.KeyPart, bool) {
 	key, vkey, err := tlog.ReadKeyParts(root)
 	if err != nil {
 		fmt.Fprintln(stderr, retirePartLine)
-		return nil, false
+		return tlog.KeyPart{}, false
 	}
 	first, has, err := stateOrigin(root)
 	if err != nil {
 		fmt.Fprintln(stderr, retirePartLine)
-		return nil, false
+		return tlog.KeyPart{}, false
 	}
 	if key.Present && key.Name != origin ||
 		vkey.Present && vkey.Name != origin ||
 		has && first != origin {
 		fmt.Fprintln(stderr, retireOriginLine)
-		return nil, false
+		return tlog.KeyPart{}, false
 	}
-	switch {
-	case key.Present:
-		return &key, true
-	case vkey.Present:
-		return &vkey, true
+	if key.Present {
+		return key, true
 	}
-	return nil, true
+	return vkey, true
 }
 
-// stateOrigin returns the first line of checkpoint.state. The result has has
-// false when the file is absent. A file with no line is an error.
+// stateOrigin returns the first line of checkpoint.state. The has result
+// is false when the file is absent. A file with no line is an error.
 func stateOrigin(root *os.Root) (first string, has bool, err error) {
 	b, err := safefile.ReadFile(root, "checkpoint.state", stateFileRule)
 	if errors.Is(err, safefile.ErrExamine) && errors.Is(err, fs.ErrNotExist) {
