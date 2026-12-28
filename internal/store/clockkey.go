@@ -27,9 +27,16 @@ const (
 	// id of this value leaves no next id.
 	lastJumpID = 9223372036854
 
+	// maxJumpRows is the row cap of clock_jump (SEC-40). A grace jump adds its
+	// row only while clock_jump has fewer rows than this. The count has all
+	// rows, also reset rows. One step call reads every row, so the cap bounds
+	// its time and its memory.
+	maxJumpRows = 4096
+
 	maxEventSQL    = "SELECT coalesce(max(id), 0) FROM event"
 	maxSessionSQL  = "SELECT coalesce(max(rowid), 0) FROM session"
 	maxJumpSQL     = "SELECT coalesce(max(id), 0) FROM clock_jump"
+	countJumpSQL   = "SELECT count(*) FROM clock_jump"
 	insertJumpSQL  = "INSERT INTO clock_jump (id, event_from, event_to, session_from, session_to, j, at) VALUES (?, ?, ?, ?, ?, ?, ?)"
 	readSensorTime = "SELECT value FROM meta WHERE key = '" + sensorTimeKey + "'"
 )
@@ -132,11 +139,12 @@ func (w *Writer) runStart() error {
 }
 
 // writeKey writes the key of st in one transaction. A grace jump adds its
-// clock_jump row in the same transaction. The rowid floor of the key is the
-// largest of four values. One is the floor that the writer wrote last. One is
-// the next rowid of event and of session in memory. One is the floor of st.
-// One is the largest rowid plus 1. A largest rowid of math.MaxInt64 has no next
-// rowid. The write then returns a fixed error and changes nothing.
+// clock_jump row in the same transaction, unless the table is at its row cap.
+// The rowid floor of the key is the largest of four values. One is the floor
+// that the writer wrote last. One is the next rowid of event and of session in
+// memory. One is the floor of st. One is the largest rowid plus 1. A largest
+// rowid of math.MaxInt64 has no next rowid. The write then returns a fixed
+// error and changes nothing.
 //
 // The write sets synchronous=FULL on the connection before BEGIN, and NORMAL
 // again after the transaction has ended, as storeRow does. A failure to set
@@ -184,7 +192,8 @@ func (w *Writer) writeKey(st sensortime.State, jump *sensortime.JumpResult) (err
 	}
 	st.NextEvent = max(w.floorEvent, w.nextEvent, st.NextEvent, ev+1)
 	st.NextSession = max(w.floorSession, w.nextSession, st.NextSession, ses+1)
-	if err := insertGrace(ctx, tx, st, jump); err != nil {
+	capped, err := insertGrace(ctx, tx, st, jump)
+	if err != nil {
 		return err
 	}
 	v, err := st.Encode()
@@ -208,29 +217,57 @@ func (w *Writer) writeKey(st sensortime.State, jump *sensortime.JumpResult) (err
 		w.graceAt = max(w.graceAt, st.Jump.At)
 	}
 	w.keyStored(st)
+	if capped {
+		w.cappedJump()
+	}
 	return nil
 }
 
-// isGrace tells if j is a grace jump. A grace jump has a clock_jump row.
+// isGrace tells if j is a grace jump. A grace jump has a clock_jump row, unless
+// the table was at its row cap (see insertGrace).
 func isGrace(j *sensortime.JumpResult) bool {
 	return j != nil && j.Kind == sensortime.KindGrace
 }
 
 // insertGrace inserts the clock_jump row of jump in tx. It reads the jump from
 // st. A nil jump and a jump of another kind add no row. The row ends are the
-// rowids before the floor of st. Every commit that publishes a grace jump must
-// hold its row (ADR-043).
-func insertGrace(ctx context.Context, tx *sql.Tx, st sensortime.State, jump *sensortime.JumpResult) error {
+// rowids before the floor of st. The function leaves the row out when
+// clock_jump has maxJumpRows rows or more. Then it returns capped = true. In
+// all other cases, it returns capped = false (ADR-043).
+func insertGrace(ctx context.Context, tx *sql.Tx, st sensortime.State, jump *sensortime.JumpResult) (capped bool, err error) {
 	if !isGrace(jump) {
-		return nil
+		return false, nil
+	}
+	var rows int64
+	if err := tx.QueryRowContext(ctx, countJumpSQL).Scan(&rows); err != nil {
+		return false, dbFail(err)
+	}
+	if rows >= maxJumpRows {
+		return true, nil
 	}
 	j := st.Jump
 	if _, err := tx.ExecContext(ctx, insertJumpSQL, j.ID, j.FirstEvent,
 		st.NextEvent-1, j.FirstSession, st.NextSession-1, j.Size, j.At); err != nil {
-		return dbFail(err)
+		return false, dbFail(err)
 	}
-	return nil
+	return false, nil
 }
+
+// cappedJump records a grace jump that has no clock_jump row. Call it only
+// after the COMMIT of the transaction that wrote the key of that jump. It adds
+// 1 to the counter and writes one Warn line with fixed text.
+func (w *Writer) cappedJump() {
+	w.cappedJumps.Add(1)
+	w.log.Warn("store writer: the clock_jump table is at its row cap and a grace jump has no row")
+}
+
+// CappedJumps returns the count of committed key writes of a grace jump with
+// no clock_jump row (SEC-40). The table was at its row cap for each of them.
+// Each of these jumps still moved S, and the stored key holds it. In a disk
+// pause, writeKey can commit and then fail its sync pragma with a full disk.
+// The key is then written again, and its jump counts again. 04 §2 names this
+// count phantom_clock_jump_capped_total.
+func (w *Writer) CappedJumps() uint64 { return w.cappedJumps.Load() }
 
 // keyStored sets the state in memory. Call it only after a COMMIT that stored
 // the key of st. The floor is not below the values in memory. After a grace
@@ -250,26 +287,30 @@ func (w *Writer) keyStored(st sensortime.State) {
 // The second is the floor of the Snapshot. The third is the next rowid of event
 // and of session after the batch. While a grace jump waits for its key write
 // (see keyDue), the Snapshot holds that jump. Then the transaction also holds
-// its clock_jump row, as writeKey does. The caller calls keyStored after the
-// COMMIT. Between moveKey and keyStored, the writer calls no Check.
-func (w *Writer) moveKey(ctx context.Context, tx *sql.Tx, nextEv, nextSes int64) (sensortime.State, error) {
+// its clock_jump row, as writeKey does, unless the table is at its row cap.
+// The caller calls keyStored after the COMMIT. Between moveKey and keyStored,
+// the writer calls no Check. The second result is true when the table is at
+// its row cap. Then the transaction has no row for the jump. After the COMMIT,
+// the caller calls cappedJump.
+func (w *Writer) moveKey(ctx context.Context, tx *sql.Tx, nextEv, nextSes int64) (sensortime.State, bool, error) {
 	st, err := w.clk.Snapshot()
 	if err != nil {
-		return st, fail(clockName, ruleClock)
+		return st, false, fail(clockName, ruleClock)
 	}
 	st.NextEvent = max(w.floorEvent, st.NextEvent, nextEv)
 	st.NextSession = max(w.floorSession, st.NextSession, nextSes)
-	if err := insertGrace(ctx, tx, st, w.keyJump); err != nil {
-		return st, fail(writerName, ruleDatabase)
+	capped, err := insertGrace(ctx, tx, st, w.keyJump)
+	if err != nil {
+		return st, false, fail(writerName, ruleDatabase)
 	}
 	v, err := st.Encode()
 	if err != nil {
-		return st, fail(clockName, ruleClock)
+		return st, false, fail(clockName, ruleClock)
 	}
 	if _, err := tx.ExecContext(ctx, metaSetSQL, sensorTimeKey, v); err != nil {
-		return st, fail(writerName, ruleDatabase)
+		return st, false, fail(writerName, ruleDatabase)
 	}
-	return st, nil
+	return st, capped, nil
 }
 
 // moveEndSQL makes the statement that moves the end of the ranges of the grace
@@ -327,7 +368,8 @@ func (w *Writer) moveEnds(ctx context.Context, tx *sql.Tx, firstEv, lastEv, firs
 // keyDue). The first such failure of a due state logs one fixed Warn line. A
 // key write that commits ends the due state. While a jump waits for its key
 // write, the write carries the kept jump (see keyDue). So a grace jump gets its
-// clock_jump row in the same transaction, also in a run and at shutdown.
+// clock_jump row in the same transaction, also in a run and at shutdown. At
+// the row cap, the transaction has no row for the jump (see insertGrace).
 func (w *Writer) writeSnapshot() error {
 	if w.clk == nil {
 		return nil
