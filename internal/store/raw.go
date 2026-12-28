@@ -181,15 +181,15 @@ const mintAll = (event.MintUnitLimit - mintFresh - 1) * 10 * time.Minute
 // `days` x 24 h. It ends at the unit of the latest S, plus 6. Both ends are in
 // the window. Units are modulo 2^20. Here tStart is the S of the run start. The
 // step reads S with `stored` at each call. The latest S is the latest of tStart
-// and each S read. A writer with no clock can step back. The end of the window
-// thus does not go back. The step makes the ranges again at each call, before
-// its first statement.
+// and each S read. A writer with no clock can step back. The step keeps the
+// latest S, so the end of the window does not go back. The step makes the
+// ranges again at each call, before its first statement.
 //
-// The step deletes no row, and runs no statement, in two cases. In the first
+// The step deletes no row, and runs no statement, in three cases. In the first
 // case, tStart is before the token epoch. The step then does not read S. In
 // the second case, the window holds each unit. The latest S is then 2^20 - 7
-// units of 10 min or more after the window start. An error of `stored` is the
-// error of the call, at each call.
+// units of 10 min or more after the window start. In the third case, `stored`
+// gives an error. That error is then the error of the call.
 //
 // The step works for each set_id in turn. It keeps the position of the set_id
 // in memory. The units outside the window only get fewer. A unit that an
@@ -198,9 +198,10 @@ const mintAll = (event.MintUnitLimit - mintFresh - 1) * 10 * time.Minute
 // window, after an operator reset of S. The step then deletes it in parts. If
 // the window then reaches the unit, the rest of its rows stay until the unit
 // leaves the window.
-// For each set_id, it goes through the ranges of mintOutside. In each range
-// it finds the units in ascending unit number. In the wrap case, the range
-// from 0 goes first. It counts the rows of the unit, at most one more
+//
+// For each set_id, the step goes through the ranges of mintOutside. In each
+// range it finds the units in ascending unit number. In the wrap case, the
+// range from 0 goes first. It counts the rows of the unit, at most one more
 // than the rows that the call can still delete. A unit that fits is deleted
 // whole, in one statement. A unit that does not fit is not deleted. The call
 // then returns `limit`. The next chunk starts the step again with a full

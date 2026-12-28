@@ -496,9 +496,9 @@ func TestTS34MintRunThatCrossesAUnitBoundary(t *testing.T) {
 // T-S-34: the step reads S at each call. After the first call, S moves 7
 // units, 1 d or 20 d on. The sensor then stores rows in a later set_id. The
 // rows of the unit of S and of the unit + 6 stay. The row of the unit + 7 goes.
-// Then the clock steps back. The end of the window does not go back, so a row
-// at the later end + 6 stays. An error of the clock at a later call is the
-// error of that call, and no row goes.
+// Then the clock steps back. The end of the window does not go back. A row at
+// the later unit of S + 6 thus stays. An error of the clock at a later call is
+// the error of that call, and no row goes.
 func TestTS34MintReadsSAtEachCall(t *testing.T) {
 	const u = 400_000
 	for _, adv := range []int{7, 144, 2880} {
@@ -722,7 +722,7 @@ func TestTS34MintClockEdges(t *testing.T) {
 			t.Fatalf("units left %q, want %q", got, want)
 		}
 	})
-	// A start on a unit boundary, so the window is exact.
+	// The start is on a unit boundary, so the window is exact.
 	boundary := start.Add(-5 * time.Minute)
 	from := boundary.Add(-30 * 24 * time.Hour)
 	lo := int64(token.Unit(from))
