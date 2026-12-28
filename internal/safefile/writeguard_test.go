@@ -122,6 +122,8 @@ var guardAllow = map[guardKey]guardEntry{
 		"temporary database file of the create; newDatabase syncs and renames it"},
 	{"internal/store/open.go", "open", "O_CREATE", "os"}: {1,
 		"temporary database file of the create; newDatabase syncs and renames it"},
+	{"internal/safefile/move/move_linux.go", "renameat2", "Renameat2", "unix"}: {1,
+		"move to another parent with no replace; checked parents, syncs follow"},
 	{"tools/dco/main.go", guardFileFn, "import os/exec", ""}: {1,
 		"dev tool; runs git"},
 	{"tools/mutatepkg/main.go", guardFileFn, "import os/exec", ""}: {1,
