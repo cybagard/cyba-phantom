@@ -81,8 +81,8 @@ const (
 // one time for each minute of boot clock. It logs one Warn line when the key
 // becomes due. While a grace jump waits, each key write holds its clock_jump
 // row, unless the table is at its row cap. This holds for the write of a run,
-// of a batch and of a shutdown. The key
-// write also runs in a disk pause. A writer with no clock writes no key.
+// of a batch and of a shutdown. The key write also runs in a disk pause. A
+// writer with no clock writes no key.
 //
 // Healthy, Err, Paused, DiskCheckErrors and Stats are safe to call from any
 // goroutine.
@@ -210,8 +210,8 @@ type Writer struct {
 	// last failed try. keyJump is the Jump of that Check, or nil. While the
 	// clock keeps a grace jump that waits, each key write carries keyJump. Then
 	// its transaction holds the clock_jump row, unless the table is at its row
-	// cap. keyStored clears keyDue and
-	// keyJump. All three are for the writer goroutine.
+	// cap. keyStored clears keyDue and keyJump. All three are for the writer
+	// goroutine.
 	keyDue  bool
 	keyTry  time.Duration
 	keyJump *sensortime.JumpResult

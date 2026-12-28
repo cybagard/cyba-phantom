@@ -140,9 +140,9 @@ func (w *Writer) runStart() error {
 
 // writeKey writes the key of st in one transaction. A grace jump adds its
 // clock_jump row in the same transaction, unless the table is at its row cap.
-// The rowid floor of the key is the
-// largest of four values. One is the floor that the writer wrote last. One is
-// the next rowid of event and of session in memory. One is the floor of st.
+// The rowid floor of the key is the largest of four values. One is the floor
+// that the writer wrote last. One is the next rowid of event and of session in
+// memory. One is the floor of st.
 // One is the largest rowid plus 1. A largest rowid of math.MaxInt64 has no next
 // rowid. The write then returns a fixed error and changes nothing.
 //
@@ -264,9 +264,9 @@ func (w *Writer) cappedJump() {
 // CappedJumps returns the count of committed key writes of a grace jump with
 // no clock_jump row (SEC-40). The table was at its row cap for each of them.
 // Each of these jumps still moved S, and the stored key holds it. In a disk
-// pause, a key write that commits and then fails its sync pragma is written
-// again. Then its jump counts again. 04 §2 names this count
-// phantom_clock_jump_capped_total.
+// pause, writeKey can commit and then fail its sync pragma with a full disk.
+// The key is then written again, and its jump counts again. 04 §2 names this
+// count phantom_clock_jump_capped_total.
 func (w *Writer) CappedJumps() uint64 { return w.cappedJumps.Load() }
 
 // keyStored sets the state in memory. Call it only after a COMMIT that stored
