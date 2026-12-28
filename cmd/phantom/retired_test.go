@@ -82,6 +82,7 @@ func TestTS39_RetiredRefusals(t *testing.T) {
 		{"line of 129 bytes", func(t *testing.T, _, r string) { origins(t, r, 0o600, long) }, retiredUnsafeLine},
 		{"line of 128 bytes", func(t *testing.T, _, r string) { origins(t, r, 0o600, long[1:]) }, ""},
 		{"origins over 64 KiB", func(t *testing.T, _, r string) { origins(t, r, 0o600, strings.Repeat("a\n", 33<<10)) }, retiredUnsafeLine},
+		{"origins of exactly 64 KiB", func(t *testing.T, _, r string) { origins(t, r, 0o600, strings.Repeat("a\n", 32<<10)) }, ""},
 		{"origins mode 0640", func(t *testing.T, _, r string) { origins(t, r, 0o640, "other\n") }, retiredUnsafeLine},
 		{"origins mode 0400", func(t *testing.T, _, r string) { origins(t, r, 0o400, "other\n") }, retiredUnsafeLine},
 		{"origins with two links", func(t *testing.T, _, r string) {
@@ -173,6 +174,45 @@ func TestTS39_RetiredRefusals(t *testing.T) {
 				if _, err := os.Lstat(filepath.Join(p.Root, bad)); err == nil {
 					t.Errorf("%s exists after a refused start", bad)
 				}
+			}
+		})
+	}
+}
+
+// T-S-39: a retired directory or an origins file of another owner refuses
+// the start. The test needs root, because only root can change an owner.
+func TestTS39_RetiredOtherOwner(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("the test must run as root to change an owner")
+	}
+	const other = 65534
+	rows := []struct {
+		name string
+		set  func(t *testing.T, r string)
+	}{
+		{"retired directory", func(t *testing.T, r string) {
+			if err := os.Chown(r, other, other); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"origins file", func(t *testing.T, r string) {
+			origins(t, r, 0o600, "elsewhere\n")
+			if err := os.Chown(filepath.Join(r, "origins"), other, other); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			p := testParams(t, "events.db")
+			row.set(t, plant(t, p.Root))
+			var o opens
+			s, _ := launch(t, p, o.deps())
+			if got := s.refusal(); got != retiredUnsafeLine {
+				t.Fatalf("refusal = %q, want %q", got, retiredUnsafeLine)
+			}
+			if o != (opens{}) || s.log != nil || s.db != nil || s.writer != nil {
+				t.Errorf("opens %+v; want nothing opened", o)
 			}
 		})
 	}
