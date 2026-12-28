@@ -27,10 +27,10 @@ const (
 	// id of this value leaves no next id.
 	lastJumpID = 9223372036854
 
-	// maxJumpRows is the most rows that clock_jump can have for a new grace row
-	// (SEC-40). The writer counts all rows, also reset rows. A grace jump at
-	// this count adds no row. One step call reads every row, so this bounds its
-	// time and its memory.
+	// maxJumpRows is the row cap of clock_jump (SEC-40). A grace jump adds its
+	// row only while clock_jump has fewer rows than this. The count has all
+	// rows, also reset rows. One step call reads every row, so the cap bounds
+	// its time and its memory.
 	maxJumpRows = 4096
 
 	maxEventSQL    = "SELECT coalesce(max(id), 0) FROM event"
@@ -229,8 +229,10 @@ func isGrace(j *sensortime.JumpResult) bool {
 
 // insertGrace inserts the clock_jump row of jump in tx. It reads the jump from
 // st. A nil jump and a jump of another kind add no row. The row ends are the
-// rowids before the floor of st. Every commit that publishes a grace jump must
-// hold its row (ADR-043).
+// rowids before the floor of st. The function leaves the row out when
+// clock_jump has maxJumpRows rows or more. Then it returns capped = true. For a
+// nil jump or a jump of another kind, it returns capped = false and no row is
+// added. Else it adds the row and returns capped = false (ADR-043).
 func insertGrace(ctx context.Context, tx *sql.Tx, st sensortime.State, jump *sensortime.JumpResult) (capped bool, err error) {
 	if !isGrace(jump) {
 		return false, nil
@@ -281,10 +283,11 @@ func (w *Writer) keyStored(st sensortime.State) {
 // The second is the floor of the Snapshot. The third is the next rowid of event
 // and of session after the batch. While a grace jump waits for its key write
 // (see keyDue), the Snapshot holds that jump. Then the transaction also holds
-// its clock_jump row, as writeKey does. The caller calls keyStored after the
-// COMMIT. Between moveKey and keyStored, the writer calls no Check. The second
-// result is true when the table is at its row cap. Then the transaction has no
-// row for the jump. After the COMMIT, the caller calls cappedJump.
+// its clock_jump row, as writeKey does, unless the table is at its row cap.
+// The caller calls keyStored after the COMMIT. Between moveKey and keyStored,
+// the writer calls no Check. The second result is true when the table is at
+// its row cap. Then the transaction has no row for the jump. After the COMMIT,
+// the caller calls cappedJump.
 func (w *Writer) moveKey(ctx context.Context, tx *sql.Tx, nextEv, nextSes int64) (sensortime.State, bool, error) {
 	st, err := w.clk.Snapshot()
 	if err != nil {

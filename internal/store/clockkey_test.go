@@ -347,13 +347,14 @@ func TestTU30GraceJumpWritesRowAndKey(t *testing.T) {
 	}
 }
 
-// rowCap is the most rows that clock_jump has for a new grace row (SEC-40). The
-// tests have their own copy, so a change of the constant fails them.
+// rowCap is the row cap of clock_jump (SEC-40). A grace jump adds its row only
+// while clock_jump has fewer rows than this. The tests have their own copy, so
+// a change of the constant fails them.
 const rowCap = 4096
 
 // jumpCapRig is a rig with a started clock and a log in a buffer. The table
-// has grace grace rows. With reset, it also has one reset row. The ids are far
-// above the id of the first jump of the clock.
+// has the given count of grace rows. With reset, it also has one reset row.
+// The ids are far above the id of the first jump of the clock.
 func jumpCapRig(t *testing.T, grace int, reset bool) (*rig, *fakeSrc, *strings.Builder) {
 	t.Helper()
 	r, f := clockRig(t)
