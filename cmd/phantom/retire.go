@@ -43,8 +43,8 @@ var retireRoot = stateDir
 var retireEUID = os.Geteuid
 
 // retireNow gives the time of the run. Only tests change it. time.Now is a
-// wall use: the command runs with no store and no S. It only prints a date
-// for the operator, and it stores no time.
+// wall use: the command runs with no store and no S. It dates the retire
+// record, the retired directory and the printed delete date.
 var retireNow = time.Now
 
 // stateFileRule is the rule of checkpoint.state: one regular file. It has the

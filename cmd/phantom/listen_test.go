@@ -155,7 +155,7 @@ type wallUse struct{ file, fn, why string }
 
 var wallUses = []wallUse{
 	{"cmd/phantom/main.go", "run", "bundle expires and TLS validity: external times"},
-	{"cmd/phantom/retire.go", "retireNow", "prints a date; stores no time"},
+	{"cmd/phantom/retire.go", "retireNow", "no store and no S: dates the retire record"},
 	{"internal/event/record.go", "NewEvent", "nil default: bait callers still pass nil"},
 	{"internal/listener/server.go", "serverStart", "monotonic: elapsed time only"},
 	{"internal/listener/static.go", "CertSource.warnExpiry", "TLS validity"},
