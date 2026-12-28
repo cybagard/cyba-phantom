@@ -1842,11 +1842,11 @@ func TestTS21ScanFindsPlantedFiles(t *testing.T) {
 		fmt.Fprintf(&sysOK, "var v%d = syscall.%s\n", i, name)
 	}
 	plant("syscall_ok.go", file(sysImp, sysOK.String()))
-	plant("unix_ok.go", file(unixImp,
-		"var ts unix.Timespec\n"+
-			"var _ = unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts)\n"+
-			"var _ = unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts)\n"+
-			"var _, _ = unix.Sysctl(\"kern.bootsessionuuid\")"))
+	var unixOK strings.Builder
+	for i, name := range allowedNames["golang.org/x/sys/unix"] {
+		fmt.Fprintf(&unixOK, "var v%d = unix.%s\n", i, name)
+	}
+	plant("unix_ok.go", file(unixImp, unixOK.String()))
 	plant("x_test.go", file("\t\"net\"\n", "var _, _ = net.Dial(\"tcp\", \"a:1\")"))
 	plant("testdata/x.go", file("\t\"net\"\n", "var _, _ = net.Dial(\"tcp\", \"a:1\")"))
 	plant("testdata/x.s", "TEXT ·f(SB),0,$0\n\tRET\n")

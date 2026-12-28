@@ -2,9 +2,11 @@ package move
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -60,6 +62,34 @@ func onlyOne(t *testing.T, dir, from, to string) (atTarget bool) {
 		t.Fatalf("entry at source %v, at target %v: want one place", a, b)
 	}
 	return b
+}
+
+// moveCase is a move of a file or of a directory with content. leaf is the
+// name of the content below the entry, or empty for a file.
+type moveCase struct {
+	name, from, to, fdir, leaf, content string
+}
+
+var moveCases = []moveCase{
+	{"file", "src/f", "dst/f", "src", "", "data-f"},
+	{"dir", "src/d", "dst/d", "src", "/in", "data-in"},
+}
+
+// checkSide checks that the entry is at one side only, and that its content
+// is at that side.
+func (c moveCase) checkSide(t *testing.T, dir string, wantTarget bool) {
+	t.Helper()
+	got := onlyOne(t, dir, c.from, c.to)
+	if got != wantTarget {
+		t.Errorf("entry at target is %v", got)
+	}
+	side := c.from
+	if got {
+		side = c.to
+	}
+	if read(t, filepath.Join(dir, side+c.leaf)) != c.content {
+		t.Errorf("content at %s is wrong", side)
+	}
 }
 
 func noPath(t *testing.T, err error, dir string, names ...string) {
@@ -339,13 +369,22 @@ func TestTS38_MoveRealExdev(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	any := safefile.Rule{Type: safefile.Dir, Owner: safefile.OwnerAny}
-	err = Move(root, strings.TrimPrefix(a, "/")+"/f", strings.TrimPrefix(b, "/")+"/f", any)
+	anyOwner := safefile.Rule{Type: safefile.Dir, Owner: safefile.OwnerAny}
+	err = Move(root, strings.TrimPrefix(a, "/")+"/f", strings.TrimPrefix(b, "/")+"/f", anyOwner)
 	if errors.Is(err, safefile.ErrSymlink) {
 		t.Skip("a path part is a link")
 	}
 	if !errors.Is(err, ErrExdev) || errors.Is(err, ErrBusy) {
 		t.Fatalf("error %v", err)
+	}
+	if err.Error() != ErrExdev.Error() {
+		t.Errorf("text %q", err)
+	}
+	noPath(t, err, a, b, "/f")
+	for _, p := range []string{a, b, "/f"} {
+		if strings.Contains(fmt.Sprintf("%v", err), p) {
+			t.Errorf("formatted error %v holds %q", err, p)
+		}
 	}
 	if !exists(a, "f") || exists(b, "f") {
 		t.Error("the entry moved")
@@ -356,42 +395,46 @@ func TestTS38_MoveRealExdev(t *testing.T) {
 // no later step. The entry is then at the source or at the target, never at
 // both and never at neither.
 func TestTS38_MoveCrashAtEachStep(t *testing.T) {
-	want := []string{"open src", "open dst", "rename src/f", "dirsync src", "dirsync dst"}
-	for i := range want {
-		t.Run(want[i], func(t *testing.T) {
+	for _, c := range moveCases {
+		want := []string{"open " + c.fdir, "open dst", "rename " + c.from,
+			"sync " + c.fdir, "sync dst"}
+		for i := range want {
+			t.Run(c.name+"/"+want[i], func(t *testing.T) {
+				dir, root := tree(t)
+				var steps []string
+				safefiletest.Set(t, safefiletest.Hooks{Step: func(s, n string) error {
+					steps = append(steps, s+" "+n)
+					if len(steps) == i+1 {
+						return safefiletest.Crash
+					}
+					return nil
+				}})
+				err := Move(root, c.from, c.to, rule)
+				if !errors.Is(err, safefiletest.Crash) {
+					t.Errorf("error %v", err)
+				}
+				var me *Error
+				if errors.As(err, &me) {
+					t.Error("a crash is a move error")
+				}
+				if len(steps) != i+1 || steps[i] != want[i] {
+					t.Errorf("steps %v", steps)
+				}
+				c.checkSide(t, dir, i >= 3)
+			})
+		}
+		t.Run(c.name+"/all", func(t *testing.T) {
 			dir, root := tree(t)
 			var steps []string
 			safefiletest.Set(t, safefiletest.Hooks{Step: func(s, n string) error {
 				steps = append(steps, s+" "+n)
-				if len(steps) == i+1 {
-					return safefiletest.Crash
-				}
 				return nil
 			}})
-			err := Move(root, "src/f", "dst/f", rule)
-			if !errors.Is(err, safefiletest.Crash) {
-				t.Errorf("error %v", err)
+			if err := Move(root, c.from, c.to, rule); err != nil || strings.Join(steps, ",") != strings.Join(want, ",") {
+				t.Errorf("error %v, steps %v, want %v", err, steps, want)
 			}
-			var me *Error
-			if errors.As(err, &me) {
-				t.Error("a crash is a move error")
-			}
-			if len(steps) != i+1 || steps[i] != want[i] {
-				t.Errorf("steps %v", steps)
-			}
-			if got := onlyOne(t, dir, "src/f", "dst/f"); got != (i >= 3) {
-				t.Errorf("entry at target is %v", got)
-			}
+			c.checkSide(t, dir, true)
 		})
-	}
-	_, root := tree(t)
-	var steps []string
-	safefiletest.Set(t, safefiletest.Hooks{Step: func(s, n string) error {
-		steps = append(steps, s+" "+n)
-		return nil
-	}})
-	if err := Move(root, "src/f", "dst/f", rule); err != nil || strings.Join(steps, ",") != strings.Join(want, ",") {
-		t.Errorf("error %v, steps %v, want %v", err, steps, want)
 	}
 }
 
@@ -399,34 +442,114 @@ func TestTS38_MoveCrashAtEachStep(t *testing.T) {
 // error. After the rename the error says that the entry can be moved.
 func TestTS38_MoveHookErrorFailsStep(t *testing.T) {
 	boom := errors.New("injected")
-	steps := []string{"open", "open", "rename", "dirsync", "dirsync"}
+	steps := []string{"open", "open", "rename", "sync", "sync"}
 	stepErr := []error{ErrOpen, ErrOpen, ErrRename, ErrDirSync, ErrDirSync}
-	for i := range steps {
-		t.Run(steps[i]+string(rune('0'+i)), func(t *testing.T) {
-			dir, root := tree(t)
-			n := 0
-			safefiletest.Set(t, safefiletest.Hooks{Step: func(string, string) error {
-				n++
-				if n == i+1 {
-					return boom
+	for _, c := range moveCases {
+		for i := range steps {
+			t.Run(c.name+"/"+steps[i]+string(rune('0'+i)), func(t *testing.T) {
+				dir, root := tree(t)
+				n := 0
+				safefiletest.Set(t, safefiletest.Hooks{Step: func(string, string) error {
+					n++
+					if n == i+1 {
+						return boom
+					}
+					return nil
+				}})
+				err := Move(root, c.from, c.to, rule)
+				var me *Error
+				if !errors.As(err, &me) || me.Step != stepErr[i] || !errors.Is(err, boom) {
+					t.Fatalf("error %v", err)
 				}
-				return nil
-			}})
-			err := Move(root, "src/f", "dst/f", rule)
-			var me *Error
-			if !errors.As(err, &me) || me.Step != stepErr[i] || !errors.Is(err, boom) {
-				t.Fatalf("error %v", err)
+				if may := i >= 2; errors.Is(err, ErrMayBeRenamed) != may {
+					t.Errorf("may be renamed is %v", !may)
+				}
+				if strings.Contains(err.Error(), "src") || err.Error() != stepErr[i].Error() {
+					t.Errorf("text %q", err)
+				}
+				c.checkSide(t, dir, i >= 3)
+			})
+		}
+	}
+}
+
+// T-S-38: the sync runs on the parent directories that the rename used. A
+// parent that another process swaps at the source sync still gets its sync,
+// and the move gives no error.
+func TestTS38_MoveSyncsHeldParents(t *testing.T) {
+	dir, root := tree(t)
+	var steps []string
+	safefiletest.Set(t, safefiletest.Hooks{Step: func(s, n string) error {
+		steps = append(steps, s+" "+n)
+		if s == "sync" && n == "src" {
+			if err := os.Rename(filepath.Join(dir, "dst"), filepath.Join(dir, "dst.old")); err != nil {
+				t.Error(err)
 			}
-			if may := i >= 2; errors.Is(err, ErrMayBeRenamed) != may {
-				t.Errorf("may be renamed is %v", !may)
+			if err := os.Mkdir(filepath.Join(dir, "dst"), 0o700); err != nil {
+				t.Error(err)
 			}
-			if strings.Contains(err.Error(), "src") || err.Error() != stepErr[i].Error() {
-				t.Errorf("text %q", err)
-			}
-			if got := onlyOne(t, dir, "src/f", "dst/f"); got != (i >= 3) {
-				t.Errorf("entry at target is %v", got)
-			}
-		})
+		}
+		return nil
+	}})
+	err := Move(root, "src/f", "dst/f", rule)
+	want := "open src,open dst,rename src/f,sync src,sync dst"
+	if err != nil || strings.Join(steps, ",") != want {
+		t.Errorf("error %v, steps %v", err, steps)
+	}
+	if read(t, filepath.Join(dir, "dst.old/f")) != "data-f" || exists(dir, "dst/f") {
+		t.Error("the entry is not in the old directory")
+	}
+}
+
+// T-S-38: the open files of the process do not grow with the calls of Move,
+// with a success and with each early failure. This test does not run in
+// parallel, so no other test changes the count.
+func TestTS38_MoveLeavesNoOpenFile(t *testing.T) {
+	_, root := tree(t)
+	count := func() int {
+		runtime.GC()
+		runtime.GC()
+		es, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Skipf("no /proc/self/fd: %v", err)
+		}
+		return len(es)
+	}
+	round := func() {
+		for _, c := range [][2]string{{"src/f", "dst/f"}, {"dst/f", "src/f"},
+			{"src/f", "nodir/f"}, {"src/missing", "dst/x"}, {"src/f", "src/d"}} {
+			_ = Move(root, c[0], c[1], rule)
+		}
+	}
+	round()
+	before := count()
+	for i := 0; i < 60; i++ {
+		round()
+	}
+	if after := count(); after != before {
+		t.Errorf("open files %d before, %d after", before, after)
+	}
+}
+
+// T-S-38: a root that breaks the rule is refused, for a parent at the root and
+// for a deeper parent. The entry stays at the source.
+func TestTS38_MoveChecksRootRule(t *testing.T) {
+	dir, root := tree(t)
+	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("data-top"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	strict := safefile.Rule{Type: safefile.Dir, Owner: safefile.OwnerSelf, Forbid: 0o077}
+	for _, c := range [][2]string{{"f", "dst/f"}, {"src/f", "dst/f"}} {
+		err := Move(root, c[0], c[1], strict)
+		if !errors.Is(err, ErrOpen) || !errors.Is(err, safefile.ErrMode) {
+			t.Errorf("%s to %s: error %v", c[0], c[1], err)
+		}
+		if !exists(dir, c[0]) || exists(dir, c[1]) {
+			t.Errorf("%s to %s: the entry moved", c[0], c[1])
+		}
 	}
 }
 

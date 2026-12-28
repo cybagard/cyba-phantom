@@ -176,17 +176,20 @@ func classify(err error) error {
 // safefile.OpenRoot does. The rule runs on the root too. A link at a parent
 // part gives safefile.ErrSymlink inside an *Error with the step ErrOpen. A
 // link at from gives safefile.ErrSymlink, and a type that is not a
-// regular file or a directory gives safefile.ErrType. Nothing moves.
+// regular file or a directory gives safefile.ErrType. Nothing moves. A
+// process of the same user can still swap the source between this check and
+// the rename. The swapped entry then moves, and a link is moved, not followed.
 //
 // One renameat2 call with RENAME_NOREPLACE then moves the entry. An existing
 // target gives the step ErrExist, also an empty directory. EXDEV and EBUSY
 // give ErrExdev and ErrBusy. Another failure gives ErrRename. The call then
-// syncs the source parent and the target parent with safefile.SyncDir. A
-// failed sync gives ErrDirSync.
+// syncs the source parent and the target parent with safefile.SyncFile. It
+// syncs the two directories that the rename used. A failed sync gives
+// ErrDirSync.
 //
 // An error at ErrRename or ErrDirSync matches ErrMayBeRenamed. A step error
 // holds no path. A Step hook runs before each parent open ("open"), the
-// rename ("rename") and each sync ("dirsync"). A hook error fails the step.
+// rename ("rename") and each sync ("sync"). A hook error fails the step.
 // seam.Crash returns at once, with no later step.
 //
 // On a system with no renameat2, Move gives ErrUnsupported and moves nothing.
@@ -222,9 +225,13 @@ func Move(root *os.Root, from, to string, dir safefile.Rule) error {
 	if err := renameNoReplace(src.f, dst.f, fbase, tbase); err != nil {
 		return classify(err)
 	}
+	// Sync the parents that the rename used, not a new walk by name.
 	var out error
-	for _, d := range []string{fdir, tdir} {
-		err := safefile.SyncDir(root, d, dir)
+	for _, s := range []struct {
+		f    *os.File
+		name string
+	}{{src.f, fdir}, {dst.f, tdir}} {
+		err := safefile.SyncFile(s.f, s.name)
 		if errors.Is(err, seam.Crash) {
 			return err
 		}
