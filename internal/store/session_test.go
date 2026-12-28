@@ -303,7 +303,8 @@ func TestTS31UpsertErrorStopsTheWriter(t *testing.T) {
 }
 
 // T-S-31: an evidence kind with a session adds no session row and does not
-// change req_count. A beacon adds none either.
+// change req_count. A beacon adds none either, and does not move last_seen. A
+// callback moves last_seen only (see the callback tests below).
 func TestTS31OtherKindsAddNothing(t *testing.T) {
 	r := newRig(t, 100)
 	req := rowEvent(t, event.KindRequest, true, 100)
@@ -317,9 +318,105 @@ func TestTS31OtherKindsAddNothing(t *testing.T) {
 	if _, ok := r.session("other"); ok {
 		t.Error("a callback event made a session row")
 	}
+	if _, ok := r.session("beacon"); ok {
+		t.Error("a beacon event made a session row")
+	}
 	r.writeOK(rowEvent(t, event.KindCallback, true, 900))
 	s, _ := r.session("sess-1")
-	if s.first != 100 || s.last != 100 || s.count != 1 {
-		t.Errorf("sess-1: first %d last %d count %d, want 100 100 1", s.first, s.last, s.count)
+	if s.first != 100 || s.last != 900 || s.count != 1 {
+		t.Errorf("sess-1: first %d last %d count %d, want 100 900 1", s.first, s.last, s.count)
+	}
+	r.writeOK(rowEvent(t, event.KindBeacon, true, 1500))
+	if s, _ = r.session("sess-1"); s.last != 900 {
+		t.Errorf("sess-1: last %d after a beacon at 1500, want 900", s.last)
+	}
+}
+
+// T-S-31: a callback moves last_seen to the larger value and leaves first_seen
+// and req_count. An older callback does not move it back.
+func TestTS31CallbackMovesLastSeenWithMax(t *testing.T) {
+	r := newRig(t, 100)
+	key := seedKeys(t, 1)[0]
+	r.w.clock = func() time.Time { return day("2026-03-01T10:00:00Z") }
+	k := netip.MustParseAddr("192.0.2.1").As4()
+	hm := mac(key, k[:])
+	r.writeOK(sessEvent(t, event.KindRequest, "s", "192.0.2.1", "", 100))
+	r.writeOK(sessEvent(t, event.KindCallback, "s", "", "", 900))
+	r.want("s", 100, 900, 1, "192.0.2.1", hm, "")
+	r.writeOK(sessEvent(t, event.KindCallback, "s", "", "", 500))
+	r.want("s", 100, 900, 1, "192.0.2.1", hm, "")
+}
+
+// T-S-31: a callback of an unknown session makes no row and takes no rowid.
+// The writer has a clock, so it gives rowids. Two callback-only entries and one
+// request entry in one batch move the next rowid by one. The callbacks move no
+// other row: the session of the first batch keeps its last time.
+func TestTS31CallbackOfAnUnknownSessionMakesNoRowAndTakesNoRowid(t *testing.T) {
+	r, _ := clockRig(t)
+	r.writeOK(sessEvent(t, event.KindRequest, "a", "192.0.2.1", "", 100))
+	before := r.w.nextSession
+	r.writeOK(sessEvent(t, event.KindCallback, "ghost1", "", "", 200),
+		sessEvent(t, event.KindCallback, "ghost2", "", "", 300),
+		sessEvent(t, event.KindRequest, "b", "192.0.2.2", "", 400))
+	if n := r.sessionCount(); n != 2 {
+		t.Errorf("%d session rows, want 2", n)
+	}
+	for _, id := range []string{"ghost1", "ghost2"} {
+		if _, ok := r.session(id); ok {
+			t.Errorf("a callback made the session row %q", id)
+		}
+	}
+	if got := r.w.nextSession; got != before+1 {
+		t.Errorf("next session rowid %d, want %d: only the request entry takes one", got, before+1)
+	}
+	if s, ok := r.session("a"); !ok || s.last != 100 {
+		t.Errorf("session a last_seen %d (found %v), want 100: a callback of another session moved it", s.last, ok)
+	}
+}
+
+// T-S-31: one batch of a new session with a callback at 300 and then a request
+// at 100. The request sets first_seen. It does not move last_seen back below
+// the callback. The row has first 100, last 300 and count 1.
+func TestTS31RequestAfterCallbackKeepsTheCallbackLastTime(t *testing.T) {
+	r := newRig(t, 100)
+	seedKeys(t, 1)
+	r.w.clock = func() time.Time { return day("2026-03-01T10:00:00Z") }
+	r.writeOK(
+		sessEvent(t, event.KindCallback, "s", "", "", 300),
+		sessEvent(t, event.KindRequest, "s", "192.0.2.1", "", 100),
+	)
+	if n := r.sessionCount(); n != 1 {
+		t.Fatalf("%d session rows, want 1", n)
+	}
+	s, ok := r.session("s")
+	if !ok {
+		t.Fatal("no session row")
+	}
+	if s.first != 100 || s.last != 300 || s.count != 1 {
+		t.Errorf("first %d last %d count %d, want 100 300 1", s.first, s.last, s.count)
+	}
+}
+
+// T-S-31: one batch with a callback before the first request of the session.
+// first_seen, the address and the JA4 text come from the request rows only. The
+// callback moves last_seen, and it adds no count.
+func TestTS31CallbackBeforeRequestKeepsFirstSeenFromRequests(t *testing.T) {
+	r := newRig(t, 100)
+	seedKeys(t, 1)
+	r.w.clock = func() time.Time { return day("2026-03-01T10:00:00Z") }
+	r.writeOK(
+		sessEvent(t, event.KindCallback, "s", "198.51.100.9", "ja4_cb", 50),
+		sessEvent(t, event.KindRequest, "s", "192.0.2.1", "ja4_req", 100),
+		sessEvent(t, event.KindCallback, "s", "198.51.100.9", "ja4_cb", 300),
+	)
+	s, ok := r.session("s")
+	if !ok {
+		t.Fatal("no session row")
+	}
+	if s.first != 100 || s.last != 300 || s.count != 1 {
+		t.Errorf("first %d last %d count %d, want 100 300 1", s.first, s.last, s.count)
+	}
+	if s.ip == nil || *s.ip != "192.0.2.1" || s.ja4 == nil || *s.ja4 != "ja4_req" {
+		t.Errorf("ip %v ja4 %v, want the values of the request row", s.ip, s.ja4)
 	}
 }

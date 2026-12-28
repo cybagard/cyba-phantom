@@ -101,28 +101,34 @@ func newGatedExpireStep(q string, cost int, tDel time.Time, days int,
 // row (ADR-043). The read ends at the cutoff minus the smallest sum, or at that
 // start, whichever is earlier.
 func newEventExpireStep(tDel time.Time, days int) retentionStep {
-	plain := newGatedExpireStep(deleteEventSQL, 1, tDel, days, eventGate)
+	plain := newGatedExpireStep(deleteEventSQL, 1, tDel, days, rollupGate)
 	cutoff, ok := retentionCutoff(tDel, days, expireMaxDays)
 	if !ok {
 		return plain
 	}
 	return (&corrected{
 		kind: eventRows, cutoff: cutoff, plain: plain, act: deleteEventIDsSQL, mem: memDeleted,
-		gate: func(ctx context.Context, tx *sql.Tx) (int64, error) {
-			return eventGate(ctx, tx, math.MaxInt64)
-		},
+		gate:  rollupGateEnd,
 		reads: []*indexRead{newIndexRead(eventRead)},
 	}).step()
 }
 
-// eventGate returns the earlier of the cutoff and the start of the day of
-// rollupWorkDay.
-func eventGate(ctx context.Context, tx *sql.Tx, cutoff int64) (int64, error) {
+// rollupGate returns the earlier of the cutoff and the start of the day of
+// rollupWorkDay. The event delete and the session delete of the retention run
+// use it. The day step reads the band of the session of each callback. So a
+// session row stays until the day of its last callback is counted.
+func rollupGate(ctx context.Context, tx *sql.Tx, cutoff int64) (int64, error) {
 	start, ok, err := rollupWorkDay(ctx, tx)
 	if err != nil || !ok {
 		return cutoff, err
 	}
 	return min(cutoff, start), nil
+}
+
+// rollupGateEnd is rollupGate with no cutoff: the gate of the corrected path,
+// which applies its own cutoff.
+func rollupGateEnd(ctx context.Context, tx *sql.Tx) (int64, error) {
+	return rollupGate(ctx, tx, math.MaxInt64)
 }
 
 // newTokenExpireStep deletes the token rows with first_cb_at before the cutoff
@@ -135,9 +141,11 @@ func newTokenExpireStep(tDel time.Time, days int) retentionStep {
 // newSessionExpireStep deletes the session rows with last_seen before the
 // cutoff (SEC-39). The event rows of a session stay: they go by their own ts.
 // days is store.retention_days.events. The step makes no clock_jump correction.
-// The DB cap uses it. The cap evicts by the stored day, and a correction would
-// keep rows that the cap evicts. The retention run uses
-// newJumpSessionExpireStep.
+// The DB cap and the pause run use it. The cap evicts by the stored day, and a
+// correction would keep rows that the cap evicts. The step has no roll-up gate
+// either. The cap must be able to meet its target. So it can evict a session
+// row while a callback day is not counted yet. The retention run uses
+// newJumpSessionExpireStep, which has the gate (see rollupGate).
 func newSessionExpireStep(tDel time.Time, days int) retentionStep {
 	return newExpireStep(deleteSessionSQL, sessionExpireCost, tDel, days)
 }
@@ -160,6 +168,12 @@ const deleteSessionIDsSQL = "DELETE FROM session WHERE rowid IN (SELECT value FR
 // grace row gives its j only when last_seen is before its `at`. A session seen
 // again after the jump has a right last_seen, so it takes no j.
 //
+// In both paths the cutoff of each chunk is also capped by rollupGate. It is
+// not later than the start of the day that the day step works on next. A
+// session row stays until the callbacks of its last day are counted with its
+// band. The cap and the pause run do not use this step (see
+// newSessionExpireStep).
+//
 // A row costs sessionExpireCost of the limit, as in the plain step. A call
 // reads at most limit / cost entries, so it deletes at most that many rows. It
 // returns `limit` when it read the most entries, and cost x entries otherwise.
@@ -171,7 +185,8 @@ func newJumpSessionExpireStep(tDel time.Time, days int) retentionStep {
 	}
 	c := &corrected{
 		kind: sessionRows, cutoff: cutoff, act: deleteSessionIDsSQL, mem: memDeleted,
-		plain: newExpireStep(deleteSessionSQL, 1, tDel, days),
+		plain: newGatedExpireStep(deleteSessionSQL, 1, tDel, days, rollupGate),
+		gate:  rollupGateEnd,
 	}
 	for _, band := range sessionBands {
 		c.reads = append(c.reads, newIndexRead(sessionRead, band))
