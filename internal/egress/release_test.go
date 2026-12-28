@@ -1072,12 +1072,12 @@ var banned = map[string][]string{
 // allowedNames lists, for an import path, the only names that module code may
 // use. Any other name of the package is a finding. A new name fails by default.
 var allowedNames = map[string][]string{
-	"syscall": {"EACCES", "EINTR", "ELOOP", "EMLINK", "ENOENT", "ENOTDIR",
-		"EWOULDBLOCK", "Errno", "Flock", "Fstatfs", "Getwd", "LOCK_EX", "LOCK_NB",
+	"syscall": {"EACCES", "EBUSY", "EINTR", "ELOOP", "EMLINK", "ENOENT",
+		"ENOTDIR", "EWOULDBLOCK", "EXDEV", "Errno", "Flock", "Fstatfs", "Getwd", "LOCK_EX", "LOCK_NB",
 		"O_CLOEXEC", "O_DIRECTORY", "O_NOCTTY", "O_NOFOLLOW", "O_NONBLOCK",
 		"RawConn", "SIGHUP", "SIGPIPE", "SIGTERM", "Stat_t", "Statfs_t"},
 	"golang.org/x/sys/unix": {"ClockGettime", "Timespec", "CLOCK_BOOTTIME",
-		"CLOCK_MONOTONIC", "Sysctl"},
+		"CLOCK_MONOTONIC", "RENAME_NOREPLACE", "Renameat2", "Sysctl"},
 }
 
 // notAllowed tells if p has an entry in allowedNames that lacks name.
