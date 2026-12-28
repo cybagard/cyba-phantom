@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -13,6 +14,9 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"log"
 	"log/slog"
@@ -40,12 +44,211 @@ import (
 	"github.com/cybagard/cyba-phantom/internal/config"
 	"github.com/cybagard/cyba-phantom/internal/event"
 	"github.com/cybagard/cyba-phantom/internal/listener"
+	"github.com/cybagard/cyba-phantom/internal/sensortime"
 	"github.com/cybagard/cyba-phantom/internal/session"
 	"github.com/cybagard/cyba-phantom/internal/store"
+	"github.com/cybagard/cyba-phantom/internal/testutil"
 	"github.com/cybagard/cyba-phantom/internal/tlog"
 )
 
 const decoyName = "decoy.host.zz"
+
+// refusedRows counts the refused events of the store of p on its own
+// connection. It gives 0 when the store cannot be read.
+func refusedRows(p startParams) (n int) {
+	root, err := os.OpenRoot(p.Root)
+	if err != nil {
+		return 0
+	}
+	defer root.Close()
+	db, err := store.Open(root, p.StorePath, store.Options{Reserved: p.Reserved})
+	if err != nil {
+		return 0
+	}
+	defer db.Close()
+	if db.QueryRow("SELECT count(*) FROM event WHERE kind = 'refused'").Scan(&n) != nil {
+		return 0
+	}
+	return n
+}
+
+// T-U-30, T-U-18: the real serve stores a request event, a refused event and
+// their session rows with S. The wall clock of the source is 2 d after the
+// host time. At the first start, S is that wall time. So a stored time
+// from the host wall clock is 2 d before S.
+func TestTU30_ListenerEventsAndSessionRowsCarryS(t *testing.T) {
+	const ahead = 48 * time.Hour
+	https, plain, caAddr := openListeners(t)
+	cfg := serveCfg(t, https.Addr().String(), plain.Addr().String(), caAddr)
+	p := tempState(t, cfg)
+	ca, _ := cfg.Get("acme.ca")
+	seedCache(t, p, ca.Str)
+	d := realDeps
+	d.startClock = func(w *store.Writer) error {
+		src := sensortime.DefaultSource()
+		src.Wall = func() time.Time { return time.Now().Add(ahead) }
+		return w.StartClock(src)
+	}
+	lo := time.Now().Add(ahead).UnixMilli()
+	r := launchServe(t, cfg, p, d)
+	r.waitStarted(t)
+	addr := https.Addr().String()
+	dialer := &net.Dialer{Timeout: netWait}
+	conn, err := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: decoyName, InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.SetDeadline(time.Now().Add(netWait))
+	req, _ := http.NewRequest(http.MethodGet, "https://"+decoyName+"/", nil)
+	if err := req.Write(conn); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	conn.Close()
+	// The refused handshake: a name that is not configured.
+	if _, err := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: "other.example.com", InsecureSkipVerify: true}); err == nil {
+		t.Fatal("a handshake for a name that is not configured worked")
+	}
+	// The server makes no refused event while it closes. So wait for the row.
+	testutil.WaitFor(t, func() bool { return refusedRows(p) > 0 }, 10*time.Second)
+	r.cancel()
+	<-r.done
+	hi := time.Now().Add(ahead).UnixMilli()
+
+	withState(t, p, p.StorePath, func(db *sql.DB) {
+		for _, kind := range []string{"request", "refused"} {
+			var n int
+			var min, max int64
+			err := db.QueryRow("SELECT count(*), coalesce(min(ts), 0), coalesce(max(ts), 0) FROM event WHERE kind = ?", kind).Scan(&n, &min, &max)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n == 0 {
+				t.Errorf("no %s event stored", kind)
+			}
+			if n > 0 && (min < lo || max > hi) {
+				t.Errorf("%s event ts in [%d, %d], want S in [%d, %d]", kind, min, max, lo, hi)
+			}
+		}
+		var n int
+		var min, max int64
+		if err := db.QueryRow("SELECT count(*), coalesce(min(first_seen), 0), coalesce(max(last_seen), 0) FROM session").Scan(&n, &min, &max); err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			t.Error("no session row stored")
+		}
+		if n > 0 && (min < lo || max > hi) {
+			t.Errorf("session times in [%d, %d], want S in [%d, %d]", min, max, lo, hi)
+		}
+	})
+}
+
+// wallUse is one allowed time.Now site (ADR-043 decision 1): the file, the
+// function or var that holds it, and why it is no stored time. A site count
+// of 0 means one site.
+type wallUse struct {
+	file, fn, why string
+	count         int
+}
+
+var wallUses = []wallUse{
+	{"cmd/phantom/main.go", "run", "bundle expires: an external time", 0},
+	{"cmd/phantom/retire.go", "retireNow", "prints a date; stores no time", 0},
+	{"internal/event/record.go", "NewEvent", "nil default; production passes S", 0},
+	{"internal/listener/server.go", "serverStart", "monotonic: elapsed time only", 0},
+	{"internal/listener/static.go", "CertSource.warnExpiry", "TLS validity", 0},
+}
+
+// declName gives the name of a func ("Type.Method" for a method) or of a var.
+func declName(d ast.Decl) string {
+	switch d := d.(type) {
+	case *ast.FuncDecl:
+		if d.Recv == nil || len(d.Recv.List) == 0 {
+			return d.Name.Name
+		}
+		typ := d.Recv.List[0].Type
+		if s, ok := typ.(*ast.StarExpr); ok {
+			typ = s.X
+		}
+		if id, ok := typ.(*ast.Ident); ok {
+			return id.Name + "." + d.Name.Name
+		}
+	case *ast.GenDecl:
+		if len(d.Specs) > 0 {
+			if v, ok := d.Specs[0].(*ast.ValueSpec); ok {
+				return v.Names[0].Name
+			}
+		}
+	}
+	return "?"
+}
+
+// T-U-30: each time.Now of internal/event, internal/listener and cmd/phantom
+// is in wallUses by file and function, and has a comment.
+func TestTU30TimeNowUsesAreTheListedWallUses(t *testing.T) {
+	found := map[[2]string]int{}
+	for _, dir := range []string{".", "../../internal/event", "../../internal/listener"} {
+		files, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, de := range files {
+			if !strings.HasSuffix(de.Name(), ".go") || strings.HasSuffix(de.Name(), "_test.go") {
+				continue
+			}
+			file := filepath.ToSlash(filepath.Join("cmd/phantom", dir, de.Name()))
+			if dir != "." {
+				file = strings.TrimPrefix(filepath.ToSlash(filepath.Join(dir, de.Name())), "../../")
+			}
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, filepath.Join(dir, de.Name()), nil, parser.ParseComments)
+			if err != nil {
+				t.Fatal(err)
+			}
+			commented := map[int]bool{}
+			for _, g := range f.Comments {
+				for l := fset.Position(g.Pos()).Line; l <= fset.Position(g.End()).Line; l++ {
+					commented[l] = true
+				}
+			}
+			for _, d := range f.Decls {
+				ast.Inspect(d, func(n ast.Node) bool {
+					sel, ok := n.(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					if id, ok := sel.X.(*ast.Ident); ok && id.Name == "time" && sel.Sel.Name == "Now" {
+						line := fset.Position(sel.Pos()).Line
+						if !commented[line] && !commented[line-1] {
+							t.Errorf("%s:%d: time.Now has no comment on its line or the line above", file, line)
+						}
+						found[[2]string{file, declName(d)}]++
+					}
+					return true
+				})
+			}
+		}
+	}
+	for _, u := range wallUses {
+		key := [2]string{u.file, u.fn}
+		n, want := found[key], max(u.count, 1)
+		switch {
+		case n == 0:
+			t.Errorf("%s %s: the list has this entry (%s) but the code has no time.Now there", u.file, u.fn, u.why)
+		case n != want:
+			t.Errorf("%s %s: %d time.Now sites, the list says %d", u.file, u.fn, n, want)
+		}
+		delete(found, key)
+	}
+	for key, n := range found {
+		t.Errorf("%s %s: %d time.Now not in the list of wall uses", key[0], key[1], n)
+	}
+}
 
 // syncBuf is a writer that the serve goroutine and the test use at the same time.
 type syncBuf struct {

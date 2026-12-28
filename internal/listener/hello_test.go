@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/cybagard/cyba-phantom/internal/event"
+	"github.com/cybagard/cyba-phantom/internal/sensortime"
+	"github.com/cybagard/cyba-phantom/internal/store"
 )
 
 var helloNames = []string{"decoy.test", "other.test"}
@@ -30,6 +32,46 @@ func newHelloQueue(t *testing.T, depth int) (*HelloHandler, *event.Queue, *event
 		t.Fatal(err)
 	}
 	return NewHelloHandler(helloNames, q), q, c
+}
+
+// benchRecorder gives a recorder and a request for the benchmark.
+func benchRecorder(b *testing.B, now event.Clock) (*recorder, *http.Request, *event.Queue) {
+	b.Helper()
+	q, err := event.NewQueue(1024, event.NewCounters())
+	if err != nil {
+		b.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/index.html", nil)
+	r.RemoteAddr = "198.51.100.7:4000"
+	return &recorder{q: q, now: now}, r, q
+}
+
+// BenchmarkRecord measures one request event. The case wall is the clock that
+// production had before S: nil, which reads time.Now. The case sensor reads S.
+func BenchmarkRecord(b *testing.B) {
+	boot := time.Minute
+	src := sensortime.Source{
+		Wall:      time.Now,
+		BootClock: func() (time.Duration, error) { return boot, nil },
+		BootID:    func() (string, error) { return "11111111-1111-4111-8111-111111111111", nil },
+	}
+	clk, _, err := sensortime.Start(src, sensortime.StartInput{NextEvent: 1, NextSession: 1})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		now  event.Clock
+	}{{"wall", nil}, {"sensor", store.EventClock(clk)}} {
+		b.Run(c.name, func(b *testing.B) {
+			rc, r, q := benchRecorder(b, c.now)
+			b.ReportAllocs()
+			for b.Loop() {
+				rc.record(r, "example.test", 200)
+				q.TryTake()
+			}
+		})
+	}
 }
 
 // serveRaw sends a request that is not checked by the client and returns the

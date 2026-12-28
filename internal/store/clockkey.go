@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/cybagard/cyba-phantom/internal/event"
@@ -124,7 +125,37 @@ func (w *Writer) EventClock() event.Clock {
 	if w.clk == nil {
 		return nil
 	}
-	return w.clk.EventClock()
+	return EventClock(w.clk)
+}
+
+// EventClock returns the function that gives the time of an event: S as a
+// time. Many goroutines can call it. A call starts no goroutine. It never reads
+// the wall clock.
+//
+// When Now returns an error, the function gives the last S that it gave. So the
+// time of an event does not move back. The writer stops on the same error, so
+// it stores no row with that time. If no S was ever read, it gives the unix
+// epoch. That is not a wall time, and the writer stores no such event.
+func EventClock(c *sensortime.Clock) event.Clock {
+	var last atomic.Int64
+	if ms, err := c.Now(); err == nil {
+		last.Store(ms)
+	}
+	return func() time.Time {
+		ms, err := c.Now()
+		if err != nil {
+			return time.UnixMilli(last.Load())
+		}
+		for {
+			old := last.Load()
+			if ms <= old {
+				return time.UnixMilli(old)
+			}
+			if last.CompareAndSwap(old, ms) {
+				return time.UnixMilli(ms)
+			}
+		}
+	}
 }
 
 // StartCheck runs the start check of the writer one time and returns its error.
