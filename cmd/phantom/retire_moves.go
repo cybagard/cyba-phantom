@@ -49,8 +49,7 @@ type retireEntry struct {
 // from fixed names only. The command never reads it from retire.txt. The
 // order is the order of the moves and of the printed lines.
 func retireList(p config.Paths) []retireEntry {
-	// The config refuses a path outside the state directory, so Rel has no
-	// error here.
+	// Both paths are absolute, so Rel has no error here.
 	rel := func(abs string) string {
 		r, _ := filepath.Rel(stateDir, abs)
 		return filepath.ToSlash(r)

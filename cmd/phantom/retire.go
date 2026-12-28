@@ -178,8 +178,9 @@ func openPending(root *os.Root) (*os.Root, error) {
 
 // checkOrigin reads the parts that can name an origin. They are the key, the
 // public key file and the first line of checkpoint.state. It reads them at the
-// state directory, and in retired/pending when an earlier run moved them
-// there. It skips a part that is absent. It never reads retire.txt.
+// state directory and in retired/pending. An earlier run moves the public key
+// file and checkpoint.state there. A key there is read too, but no run moves
+// it there. It skips a part that is absent. It never reads retire.txt.
 // It writes one fixed line and returns false in three cases. One case is a
 // present part that names another origin. One is a part that cannot be read.
 // One is a retired/ or pending that breaks the rule of the retired directory.

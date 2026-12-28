@@ -371,8 +371,8 @@ func TestTS39_RetireResumeMoves(t *testing.T) {
 }
 
 // TestTS39_RetireResumeOrigin checks the origin check of a resume. An earlier
-// run moved the parts and removed the key. The parts in
-// retired/pending count, and the printout keeps the removed key.
+// run moved the parts and removed the key. The parts in retired/pending
+// count, and the printout keeps the removed key.
 func TestTS39_RetireResumeOrigin(t *testing.T) {
 	// first makes a run that moves the parts, removes the key and then
 	// refuses at a planted target. It gives the lines of the key printout.
