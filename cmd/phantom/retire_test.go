@@ -30,8 +30,8 @@ type retireFx struct {
 	err  strings.Builder
 }
 
-// newRetireFx makes a state directory of mode 0700 with an old store.lock, so
-// a refused run shows no change at all. It fixes the clock.
+// newRetireFx makes a state directory of mode 0700 with a store.lock.
+// A refused run then shows no change at all. It fixes the clock.
 func newRetireFx(t *testing.T) *retireFx {
 	t.Helper()
 	dir := t.TempDir()
@@ -124,9 +124,9 @@ func (f *retireFx) refused(before []string, line string) {
 	}
 }
 
-// TestTS39_KeyUsage checks that each form with "key" that is not the retire
-// form gives exit 2 and one usage line, and that the retire form runs. It
-// also checks that a config file named key stays reachable as ./key.
+// TestTS39_KeyUsage checks each form with "key" that is not the retire form.
+// It gives exit 2 and one usage line. The retire form runs.
+// A config file named key stays reachable as ./key.
 // TestTS10_CheckWiring checks that --check and the start still dispatch.
 func TestTS39_KeyUsage(t *testing.T) {
 	rows := [][]string{
@@ -168,9 +168,9 @@ func TestTS39_KeyUsage(t *testing.T) {
 	})
 }
 
-// TestTS39_RetireConfig checks that the retire loads only the paths: a config
-// whose *_env variable is not set loads, where the full load refuses it. A
-// config that does not load gives exit 1 and the error.
+// TestTS39_RetireConfig checks that the retire loads only the paths.
+// A config with an unset *_env variable loads, but the full load refuses it.
+// A config that does not load gives exit 1 and the error.
 func TestTS39_RetireConfig(t *testing.T) {
 	f := newRetireFx(t)
 	if _, err := config.LoadWith(f.cfg, nil, netFor(true)); err == nil {
@@ -225,8 +225,8 @@ func TestTS39_RetireOwner(t *testing.T) {
 	})
 }
 
-// TestTS39_RetireLock checks that a held store lock refuses the run, and that
-// the run holds no lock when it ends.
+// TestTS39_RetireLock checks that a held store lock refuses the run.
+// It also checks that the run holds no lock when it ends.
 func TestTS39_RetireLock(t *testing.T) {
 	f := newRetireFx(t)
 	root, err := os.OpenRoot(f.dir)
@@ -370,8 +370,8 @@ func TestTS39_RetireOrigin(t *testing.T) {
 	})
 }
 
-// secretsIn returns what must not be in an output: the key text, its base64
-// part and the base64 of its seed.
+// secretsIn returns what must not be in an output.
+// These are the key text, its base64 part and the base64 of its seed.
 func secretsIn(skey string) []string {
 	out := []string{skey, strings.TrimSpace(skey)}
 	if parts := strings.SplitN(strings.TrimSpace(skey), "+", 5); len(parts) == 5 {
@@ -383,8 +383,9 @@ func secretsIn(skey string) []string {
 	return out
 }
 
-// TestTS39_RetirePrintout checks the whole output, the delete-by date from
-// a fixed clock, and that no output has the private key text.
+// TestTS39_RetirePrintout checks the whole output and the delete-by date.
+// The date comes from a fixed clock.
+// It also checks that no output has the private key text.
 func TestTS39_RetirePrintout(t *testing.T) {
 	t.Run("exact output", func(t *testing.T) {
 		f := newRetireFx(t)
@@ -443,9 +444,10 @@ func TestTS39_RetirePrintout(t *testing.T) {
 	}
 }
 
-// TestTS39_RetireNoDatabase checks that the retire does not open the database:
-// the bytes and the mtime of a file at store.path stay, no -wal, -shm or
-// -journal file appears, and the temporary files of keys/ stay.
+// TestTS39_RetireNoDatabase checks that the retire does not open the database.
+// The bytes and the mtime of a file at store.path stay.
+// No -wal, -shm or -journal file appears.
+// The temporary files of keys/ stay.
 func TestTS39_RetireNoDatabase(t *testing.T) {
 	f := newRetireFx(t)
 	paths, err := config.LoadPaths(f.cfg, nil, netFor(true))
@@ -456,7 +458,7 @@ func TestTS39_RetireNoDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// This is a SQLite file header with no valid page. A start would not open it.
+	// This is a SQLite file header with no valid page.
 	db := append([]byte("SQLite format 3\x00"), bytes.Repeat([]byte{7}, 4096)...)
 	f.put(rel, db, 0o600)
 	old := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)

@@ -123,12 +123,13 @@ func ownsState(root *os.Root) bool {
 	return ok && uint64(st.Uid) == uint64(retireEUID())
 }
 
-// checkOrigin reads the three parts that can name an origin: the key, the
-// public key file and the first line of checkpoint.state. A part that is absent
-// is skipped. It writes one fixed line and returns false when a present part
-// names another origin than origin, or cannot be read. Else it returns the
-// public key part to print: the key if it is present, else the public key
-// file, else nil.
+// checkOrigin reads the three parts that can name an origin. They are the key,
+// the public key file and the first line of checkpoint.state.
+// It skips a part that is absent.
+// It writes one fixed line and returns false in two cases. One case is a
+// present part that names another origin. The other is a part that cannot be
+// read. Else it returns the public key part to print. That is the key if it is
+// present, else the public key file, else nil.
 func checkOrigin(root *os.Root, origin string, stderr io.Writer) (*tlog.KeyPart, bool) {
 	key, vkey, err := tlog.ReadKeyParts(root)
 	if err != nil {
