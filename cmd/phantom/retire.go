@@ -153,7 +153,8 @@ func checkOrigin(root *os.Root, origin string, stderr io.Writer) (tlog.KeyPart, 
 }
 
 // stateOrigin returns the first line of checkpoint.state. The has result
-// is false when the file is absent. A file with no line is an error.
+// is false when the file is absent. A file with no LF, or an empty first
+// line, is an error.
 func stateOrigin(root *os.Root) (first string, has bool, err error) {
 	b, err := safefile.ReadFile(root, "checkpoint.state", stateFileRule)
 	if errors.Is(err, safefile.ErrExamine) && errors.Is(err, fs.ErrNotExist) {

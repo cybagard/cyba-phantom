@@ -37,10 +37,9 @@ func main() {
 //
 // Exit code 2 means a usage error: the flags do not parse, or there is not
 // exactly one config path. A first argument "key" with any form other than
-// "key retire <config-path>" also gives code 2.
-// An unrecovered panic or a fatal runtime error
-// also ends the process with code 2. The decoy HTTP servers recover a panic
-// in a TLS handshake or a request.
+// "key retire <config-path>" also gives code 2. An unrecovered panic or a
+// fatal runtime error also ends the process with code 2. The decoy HTTP
+// servers recover a panic in a TLS handshake or a request.
 //
 // Exit code 1 means one of these causes:
 //   - The config file does not load, or a file that it names is not valid.

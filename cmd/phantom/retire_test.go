@@ -18,6 +18,7 @@ import (
 
 	"github.com/cybagard/cyba-phantom/internal/config"
 	"github.com/cybagard/cyba-phantom/internal/safefile/safefiletest"
+	"github.com/cybagard/cyba-phantom/internal/tlog/verifier"
 )
 
 const retireOrigin = "test/origin" // the tlog.origin of validBody
@@ -405,6 +406,10 @@ func TestTS39_RetireOrigin(t *testing.T) {
 			"state no line":          func(f *retireFx) { f.put("checkpoint.state", []byte("test/origin"), 0o600) },
 			"state empty":            func(f *retireFx) { f.put("checkpoint.state", nil, 0o600) },
 			"state empty first line": func(f *retireFx) { f.put("checkpoint.state", []byte("\n0\nAAAA\n"), 0o600) },
+			"state too large": func(f *retireFx) {
+				big := append(state(retireOrigin), make([]byte, verifier.MaxNoteSize)...)
+				f.put("checkpoint.state", big, 0o600)
+			},
 			"state symlink": func(f *retireFx) {
 				f.put("real.state", state(retireOrigin), 0o600)
 				if err := os.Symlink("real.state", filepath.Join(f.dir, "checkpoint.state")); err != nil {
@@ -430,14 +435,17 @@ func TestTS39_RetireOrigin(t *testing.T) {
 	t.Run("a state file that goes away after the check", func(t *testing.T) {
 		f := newRetireFx(t)
 		f.put("checkpoint.state", state(other), 0o600)
+		// The hook removes the file, so the snapshot comes after the removal.
+		var before []string
 		safefiletest.Set(t, safefiletest.Hooks{AfterCheck: func(name string) {
 			if name == "checkpoint.state" {
 				if err := os.Remove(filepath.Join(f.dir, name)); err != nil {
 					t.Error(err)
 				}
+				before = snapshot(t, f.dir, true)
 			}
 		}})
-		f.run().exit1(wantPart)
+		f.run().refused(before, wantPart)
 	})
 	t.Run("all parts absent", func(t *testing.T) {
 		f := newRetireFx(t).run()
@@ -460,7 +468,10 @@ func TestTS39_RetireOrigin(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.put("keys/checkpoint.vkey", []byte(vkey+"\n"), 0o644)
-		v, _ := note.NewVerifier(vkey)
+		v, err := note.NewVerifier(vkey)
+		if err != nil {
+			t.Fatal(err)
+		}
 		f.run()
 		want := fmt.Sprintf("retired public key: %s\nretired key hash: %08x\n", vkey, v.KeyHash())
 		if f.code != 0 || !strings.Contains(f.out.String(), want) {
@@ -470,7 +481,10 @@ func TestTS39_RetireOrigin(t *testing.T) {
 	t.Run("the key is present", func(t *testing.T) {
 		f := newRetireFx(t)
 		skey, vkey := f.key(retireOrigin)
-		s, _ := note.NewSigner(skey)
+		s, err := note.NewSigner(skey)
+		if err != nil {
+			t.Fatal(err)
+		}
 		f.run()
 		want := fmt.Sprintf("retired public key: %s\nretired key hash: %08x\n", vkey, s.KeyHash())
 		if f.code != 0 || !strings.Contains(f.out.String(), want) {
@@ -485,7 +499,10 @@ func TestTS39_RetireOrigin(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.put("keys/checkpoint.vkey", []byte(otherV+"\n"), 0o644)
-		s, _ := note.NewSigner(skey)
+		s, err := note.NewSigner(skey)
+		if err != nil {
+			t.Fatal(err)
+		}
 		f.run()
 		want := fmt.Sprintf("retired public key: %s\nretired key hash: %08x\n", vkey, s.KeyHash())
 		if f.code != 0 || !strings.Contains(f.out.String(), want) || strings.Contains(f.out.String(), otherV) {
@@ -514,7 +531,10 @@ func TestTS39_RetirePrintout(t *testing.T) {
 	t.Run("exact output", func(t *testing.T) {
 		f := newRetireFx(t)
 		skey, vkey := f.key(retireOrigin)
-		s, _ := note.NewSigner(skey)
+		s, err := note.NewSigner(skey)
+		if err != nil {
+			t.Fatal(err)
+		}
 		f.run()
 		want := "old origin: test/origin\n" +
 			"retired public key: " + vkey + "\n" +
