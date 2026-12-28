@@ -1337,8 +1337,8 @@ func listTree(t *testing.T, dir string) []string {
 	return out
 }
 
-// TestReadKeyParts checks that the read gives the derived public key, the
-// public key file, or nothing, and that it changes no file (SEC-46).
+// TestReadKeyParts checks the result for each part: the derived public key,
+// the public key file, or nothing. It also checks that no file changes (SEC-46).
 func TestReadKeyParts(t *testing.T) {
 	skey, vkey, err := note.GenerateKey(rand.Reader, testOrigin)
 	if err != nil {
