@@ -187,8 +187,8 @@ const mintAll = (event.MintUnitLimit - mintFresh - 1) * 10 * time.Minute
 //
 // The step deletes no row, and runs no statement, in two cases. In the first
 // case, tStart is before the token epoch. The step then does not read S. In
-// the second case, the latest S is 2^20 - 7 units of 10 min or more after the
-// window start. The window then holds each unit. An error of `stored` is the
+// the second case, the window holds each unit. The latest S is then 2^20 - 7
+// units of 10 min or more after the window start. An error of `stored` is the
 // error of the call, at each call.
 //
 // The step works for each set_id in turn. It keeps the position of the set_id

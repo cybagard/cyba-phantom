@@ -493,12 +493,12 @@ func TestTS34MintRunThatCrossesAUnitBoundary(t *testing.T) {
 	}
 }
 
-// T-S-34: the step reads S at each call. After the first call, the sensor
-// stores rows in a later set_id, and S moves 7 units, 1 d or 20 d on. The rows
-// of the unit of S and of the unit + 6 stay. The row of the unit + 7 goes. When
-// the clock then steps back, the end of the window does not go back: a row at
-// the later end + 6 stays. An error of the clock at a later call is the error
-// of that call, and no row goes.
+// T-S-34: the step reads S at each call. After the first call, S moves 7
+// units, 1 d or 20 d on. The sensor then stores rows in a later set_id. The
+// rows of the unit of S and of the unit + 6 stay. The row of the unit + 7 goes.
+// Then the clock steps back. The end of the window does not go back, so a row
+// at the later end + 6 stays. An error of the clock at a later call is the
+// error of that call, and no row goes.
 func TestTS34MintReadsSAtEachCall(t *testing.T) {
 	const u = 400_000
 	for _, adv := range []int{7, 144, 2880} {
@@ -565,8 +565,8 @@ func TestTS34MintReadsSAtEachCall(t *testing.T) {
 // between two chunks of the mint step, and S moves 100 min, 10 units. The step
 // uses the new S. The rows at the unit of S and at the unit + 6 stay. The row
 // at the unit + 7 goes. A step with the S of the run start deletes them. This
-// test also fails when the run gives the step a clock that returns the S of the
-// run start, in place of the clock of the writer.
+// test also fails when the run gives the step a clock with the S of the run
+// start. The run must give the step the clock of the writer.
 func TestTS34MintRunKeepsRowsStoredBetweenChunks(t *testing.T) {
 	start := token.Epoch().Add(500_000 * 10 * time.Minute)
 	k := sSchedule(t, start, time.UTC)
