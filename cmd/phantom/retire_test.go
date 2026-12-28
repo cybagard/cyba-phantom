@@ -1,0 +1,502 @@
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/base64"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/mod/sumdb/note"
+
+	"github.com/cybagard/cyba-phantom/internal/config"
+)
+
+const retireOrigin = "test/origin" // the tlog.origin of validBody
+
+// retireFx is one state directory and one config file for a retire run.
+type retireFx struct {
+	t    *testing.T
+	dir  string
+	cfg  string
+	code int
+	out  strings.Builder
+	err  strings.Builder
+}
+
+// newRetireFx makes a state directory of mode 0700 with an old store.lock, so
+// a refused run shows no change at all. It fixes the clock.
+func newRetireFx(t *testing.T) *retireFx {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := &retireFx{t: t, dir: dir, cfg: writeFile(t, validBody(t))}
+	f.put(lockName, nil, 0o600)
+	oldNow, oldEUID := retireNow, retireEUID
+	t.Cleanup(func() { retireNow, retireEUID = oldNow, oldEUID })
+	retireNow = func() time.Time { return time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC) }
+	return f
+}
+
+// put writes the file below the state directory with the exact mode.
+func (f *retireFx) put(name string, data []byte, mode os.FileMode) {
+	f.t.Helper()
+	p := filepath.Join(f.dir, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.WriteFile(p, data, mode); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.Chmod(p, mode); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// key writes the key file and returns its text and the public key text.
+func (f *retireFx) key(origin string) (skey, vkey string) {
+	f.t.Helper()
+	skey, vkey, err := note.GenerateKey(rand.Reader, origin)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.put("keys/checkpoint.key", []byte(skey), 0o600)
+	return skey, vkey
+}
+
+// run runs the retire and keeps the exit code and the two outputs.
+func (f *retireFx) run() *retireFx {
+	f.t.Helper()
+	f.out.Reset()
+	f.err.Reset()
+	f.code = retire(f.dir, f.cfg, nil, &f.out, &f.err)
+	return f
+}
+
+// snapshot returns the name, type, mode, size and bytes of each entry. With
+// times, it also has the mtime.
+func snapshot(t *testing.T, dir string, times bool) []string {
+	t.Helper()
+	var out []string
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		var data []byte
+		if fi.Mode().IsRegular() {
+			if data, err = os.ReadFile(p); err != nil {
+				return err
+			}
+		}
+		line := fmt.Sprintf("%s|%v|%d|%x", p, fi.Mode(), fi.Size(), data)
+		if times {
+			line += "|" + fi.ModTime().String()
+		}
+		out = append(out, line)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// refused checks exit 1, the fixed line, no stdout and an equal snapshot.
+func (f *retireFx) refused(before []string, line string) {
+	f.t.Helper()
+	if f.code != 1 || f.err.String() != line+"\n" || f.out.Len() != 0 {
+		f.t.Errorf("exit %d, stdout %q, stderr %q; want exit 1 and %q", f.code, f.out.String(), f.err.String(), line)
+	}
+	if after := snapshot(f.t, f.dir, true); !slices.Equal(before, after) {
+		f.t.Errorf("the state directory changed:\nbefore %q\nafter  %q", before, after)
+	}
+}
+
+// TestTS39_KeyUsage checks that each form with "key" that is not the retire
+// form gives exit 2 and one usage line, and that the retire form runs. It
+// also checks that a config file named key stays reachable as ./key.
+// TestTS10_CheckWiring checks that --check and the start still dispatch.
+func TestTS39_KeyUsage(t *testing.T) {
+	rows := [][]string{
+		{"key"}, {"key", "retire"}, {"key", "other", "f.yaml"},
+		{"key", "retire", "a.yaml", "b.yaml"}, {"key", "--check", "f.yaml"},
+		{"key", "retire", "--check"}, {"key", "retire", "-x"},
+		{"key", "-h"}, {"key", "retire", "f.yaml", "--x"}, {"key", "", "f.yaml"},
+	}
+	for _, args := range rows {
+		var so, se strings.Builder
+		if code := run(args, nil, &so, &se); code != 2 {
+			t.Errorf("%q: exit %d, want 2", args, code)
+		}
+		if want := "usage: phantom key retire <config-path>\n"; se.String() != want || so.Len() != 0 {
+			t.Errorf("%q: stdout %q, stderr %q; want only %q", args, so.String(), se.String(), want)
+		}
+	}
+	t.Run("the retire form runs", func(t *testing.T) {
+		f := newRetireFx(t)
+		old := retireRoot
+		retireRoot = f.dir
+		t.Cleanup(func() { retireRoot = old })
+		var so, se strings.Builder
+		if code := run([]string{"key", "retire", f.cfg}, nil, &so, &se); code != 0 || se.Len() != 0 || !strings.Contains(so.String(), "old origin: "+retireOrigin) {
+			t.Errorf("exit %d, stdout %q, stderr %q", code, so.String(), se.String())
+		}
+	})
+	t.Run("a config file named key", func(t *testing.T) {
+		d := t.TempDir()
+		if err := os.WriteFile(filepath.Join(d, "key"), []byte(validBody(t)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(d)
+		var so, se strings.Builder
+		env := []string{"CKPT_TOKEN=" + strings.Repeat("t", 32)}
+		if code := run([]string{"--check", "./key"}, env, &so, &se); code != 0 || !strings.HasSuffix(so.String(), "phantom: config is valid\n") {
+			t.Errorf("exit %d, stdout %q, stderr %q", code, so.String(), se.String())
+		}
+	})
+}
+
+// TestTS39_RetireConfig checks that the retire loads only the paths: a config
+// whose *_env variable is not set loads, where the full load refuses it. A
+// config that does not load gives exit 1 and the error.
+func TestTS39_RetireConfig(t *testing.T) {
+	f := newRetireFx(t)
+	if _, err := config.LoadWith(f.cfg, nil, netFor(true)); err == nil {
+		t.Fatal("the full load accepts a config with an unset *_env variable")
+	}
+	if f.run(); f.code != 0 || f.err.Len() != 0 {
+		t.Fatalf("exit %d, stderr %q; want exit 0", f.code, f.err.String())
+	}
+	f.cfg = filepath.Join(t.TempDir(), "absent.yaml")
+	if f.run(); f.code != 1 || f.out.Len() != 0 || f.err.Len() == 0 {
+		t.Errorf("exit %d, stdout %q, stderr %q; want exit 1 and the error", f.code, f.out.String(), f.err.String())
+	}
+}
+
+// TestTS39_RetireOwner checks that a user other than the owner of the state
+// directory is refused, also root, and that no file is made.
+func TestTS39_RetireOwner(t *testing.T) {
+	f := newRetireFx(t)
+	if err := os.Remove(filepath.Join(f.dir, lockName)); err != nil {
+		t.Fatal(err)
+	}
+	self := os.Geteuid()
+	rows := []struct {
+		name  string
+		euid  int
+		chown int // the owner to set, or -1 for no change
+	}{
+		{"owner plus one", self + 1, -1},
+		{"root and another owner", 0, 4242},
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			if r.chown >= 0 && self == 0 {
+				if err := os.Chown(f.dir, r.chown, -1); err != nil {
+					t.Skip("cannot change the owner:", err)
+				}
+				t.Cleanup(func() { os.Chown(f.dir, 0, -1) })
+			}
+			retireEUID = func() int { return r.euid }
+			before := snapshot(t, f.dir, true)
+			f.run().refused(before, retireNotOwner)
+			if _, err := os.Lstat(filepath.Join(f.dir, lockName)); err == nil {
+				t.Error("store.lock exists after a refused run")
+			}
+		})
+	}
+	t.Run("the owner runs", func(t *testing.T) {
+		retireEUID = os.Geteuid
+		if f.run(); f.code != 0 {
+			t.Errorf("exit %d, stderr %q", f.code, f.err.String())
+		}
+	})
+}
+
+// TestTS39_RetireLock checks that a held store lock refuses the run, and that
+// the run holds no lock when it ends.
+func TestTS39_RetireLock(t *testing.T) {
+	f := newRetireFx(t)
+	root, err := os.OpenRoot(f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	held, err := lockStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := snapshot(t, f.dir, true)
+	f.run().refused(before, retireRunsLine)
+	held.Close()
+	if f.run(); f.code != 0 {
+		t.Fatalf("exit %d, stderr %q; want exit 0 with no lock held", f.code, f.err.String())
+	}
+	again, err := lockStore(root)
+	if err != nil {
+		t.Fatalf("the lock stays after the run: %v", err)
+	}
+	again.Close()
+}
+
+// TestTS39_RetireLockFault checks that a lock error other than a held lock
+// gives its own fixed line and exit 1.
+func TestTS39_RetireLockFault(t *testing.T) {
+	f := newRetireFx(t)
+	if err := os.Chmod(filepath.Join(f.dir, lockName), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshot(t, f.dir, true)
+	f.run().refused(before, retireLockLine)
+}
+
+// TestTS39_RetireOrigin checks the three parts of the origin check.
+func TestTS39_RetireOrigin(t *testing.T) {
+	const other = "other/origin"
+	state := func(origin string) []byte { return []byte(origin + "\n0\nAAAA\n") }
+	t.Run("a part that names another origin", func(t *testing.T) {
+		rows := map[string]func(f *retireFx){
+			"key": func(f *retireFx) { f.key(other) },
+			"vkey": func(f *retireFx) {
+				_, v := f.key(other)
+				os.Remove(filepath.Join(f.dir, "keys/checkpoint.key"))
+				f.put("keys/checkpoint.vkey", []byte(v+"\n"), 0o644)
+			},
+			"state": func(f *retireFx) { f.put("checkpoint.state", state(other), 0o600) },
+		}
+		for name, set := range rows {
+			t.Run(name, func(t *testing.T) {
+				f := newRetireFx(t)
+				set(f)
+				f.run().refused(snapshot(t, f.dir, true), retireOriginLine)
+				if !strings.Contains(retireOriginLine, "set tlog.origin back") {
+					t.Error("the line does not tell the operator to set tlog.origin back")
+				}
+			})
+		}
+	})
+	t.Run("a part that cannot be read", func(t *testing.T) {
+		rows := map[string]func(f *retireFx){
+			"key mode":      func(f *retireFx) { f.key(retireOrigin); os.Chmod(filepath.Join(f.dir, "keys/checkpoint.key"), 0o644) },
+			"key text":      func(f *retireFx) { f.put("keys/checkpoint.key", []byte("bad\n"), 0o600) },
+			"vkey text":     func(f *retireFx) { f.put("keys/checkpoint.vkey", []byte("bad\n"), 0o644) },
+			"state no line": func(f *retireFx) { f.put("checkpoint.state", []byte("test/origin"), 0o600) },
+			"state empty":   func(f *retireFx) { f.put("checkpoint.state", nil, 0o600) },
+			"state symlink": func(f *retireFx) {
+				f.put("real.state", state(retireOrigin), 0o600)
+				if err := os.Symlink("real.state", filepath.Join(f.dir, "checkpoint.state")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			"keys symlink": func(f *retireFx) {
+				f.put("realkeys/x", nil, 0o600)
+				if err := os.Symlink("realkeys", filepath.Join(f.dir, "keys")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		}
+		for name, set := range rows {
+			t.Run(name, func(t *testing.T) {
+				f := newRetireFx(t)
+				set(f)
+				f.run().refused(snapshot(t, f.dir, true), retirePartLine)
+			})
+		}
+	})
+	t.Run("all parts absent", func(t *testing.T) {
+		f := newRetireFx(t).run()
+		if f.code != 0 || !strings.Contains(f.out.String(), "retired public key: absent\n") {
+			t.Errorf("exit %d, stdout %q, stderr %q", f.code, f.out.String(), f.err.String())
+		}
+	})
+	t.Run("parts with the same origin", func(t *testing.T) {
+		f := newRetireFx(t)
+		f.key(retireOrigin)
+		f.put("checkpoint.state", state(retireOrigin), 0o600)
+		if f.run(); f.code != 0 {
+			t.Errorf("exit %d, stderr %q", f.code, f.err.String())
+		}
+	})
+	t.Run("the key is absent and the vkey is present", func(t *testing.T) {
+		f := newRetireFx(t)
+		_, vkey, err := note.GenerateKey(rand.Reader, retireOrigin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.put("keys/checkpoint.vkey", []byte(vkey+"\n"), 0o644)
+		v, _ := note.NewVerifier(vkey)
+		f.run()
+		want := fmt.Sprintf("retired public key: %s\nretired key hash: %08x\n", vkey, v.KeyHash())
+		if f.code != 0 || !strings.Contains(f.out.String(), want) {
+			t.Errorf("exit %d, stdout %q; want %q", f.code, f.out.String(), want)
+		}
+	})
+	t.Run("the key is present", func(t *testing.T) {
+		f := newRetireFx(t)
+		skey, vkey := f.key(retireOrigin)
+		s, _ := note.NewSigner(skey)
+		f.run()
+		want := fmt.Sprintf("retired public key: %s\nretired key hash: %08x\n", vkey, s.KeyHash())
+		if f.code != 0 || !strings.Contains(f.out.String(), want) {
+			t.Errorf("exit %d, stdout %q; want %q", f.code, f.out.String(), want)
+		}
+	})
+	t.Run("the key and a different vkey of the same origin", func(t *testing.T) {
+		f := newRetireFx(t)
+		skey, vkey := f.key(retireOrigin)
+		_, otherV, err := note.GenerateKey(rand.Reader, retireOrigin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.put("keys/checkpoint.vkey", []byte(otherV+"\n"), 0o644)
+		s, _ := note.NewSigner(skey)
+		f.run()
+		want := fmt.Sprintf("retired public key: %s\nretired key hash: %08x\n", vkey, s.KeyHash())
+		if f.code != 0 || !strings.Contains(f.out.String(), want) || strings.Contains(f.out.String(), otherV) {
+			t.Errorf("exit %d, stdout %q; want the derived key %q", f.code, f.out.String(), want)
+		}
+	})
+}
+
+// secretsIn returns what must not be in an output: the key text, its base64
+// part and the base64 of its seed.
+func secretsIn(skey string) []string {
+	out := []string{skey, strings.TrimSpace(skey)}
+	if parts := strings.SplitN(strings.TrimSpace(skey), "+", 5); len(parts) == 5 {
+		out = append(out, parts[4])
+		if raw, err := base64.StdEncoding.DecodeString(parts[4]); err == nil && len(raw) > 1 {
+			out = append(out, base64.StdEncoding.EncodeToString(raw[1:]))
+		}
+	}
+	return out
+}
+
+// TestTS39_RetirePrintout checks the whole output, the delete-by date from
+// a fixed clock, and that no output has the private key text.
+func TestTS39_RetirePrintout(t *testing.T) {
+	t.Run("exact output", func(t *testing.T) {
+		f := newRetireFx(t)
+		skey, vkey := f.key(retireOrigin)
+		s, _ := note.NewSigner(skey)
+		f.run()
+		want := "old origin: test/origin\n" +
+			"retired public key: " + vkey + "\n" +
+			fmt.Sprintf("retired key hash: %08x\n", s.KeyHash()) +
+			"set a new tlog.origin before the next start\n" +
+			"delete the retired database by: 2027-01-04\n"
+		if f.code != 0 || f.out.String() != want || f.err.Len() != 0 {
+			t.Errorf("exit %d, stdout %q, stderr %q; want %q", f.code, f.out.String(), f.err.String(), want)
+		}
+		for _, sec := range secretsIn(skey) {
+			if strings.Contains(f.out.String()+f.err.String(), sec) {
+				t.Errorf("the output holds %q", sec)
+			}
+		}
+	})
+	t.Run("the refusal has no key text", func(t *testing.T) {
+		f := newRetireFx(t)
+		skey, _ := f.key(retireOrigin)
+		f.put("checkpoint.state", []byte("other/origin\n0\nAAAA\n"), 0o600)
+		f.run()
+		if f.code != 1 {
+			t.Fatalf("exit %d, want 1", f.code)
+		}
+		for _, sec := range append(secretsIn(skey), skey) {
+			if strings.Contains(f.out.String()+f.err.String(), sec) {
+				t.Errorf("the output holds %q", sec)
+			}
+		}
+	})
+	zone := time.FixedZone("west", -5*3600)
+	dates := []struct {
+		now  time.Time
+		want string
+	}{
+		{time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC), "2027-01-04"},
+		{time.Date(2027, 1, 28, 0, 0, 0, 0, time.UTC), "2027-02-04"},
+		{time.Date(2027, 1, 31, 23, 59, 59, 0, time.UTC), "2027-02-07"},
+		{time.Date(2026, 4, 25, 0, 0, 0, 0, time.UTC), "2026-05-02"},
+		{time.Date(2028, 2, 26, 8, 0, 0, 0, time.UTC), "2028-03-04"},
+		{time.Date(2026, 12, 28, 22, 0, 0, 0, zone), "2027-01-05"},
+	}
+	for _, d := range dates {
+		t.Run(d.want, func(t *testing.T) {
+			f := newRetireFx(t)
+			retireNow = func() time.Time { return d.now }
+			f.run()
+			if want := "delete the retired database by: " + d.want + "\n"; !strings.HasSuffix(f.out.String(), want) {
+				t.Errorf("stdout %q; want the end %q", f.out.String(), want)
+			}
+		})
+	}
+}
+
+// TestTS39_RetireNoDatabase checks that the retire does not open the database:
+// the bytes and the mtime of a file at store.path stay, no -wal, -shm or
+// -journal file appears, and the temporary files of keys/ stay.
+func TestTS39_RetireNoDatabase(t *testing.T) {
+	f := newRetireFx(t)
+	paths, err := config.LoadPaths(f.cfg, nil, netFor(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(config.DefaultStateRoot, paths.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This is a SQLite file header with no valid page. A start would not open it.
+	db := append([]byte("SQLite format 3\x00"), bytes.Repeat([]byte{7}, 4096)...)
+	f.put(rel, db, 0o600)
+	old := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := os.Chtimes(filepath.Join(f.dir, rel), old, old); err != nil {
+		t.Fatal(err)
+	}
+	f.key(retireOrigin)
+	f.put("keys/checkpoint.key.tmp", []byte("x"), 0o600)
+	f.put("keys/checkpoint.vkey.tmp", []byte("y"), 0o644)
+	before := snapshot(t, f.dir, true)
+	if f.run(); f.code != 0 {
+		t.Fatalf("exit %d, stderr %q", f.code, f.err.String())
+	}
+	if after := snapshot(t, f.dir, true); !slices.Equal(before, after) {
+		t.Errorf("the state directory changed:\nbefore %q\nafter  %q", before, after)
+	}
+	fi, err := os.Stat(filepath.Join(f.dir, rel))
+	if err != nil || !fi.ModTime().Equal(old) {
+		t.Errorf("the database file: %v, %v; want the old mtime", fi, err)
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(filepath.Join(f.dir, rel+suffix)); err == nil {
+			t.Errorf("a %s file appeared", suffix)
+		}
+	}
+}
+
+// TestTS39_RetireMakesLock checks that the lock file is the one change: a run
+// with no store.lock makes it, and nothing else.
+func TestTS39_RetireMakesLock(t *testing.T) {
+	f := newRetireFx(t)
+	if err := os.Remove(filepath.Join(f.dir, lockName)); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshot(t, f.dir, false)
+	if f.run(); f.code != 0 {
+		t.Fatalf("exit %d, stderr %q", f.code, f.err.String())
+	}
+	after := snapshot(t, f.dir, false)
+	if len(after) != len(before)+1 || !strings.Contains(after[len(after)-1], lockName) {
+		t.Errorf("before %q, after %q; want only store.lock added", before, after)
+	}
+}

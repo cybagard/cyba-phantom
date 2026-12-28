@@ -36,7 +36,8 @@ func main() {
 // run returns the exit code of the process.
 //
 // Exit code 2 means a usage error: the flags do not parse, or there is not
-// exactly one config path. An unrecovered panic or a fatal runtime error
+// exactly one config path. A first argument "key" with any form other than
+// "key retire <config-path>" also gives code 2. An unrecovered panic or a fatal runtime error
 // also ends the process with code 2. The decoy HTTP servers recover a panic
 // in a TLS handshake or a request.
 //
@@ -57,6 +58,11 @@ func main() {
 // second SIGINT or SIGTERM during the stop kills the process. See serveWith
 // for the detail.
 func run(args, env []string, stdout, stderr io.Writer) int {
+	// A first argument that is exactly "key" always goes to the key commands.
+	// A config file with that name is reached as "./key".
+	if len(args) > 0 && args[0] == "key" {
+		return keyCommand(args[1:], env, stdout, stderr)
+	}
 	fs := flag.NewFlagSet("phantom", flag.ContinueOnError)
 	fs.SetOutput(io.Discard) // The flag package prints a flag name raw, so run prints a fixed usage line.
 	check := fs.Bool("check", false, "validate the config file and exit")
