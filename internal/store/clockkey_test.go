@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -343,6 +344,172 @@ func TestTU30GraceJumpWritesRowAndKey(t *testing.T) {
 	}
 	if s, err := r.w.clk.Now(); err != nil || s != at {
 		t.Fatalf("Now %d %v, want %d", s, err, at)
+	}
+}
+
+// rowCap is the row cap of clock_jump (SEC-40). A grace jump adds its row only
+// while clock_jump has fewer rows than this. The tests have their own copy, so
+// a change of the constant fails them.
+const rowCap = 4096
+
+// jumpCapRig is a rig with a started clock and a log in a buffer. The table
+// has the given count of grace rows. With reset, it also has one reset row.
+// The ids are far above the id of the first jump of the clock.
+func jumpCapRig(t *testing.T, grace int, reset bool) (*rig, *fakeSrc, *strings.Builder) {
+	t.Helper()
+	r, f := clockRig(t)
+	var buf strings.Builder
+	r.w.log = slog.New(slog.NewTextHandler(&buf, nil))
+	if grace > 0 {
+		mustExec(t, r.db, "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c WHERE i + 1 < ?) "+
+			"INSERT INTO clock_jump SELECT 100000 + i, 1, 1, 1, 1, 3600001, 1000 + i FROM c", grace)
+	}
+	if reset {
+		addGrace(t, r.db, 99999, 1, 1, -5, resetAt)
+	}
+	return r, f, &buf
+}
+
+// capLines returns the number of log lines of a grace jump with no row.
+func capLines(buf *strings.Builder) int {
+	return strings.Count(buf.String(), "the clock_jump table is at its row cap")
+}
+
+// pendingJump makes a grace jump of 3 h at the boot clock of 2 min. It calls
+// Check, and does not write the key. The state of the clock holds the jump.
+func pendingJump(t *testing.T, r *rig, f *fakeSrc) sensortime.Result {
+	t.Helper()
+	f.at(2 * time.Minute)
+	f.skew.Store((3 * time.Hour).Milliseconds())
+	res, err := r.w.clk.Check()
+	if err != nil || !res.Write || !isGrace(res.Jump) {
+		t.Fatalf("check %+v %v, want a grace jump to write", res, err)
+	}
+	return res
+}
+
+// T-U-27, SEC-40: with 4 095 rows, a grace jump adds its row, and the table
+// has 4 096 rows. The counter stays 0 and the log has no line of the cap. A
+// reset row counts as a row.
+func TestTU27GraceJumpBelowTheRowCapAddsItsRow(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		grace int
+		reset bool
+	}{{"grace rows", rowCap - 1, false}, {"a reset row and grace rows", rowCap - 2, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			r, f, buf := jumpCapRig(t, c.grace, c.reset)
+			graceNow(t, r, f, 2*time.Minute, 3*time.Hour)
+			if n := count(t, r.db, "SELECT count(*) FROM clock_jump"); n != rowCap {
+				t.Fatalf("%d rows, want %d", n, rowCap)
+			}
+			if n := count(t, r.db, "SELECT count(*) FROM clock_jump WHERE id = 1"); n != 1 {
+				t.Fatalf("%d rows of the new jump, want 1", n)
+			}
+			if n, lines := r.w.CappedJumps(), capLines(buf); n != 0 || lines != 0 {
+				t.Fatalf("counter %d and %d log lines, want 0 and 0", n, lines)
+			}
+		})
+	}
+}
+
+// T-U-27, SEC-40: with 4 096 rows, a grace jump adds no row. It still moves S,
+// and the stored key holds the jump. The counter is 1 and the log has one Warn
+// line. A reset row counts as a row. So 4 095 grace rows and a reset row are
+// at the cap too.
+func TestTU27GraceJumpAtTheRowCapAddsNoRowAndKeepsTheKey(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		grace int
+		reset bool
+	}{{"grace rows", rowCap, false}, {"a reset row and grace rows", rowCap - 1, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			r, f, buf := jumpCapRig(t, c.grace, c.reset)
+			at := graceNow(t, r, f, 2*time.Minute, 3*time.Hour)
+			if n := count(t, r.db, "SELECT count(*) FROM clock_jump"); n != rowCap {
+				t.Fatalf("%d rows, want %d", n, rowCap)
+			}
+			if n := count(t, r.db, "SELECT count(*) FROM clock_jump WHERE id = 1"); n != 0 {
+				t.Fatalf("%d rows of the new jump, want 0", n)
+			}
+			st := r.key()
+			if want := wall0 + 2*60000 + (3 * time.Hour).Milliseconds(); st.S != want || at != want {
+				t.Fatalf("key S %d and At %d, want %d", st.S, at, want)
+			}
+			if st.Jump.ID != 1 || st.Jump.Size != (3*time.Hour).Milliseconds() || st.Jump.At != at {
+				t.Fatalf("key jump %+v, want the id 1, 3 h and At %d", st.Jump, at)
+			}
+			if s, err := r.w.clk.Now(); err != nil || s != at {
+				t.Fatalf("Now %d %v, want %d", s, err, at)
+			}
+			if r.w.graceAt != at {
+				t.Fatalf("graceAt %d, want %d", r.w.graceAt, at)
+			}
+			if n, lines := r.w.CappedJumps(), capLines(buf); n != 1 || lines != 1 || strings.Count(buf.String(), "level=WARN") != 1 {
+				t.Fatalf("counter %d and %d cap lines, want 1 and 1 Warn line, log %q", n, lines, buf.String())
+			}
+		})
+	}
+}
+
+// T-U-27, SEC-40: at the cap, a jump can fail before the COMMIT. Then the
+// counter stays 0 and the log has no line of the cap. Write the same jump
+// again. It counts one time when its commit works.
+func TestTU27CappedJumpCountsOnlyAfterItsCommit(t *testing.T) {
+	r, f, buf := jumpCapRig(t, rowCap, false)
+	res := pendingJump(t, r, f)
+	failures := 0
+	r.w.beforeCommit = func(*sql.Tx) error { failures++; return errors.New("no commit") }
+	if err := r.w.writeKey(res.State, res.Jump); err == nil || failures != 1 {
+		t.Fatalf("key write: error %v after %d commit tries, want an error after 1", err, failures)
+	}
+	if n, lines := r.w.CappedJumps(), capLines(buf); n != 0 || lines != 0 {
+		t.Fatalf("after a failed commit: counter %d and %d cap lines, want 0 and 0", n, lines)
+	}
+	if st := r.key(); st.Jump.ID != 0 {
+		t.Fatalf("key jump %+v after a failed commit, want none", st.Jump)
+	}
+	r.w.beforeCommit = nil
+	if err := r.w.writeKey(res.State, res.Jump); err != nil {
+		t.Fatal(err)
+	}
+	if n, lines := r.w.CappedJumps(), capLines(buf); n != 1 || lines != 1 {
+		t.Fatalf("after the retry: counter %d and %d cap lines, want 1 and 1", n, lines)
+	}
+	if st := r.key(); st.Jump.ID != 1 || count(t, r.db, "SELECT count(*) FROM clock_jump") != rowCap {
+		t.Fatalf("key jump %+v, want the id 1, and %d rows", st.Jump, rowCap)
+	}
+}
+
+// T-U-27, SEC-40: a batch that writes the key of a pending grace jump at the
+// cap adds no row. It counts one time, after its commit. A batch that fails
+// before the COMMIT counts none. The retry of the batch counts one time.
+func TestTU27BatchKeyOfAPendingJumpAtTheRowCap(t *testing.T) {
+	r, f, buf := jumpCapRig(t, rowCap, false)
+	res := pendingJump(t, r, f)
+	// The key write of the jump is due, as after a full disk in a pause. The
+	// batch has a row with a time before `at`, so it writes the key.
+	r.w.keyDue, r.w.keyJump, r.w.graceAt = true, res.Jump, res.State.Jump.At
+	batch := func() []*event.Event { return []*event.Event{evAt(t, event.KindRequest, res.State.Jump.At-1)} }
+	r.w.beforeCommit = func(*sql.Tx) error { return errors.New("no commit") }
+	if err := r.w.write(batch()); err == nil {
+		t.Fatal("the batch with a failed commit gave no error")
+	}
+	if n, lines := r.w.CappedJumps(), capLines(buf); n != 0 || lines != 0 {
+		t.Fatalf("after a failed commit: counter %d and %d cap lines, want 0 and 0", n, lines)
+	}
+	r.w.beforeCommit = nil
+	if err := r.w.write(batch()); err != nil {
+		t.Fatal(err)
+	}
+	if n, lines := r.w.CappedJumps(), capLines(buf); n != 1 || lines != 1 {
+		t.Fatalf("after the retry: counter %d and %d cap lines, want 1 and 1", n, lines)
+	}
+	if n := count(t, r.db, "SELECT count(*) FROM clock_jump"); n != rowCap {
+		t.Fatalf("%d rows, want %d", n, rowCap)
+	}
+	if st := r.key(); st.Jump.ID != 1 || st.Jump.At != res.State.Jump.At || r.w.keyDue {
+		t.Fatalf("key jump %+v, due %v, want the id 1 and no due state", st.Jump, r.w.keyDue)
 	}
 }
 

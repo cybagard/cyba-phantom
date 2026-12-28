@@ -72,15 +72,17 @@ const (
 // T-U-30). It writes the key at each hour of boot clock. It also writes it at
 // each retention run before its first chunk and at a clean stop. A clock move
 // that needs it also gives a write. A jump, its clock_jump row and the key are
-// one transaction. A failed key write is a database error: the writer stops.
+// one transaction. At the row cap of clock_jump, a grace jump has no row (see
+// insertGrace). A failed key write is a database error: the writer stops.
 // The one exception is a key write with a full disk, in a pause. It is no stop.
 // This holds for a Snapshot key write and for the key write after a Check with
 // Write. The key stays due, and the writer keeps the Jump of that Check. Then
 // the writer calls no Check until a key write commits. It tries again at most
 // one time for each minute of boot clock. It logs one Warn line when the key
 // becomes due. While a grace jump waits, each key write holds its clock_jump
-// row. This holds for the write of a run, of a batch and of a shutdown. The key
-// write also runs in a disk pause. A writer with no clock writes no key.
+// row, unless the table is at its row cap. This holds for the write of a run,
+// of a batch and of a shutdown. The key write also runs in a disk pause. A
+// writer with no clock writes no key.
 //
 // Healthy, Err, Paused, DiskCheckErrors and Stats are safe to call from any
 // goroutine.
@@ -99,6 +101,7 @@ type Writer struct {
 	stopErr              atomic.Pointer[error] // the first error; nil while the writer runs
 	writeFailed, orphans atomic.Uint64
 	mintDups             atomic.Uint64 // mint rows that the table already had
+	cappedJumps          atomic.Uint64 // grace jumps with no row, at the cap
 	drops                DropCount
 	markerMade           atomic.Bool // writer.stop exists
 	markerLogged         atomic.Bool // the failed create has a log line
@@ -206,8 +209,9 @@ type Writer struct {
 	// It stays true until a key write commits. keyTry is the boot clock of the
 	// last failed try. keyJump is the Jump of that Check, or nil. While the
 	// clock keeps a grace jump that waits, each key write carries keyJump. Then
-	// its transaction holds the clock_jump row. keyStored clears keyDue and
-	// keyJump. All three are for the writer goroutine.
+	// its transaction holds the clock_jump row, unless the table is at its row
+	// cap. keyStored clears keyDue and keyJump. All three are for the writer
+	// goroutine.
 	keyDue  bool
 	keyTry  time.Duration
 	keyJump *sensortime.JumpResult
@@ -772,12 +776,13 @@ func (w *Writer) transact(ctx context.Context, conn *sql.Conn, batch []*event.Ev
 	// process. The move of the ranges and the key with the rowid floor are in
 	// this transaction. A batch that moves no end writes no key.
 	var ck sensortime.State
+	var capped bool
 	moved := w.clk != nil && minTS < w.graceAt
 	if moved {
 		if err := w.moveEnds(ctx, tx, firstEv, nextEv-1, firstSes, nextSes-1, minTS); err != nil {
 			return false, err
 		}
-		if ck, err = w.moveKey(ctx, tx, nextEv, nextSes); err != nil {
+		if ck, capped, err = w.moveKey(ctx, tx, nextEv, nextSes); err != nil {
 			return false, err
 		}
 	}
@@ -819,6 +824,9 @@ func (w *Writer) transact(ctx context.Context, conn *sql.Conn, batch []*event.Ev
 			w.graceAt = max(w.graceAt, ck.Jump.At)
 		}
 		w.keyStored(ck)
+		if capped {
+			w.cappedJump()
+		}
 	}
 	// A rolled-back batch counts no duplicate and no unlinked callback.
 	w.mintDups.Add(mints.dups)
