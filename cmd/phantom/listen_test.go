@@ -148,9 +148,9 @@ func TestTU30_ListenerEventsAndSessionRowsCarryS(t *testing.T) {
 	})
 }
 
-// wallUse is one allowed time.Now site (ADR-043 decision 1): the file, the
-// function or var that holds it, and why it is no stored time. A site count
-// of 0 means one site.
+// wallUse is one allowed time.Now site (ADR-043 decision 1). It has the file
+// and the function or var that holds the site. It also has the reason that
+// the site stores no time. A count of 0 means one site.
 type wallUse struct {
 	file, fn, why string
 	count         int
