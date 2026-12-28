@@ -501,9 +501,9 @@ func TestTS38_MoveSyncsHeldParents(t *testing.T) {
 	}
 }
 
-// T-S-38: the open files of the process do not grow with the calls of Move,
-// with a success and with each early failure. This test does not run in
-// parallel, so no other test changes the count.
+// T-S-38: the open files of the process do not grow with the calls of Move.
+// This holds for a success and for each early failure. The test does not run
+// in parallel, so no other test changes the count.
 func TestTS38_MoveLeavesNoOpenFile(t *testing.T) {
 	_, root := tree(t)
 	count := func() int {
