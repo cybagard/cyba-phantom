@@ -1337,6 +1337,16 @@ func listTree(t *testing.T, dir string) []string {
 	return out
 }
 
+// genVKey returns the public key text of a new key with the given name.
+func genVKey(t *testing.T, name string) string {
+	t.Helper()
+	_, v, err := note.GenerateKey(rand.Reader, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
 // TestTS39_ReadKeyParts checks the result for each part: the derived public
 // key, the public key file, or nothing. It also checks that no file changes.
 // The requirement is SEC-46.
@@ -1389,6 +1399,15 @@ func TestTS39_ReadKeyParts(t *testing.T) {
 			t.Errorf("got %+v, %+v, %v; want the derived and the file text apart", k, v, err)
 		}
 	})
+	t.Run("vkey name with the bytes 0x21 and 0x7e is read", func(t *testing.T) {
+		root, dir := newState(t)
+		text := genVKey(t, "a!b~c")
+		putVKey(t, dir, text+"\n")
+		k, v, err := ReadKeyParts(root)
+		if err != nil || k.Present || !v.Present || v.VKey != text {
+			t.Errorf("got %+v, %+v, %v; want an absent key and the text %q", k, v, err, text)
+		}
+	})
 	t.Run("a bad part is an error with no secret", func(t *testing.T) {
 		rows := map[string]func(dir string){
 			"key mode 0644":  func(dir string) { putKey(t, dir, skey, 0o644) },
@@ -1398,9 +1417,11 @@ func TestTS39_ReadKeyParts(t *testing.T) {
 			"vkey too large": func(dir string) { putVKey(t, dir, strings.Repeat("a", maxKeySize+1)) },
 			"vkey LF inside": func(dir string) { putVKey(t, dir, vkey[:len(vkey)-8]+"\n"+vkey[len(vkey)-8:]+"\n") },
 			"vkey CR inside": func(dir string) { putVKey(t, dir, vkey[:len(vkey)-8]+"\r"+vkey[len(vkey)-8:]+"\n") },
-			"vkey space inside": func(dir string) {
+			"vkey space inside, the note parser refuses it": func(dir string) {
 				putVKey(t, dir, vkey[:len(vkey)-8]+" "+vkey[len(vkey)-8:]+"\n")
 			},
+			"vkey DEL in the name": func(dir string) { putVKey(t, dir, genVKey(t, "a\x7fb")+"\n") },
+			"vkey non-ASCII name":  func(dir string) { putVKey(t, dir, genVKey(t, "té")+"\n") },
 			"key is a symlink": func(dir string) {
 				putKey(t, dir, skey, 0o600)
 				p := filepath.Join(dir, keyName)

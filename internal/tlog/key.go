@@ -126,8 +126,8 @@ func ReadKeyParts(root *os.Root) (key, vkey KeyPart, err error) {
 	switch {
 	case err == nil:
 		text := strings.TrimSpace(string(b))
-		// The text goes to an output. A byte that is not printable ASCII is
-		// an error. A CR, an LF, a tab or a space inside the text is one.
+		// The text goes to an output. A byte outside 0x21 to 0x7e is an error.
+		// A CR or an LF inside the text is one.
 		if strings.IndexFunc(text, func(r rune) bool { return r < 0x21 || r > 0x7e }) >= 0 {
 			return key, KeyPart{}, errRead
 		}
