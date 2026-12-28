@@ -522,6 +522,28 @@ func TestTS34MintReadsSAtEachCall(t *testing.T) {
 			}
 		})
 	}
+	// S moves two times, each time by more than 6 units. The rows that the
+	// sensor stores at the unit of the last S and at the unit + 6 stay.
+	t.Run("clock moves two times", func(t *testing.T) {
+		db := migrated(t)
+		for i := int64(1); i <= 3; i++ {
+			addMintRow(t, db, 1, u-mintDays-i, 0, 0)
+		}
+		now := unitTime(u)
+		step := newMintStep(unitTime(u), 30, func() (time.Time, error) { return now, nil })
+		callWithin(t, db, step, 1)
+		now = unitTime(u + 10)
+		callWithin(t, db, step, 1)
+		now = unitTime(u + 20)
+		for _, d := range []int64{20, 26, 27} {
+			addMintRow(t, db, 2, u+d, 0, 0)
+		}
+		callWithin(t, db, step, chunkRows)
+		want := fmt.Sprintf("02/%d/0 02/%d/0", u+20, u+26)
+		if got := mintLeft(t, db); got != want {
+			t.Fatalf("rows left %q, want %q", got, want)
+		}
+	})
 	t.Run("clock steps back", func(t *testing.T) {
 		db := migrated(t)
 		now := unitTime(u + 144)
@@ -617,7 +639,7 @@ func TestTS34MintClockErrorStopsTheWriter(t *testing.T) {
 }
 
 // T-S-34: the ranges that are outside the window are in ascending unit number.
-// In the wrap case, the range from 0 is first. The step with a limit of 1 then
+// In the wrap case, the range from 0 is first. The step with a limit of 2 then
 // deletes unit 0 before unit 2^20 - 1.
 func TestTS34MintOutsideRangesAreAscending(t *testing.T) {
 	const top = event.MintUnitLimit
@@ -716,6 +738,29 @@ func TestTS34MintClockEdges(t *testing.T) {
 			}
 			if n := count(t, db, "SELECT count(*) FROM mint"); n != 8 {
 				t.Fatalf("%d rows left, want 8", n)
+			}
+		}
+	})
+	// The latest S is after the window start by mintAll to mintAll + raw days.
+	// It is less than mintAll after tStart. The step still sees the window of
+	// all units. The young rows stay, and the step runs no statement.
+	t.Run("window of all units, S less than mintAll after the start", func(t *testing.T) {
+		const mask = event.MintUnitLimit - 1
+		for _, late := range []time.Duration{time.Millisecond, 10 * time.Minute, 1000 * 10 * time.Minute, 30*24*time.Hour - time.Millisecond} {
+			db := migrated(t)
+			tMint := from.Add(mintAll + late)
+			if tMint.Sub(boundary) >= mintAll {
+				t.Fatalf("late %v: S is mintAll or more after the start", late)
+			}
+			uMint := int64(token.Unit(tMint))
+			addUnitPairs(t, db, (uMint-mintDays)&mask, uMint&mask, (uMint+6)&mask)
+			before := count(t, db, "SELECT count(*) FROM mint")
+			step := newMintStep(boundary, 30, fixedS(tMint))
+			if n, err := stepRuns(t, db, step); n != 0 || err != nil {
+				t.Fatalf("late %v: step returned %d, %v; want 0 and no error", late, n, err)
+			}
+			if n := count(t, db, "SELECT count(*) FROM mint"); n != before {
+				t.Fatalf("late %v: %d rows left, want %d", late, n, before)
 			}
 		}
 	})

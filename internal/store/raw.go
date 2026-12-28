@@ -169,7 +169,7 @@ func mintOutside(lo, hi uint32) [][2]int64 {
 
 // mintFresh is the number of units after the unit of S that the window keeps.
 // The + 6 keeps the units that the sensor mints while the run goes. It keeps
-// them until S of the latest read is 1 h later.
+// them while S is at most 1 h after the latest read.
 const mintFresh = 6
 
 // mintAll is the age from which the window holds each unit: 2^20 - 7 units of
@@ -194,6 +194,10 @@ const mintAll = (event.MintUnitLimit - mintFresh - 1) * 10 * time.Minute
 // The step works for each set_id in turn. It keeps the position of the set_id
 // in memory. The units outside the window only get fewer. A unit that an
 // earlier call deleted stays outside, or goes into the window with no row.
+// There is one exception. A unit of more than 1 000 rows can be ahead of the
+// window, after an operator reset of S. The step then deletes it in parts. If
+// the window then reaches the unit, the rest of its rows stay until the unit
+// leaves the window.
 // For each set_id, it goes through the ranges of mintOutside. In each range
 // it finds the units in ascending unit number. In the wrap case, the range
 // from 0 goes first. It counts the rows of the unit, at most one more
