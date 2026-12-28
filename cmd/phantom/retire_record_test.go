@@ -26,7 +26,7 @@ const (
 
 const retireDay = "2026-12-28" // the date of the fixed clock
 
-// read returns the bytes of a file below the state directory.
+// read returns the content of a file below the state directory as a string.
 func (f *retireFx) read(name string) string {
 	f.t.Helper()
 	b, err := os.ReadFile(filepath.Join(f.dir, name))
@@ -45,7 +45,8 @@ func (f *retireFx) mode(name string, want os.FileMode) {
 	}
 }
 
-// pending makes retired/pending, optionally with a retire.txt.
+// pending makes retired/pending. When retireTxt is not empty, it also writes
+// retire.txt with that content.
 func (f *retireFx) pending(retireTxt string) {
 	f.t.Helper()
 	for _, d := range []string{"retired", "retired/pending"} {
@@ -106,9 +107,10 @@ func TestTS39_RetireRecord(t *testing.T) {
 }
 
 // TestTS39_RetireResume checks that a run with a retired/pending resumes into
-// it and never reads retire.txt. Planted bytes stay. The output, origins and
-// final directory are as with the record unchanged. A resume with the origin
-// already recorded does not write origins.
+// it and never reads retire.txt. Planted bytes stay. The output is the same
+// as the output of a first run. Each row checks retire.txt in the final
+// directory and the origins file. A resume with the origin already recorded
+// does not write origins.
 func TestTS39_RetireResume(t *testing.T) {
 	const planted = "origin /etc/passwd\ntime never\nmove /a /b\n"
 	base := newRetireFx(t).run()

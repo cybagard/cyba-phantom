@@ -61,8 +61,8 @@ func parseOrigins(data []byte) ([]string, bool) {
 // recordRetire makes retired/pending, writes retire.txt and adds the origin
 // to retired/origins. Then it renames retired/pending to retired/<date>. It
 // returns the name of the new directory, or the fixed line of a refusal. A
-// failure after a change leaves retired/pending. An existing retired/pending
-// is resumed: its retire.txt is kept and never read.
+// failure after a change leaves retired/pending. When retired/pending exists,
+// the run resumes into it. It keeps retire.txt and never reads it.
 func recordRetire(root *os.Root, origin string, pub tlog.KeyPart, now time.Time) (string, string) {
 	rd, err := openOrMake(root, "retired", stateSyncRule)
 	if err != nil {
