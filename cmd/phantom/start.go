@@ -304,8 +304,9 @@ func start(p startParams, q *event.Queue, d startDeps, lg *slog.Logger) *storePa
 		// no log and no store, and makes no other file.
 		lg.Error("store lock does not take", "error", s.lockErr)
 	} else if s.retiredLine = checkRetired(s.root, p.Origin); s.retiredLine != "" {
-		// The lock is held. A pending retire or a retired origin refuses the
-		// start before the log, the store and the key open.
+		// The lock is held. A pending retire, a retired origin, or an unsafe
+		// retired directory or origins file refuses the start. The log, the
+		// store and the key do not open.
 		lg.Error("start refused by the retired directory")
 	} else if s.log, err = d.openLog(s.root, p.TlogDir, s.faultReport()); err != nil {
 		lg.Error("log does not open", "error", err)

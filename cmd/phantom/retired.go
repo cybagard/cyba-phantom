@@ -22,11 +22,11 @@ const (
 // characters, 1 to 128 bytes.
 var retiredOriginLine1 = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,128}$`)
 
-// retiredDirRule is the rule for the directory retired. Only the owner can
+// retiredDirRule is the rule for the retired directory. Only the owner can
 // use it.
 var retiredDirRule = safefile.Rule{Type: safefile.Dir, Owner: safefile.OwnerSelf, Forbid: 0o077}
 
-// retiredOriginsRule is the rule for the file origins. It is one regular
+// retiredOriginsRule is the rule for the origins file. It is one regular
 // file with one link. The owner is the process user. The mode is 0600. The
 // size is at most 64 KiB.
 var retiredOriginsRule = safefile.Rule{
@@ -35,9 +35,10 @@ var retiredOriginsRule = safefile.Rule{
 }
 
 // checkRetired reads retired/ below root. It gives the fixed line of a refused
-// start, or "" when the start can go on. With no retired directory, it does
-// not refuse. It does not refuse a retired directory with no pending entry and
-// no origins file. A pending entry of any type refuses. In doubt, it refuses.
+// start, or "" when the start can continue. With no retired directory, it
+// does not refuse. It does not refuse a retired directory with no pending entry
+// and no origins file. A pending entry of any type refuses. Each other error
+// refuses.
 func checkRetired(root *os.Root, origin string) string {
 	dir, err := safefile.OpenRoot(root, "retired", retiredDirRule)
 	if errors.Is(err, fs.ErrNotExist) {
