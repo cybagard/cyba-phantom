@@ -87,7 +87,7 @@ func moveEntries(root, pd *os.Root, list []retireEntry) ([]string, string) {
 	return out, ""
 }
 
-// typeOK reports whether fi, from Lstat, has the type of the entry: a
+// typeOK reports whether fi, from Lstat, has the type of the entry. That is a
 // directory for a directory entry, else a regular file. A link has neither.
 func typeOK(e retireEntry, fi fs.FileInfo) bool {
 	if e.kind == entryDir {

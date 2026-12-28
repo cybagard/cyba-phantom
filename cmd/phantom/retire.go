@@ -133,8 +133,8 @@ func ownsState(root *os.Root) bool {
 	return ok && uint64(st.Uid) == uint64(retireEUID())
 }
 
-// originParts are the parts that can name an origin below one directory: the
-// key, the public key file and the first line of checkpoint.state.
+// originParts are the parts that can name an origin below one directory.
+// They are the key, the public key file and the first line of checkpoint.state.
 type originParts struct {
 	key, vkey tlog.KeyPart
 	first     string
@@ -184,8 +184,8 @@ func openPending(root *os.Root) (*os.Root, error) {
 // present part that names another origin. One is a part that cannot be read.
 // One is a retired/ or pending that breaks the rule of the retired directory.
 // Else it returns the public key part to print. That is the key if it is
-// present, else the public key file at the state directory, else the one in
-// pending, else a part with Present false.
+// present. Else it is the public key file at the state directory, else the one
+// in pending, else a part with Present false.
 func checkOrigin(root *os.Root, origin string, stderr io.Writer) (tlog.KeyPart, bool) {
 	src, err := readOriginParts(root)
 	if err != nil {
