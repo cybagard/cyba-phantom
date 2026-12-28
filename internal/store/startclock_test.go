@@ -395,7 +395,9 @@ func TestTU27SCapStepOrdersMintUnitsByS(t *testing.T) {
 		}
 	}
 	k.s.run = serveWithRun(k.r)
-	k.s.runOnce(context.Background())
+	// A cap run has no mint step. In a full run, the mint step deletes the
+	// second unit, as it is outside the window.
+	k.s.runKind(context.Background(), start, true)
 	if got := rawText(t, k.r.db, "SELECT coalesce(group_concat(first), '') FROM mint"); got != "2" {
 		t.Fatalf("mint rows left %q, want the second unit only", got)
 	}

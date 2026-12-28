@@ -150,32 +150,45 @@ func newJumpRawDeleteStep(tDel time.Time, days int) retentionStep {
 	return c.step()
 }
 
-// mintRanges returns the unit ranges, both ends included, of the units before
-// the unit cu. A unit is before cu when cu minus the unit is above 0. The
-// difference is modulo 2^20, read as a signed 20-bit value (ADR-036 decision
-// 2). These are the 2^19 - 1 units just before cu. The range can wrap, and it
-// is then in two parts. The older part is first.
-func mintRanges(cu uint32) [][2]int64 {
+// mintOutside returns the unit ranges, both ends included, that are outside the
+// window of units from lo to hi. Units are modulo 2^20. A unit u is outside
+// when (u - lo) mod 2^20 is more than (hi - lo) mod 2^20. The ranges are in
+// ascending order. A window of all units has no range outside.
+func mintOutside(lo, hi uint32) [][2]int64 {
 	const mask = event.MintUnitLimit - 1
-	lo, hi := (int64(cu)-(event.MintUnitLimit/2-1))&mask, (int64(cu)-1)&mask
-	if lo <= hi {
-		return [][2]int64{{lo, hi}}
+	from, to := (int64(hi)+1)&mask, (int64(lo)-1)&mask
+	switch {
+	case (from-int64(lo))&mask == 0:
+		return nil
+	case from <= to:
+		return [][2]int64{{from, to}}
 	}
-	return [][2]int64{{lo, mask}, {0, hi}}
+	return [][2]int64{{0, to}, {from, mask}}
 }
 
-// mintNone is the mint step of a cutoff before the token epoch. It deletes no
-// row.
-func mintNone(context.Context, *sql.Tx, int) (int, error) { return 0, nil }
+// mintFresh is the number of units after the unit of S that the window keeps.
+// A run that crosses a unit boundary thus keeps the units that it mints.
+const mintFresh = 6
 
-// newMintStep returns the step that deletes the mint rows of the units before
-// the cutoff unit (SEC-39, ADR-038). The cutoff unit is the unit of tDel minus
-// `days` x 24 h. A cutoff before the token epoch gives a step that deletes no
-// row. Units are modulo 2^20, so such a cutoff can read as a cutoff ahead of
-// the rows. Then young rows go.
+// mintAll is the age from which the window holds each unit: 2^20 - 7 units of
+// 10 min.
+const mintAll = (event.MintUnitLimit - mintFresh - 1) * 10 * time.Minute
+
+// newMintStep returns the step that deletes the mint rows of the units outside
+// a window (SEC-39, FR-11). The window starts at the unit of tStart minus
+// `days` x 24 h. It ends at the unit of S at the first call, plus 6. Both ends
+// are in the window. Units are modulo 2^20. Here tStart is the S of the run
+// start. The step reads S with `stored`, at its first call only. It uses the
+// later of that S and tStart, as a writer with no clock can step back.
+//
+// The step deletes no row, and runs no statement, in two cases. In the first
+// case, tStart is before the token epoch. The step then does not read S. In
+// the second case, S is 2^20 - 7 units of 10 min or more after the window
+// start. The window then holds each unit. An error of `stored` is the error of
+// the first call.
 //
 // The step works for each set_id in turn. It keeps the position of the set_id
-// in memory. For each set_id and each range of mintRanges, oldest unit first,
+// in memory. For each set_id and each range of mintOutside, oldest unit first,
 // it finds the next unit. It counts the rows of the unit, at most one more
 // than the rows that the call can still delete. A unit that fits is deleted
 // whole, in one statement. A unit that does not fit is not deleted. The call
@@ -193,20 +206,38 @@ func mintNone(context.Context, *sql.Tx, int) (int, error) { return 0, nil }
 // count of set_ids, one for each bundle (event.MintRange).
 //
 // A call returns `limit` when it can have rows left, and the rows that it
-// deleted otherwise. With days outside 1 to 30, or a zero tDel, the step runs
+// deleted otherwise. With days outside 1 to 30, or a zero tStart, the step runs
 // no statement and returns an error.
-func newMintStep(tDel time.Time, days int) retentionStep {
-	cutoff, ok := rollupCutoff(tDel, days)
+func newMintStep(tStart time.Time, days int, stored func() (time.Time, error)) retentionStep {
+	cutoff, ok := rollupCutoff(tStart, days)
 	if !ok {
 		return rollupRefused
 	}
-	if time.UnixMilli(cutoff).Before(token.Epoch()) {
-		return mintNone
-	}
-	ranges := mintRanges(token.Unit(time.UnixMilli(cutoff)))
+	var begun bool
+	var ranges [][2]int64
 	// A text is below each blob, so it is before the first set_id.
 	var set any = ""
 	return func(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
+		if !begun {
+			if tStart.Before(token.Epoch()) {
+				return 0, nil
+			}
+			tMint, err := stored()
+			if err != nil {
+				return 0, err
+			}
+			if tMint.Before(tStart) {
+				tMint = tStart
+			}
+			begun = true
+			from := time.UnixMilli(cutoff)
+			if tMint.Sub(from) < mintAll {
+				ranges = mintOutside(token.Unit(from), token.Unit(tMint)+mintFresh)
+			}
+		}
+		if len(ranges) == 0 {
+			return 0, nil
+		}
 		left := limit
 		for {
 			var next []byte
