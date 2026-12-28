@@ -96,6 +96,7 @@ internal/event                   96.1
 internal/listener                95.3
 internal/safefile                93.6
 internal/safefile/internal/seam  0
+internal/safefile/move           95.4
 internal/safefile/safefiletest   0
 internal/sensortime              97.2
 internal/session                 96.1

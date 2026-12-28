@@ -21,6 +21,7 @@
 - `phantom_clock_step_back_total`: each check with a wall time before the wall time of the check before it;
 - `phantom_clock_catch_up_seconds_total` and `phantom_clock_catch_up_budget_exhausted_total`: the catch-up of S after the first 6 h of a host boot;
 - `phantom_clock_jump_seconds_total`, label `kind` (`start`, `grace` or `reset`): the forward jumps of S and the resets. A grace jump is one in the first 6 h, or while S is before the epoch.
+- `phantom_clock_jump_capped_total`: each grace jump that adds no `clock_jump` row, because the table has 4 096 rows or more (ADR-043 amendment 2026-12-28);
 
 The dashboard shows the offset. `GET /healthz` does not use these series.
 
