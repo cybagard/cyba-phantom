@@ -39,6 +39,9 @@ type Config struct {
 	// be the value that the Queue got from NewQueue. Then all drops of a
 	// client key add up. New refuses nil and any other value.
 	Counters *event.Counters
+	// Clock gives the time of the refused events: S in production (ADR-043).
+	// Nil is the wall clock.
+	Clock event.Clock
 }
 
 // minHeaderBytes is the smallest HeaderBytes. net/http reads 4096 bytes more
@@ -206,6 +209,7 @@ func newServer(cfg Config, h http.Handler, t timeouts) (*Server, error) {
 		return nil, fmt.Errorf("listener: header bytes must be at least %d", minHeaderBytes)
 	}
 	s := &Server{tls: cfg.TLS.Clone(), sem: make(chan struct{}, cfg.MaxConns), src: newSourceCap(cfg.MaxConns), rd: newReadLimit(cfg.HeaderBytes), t: t, hdrBytes: cfg.HeaderBytes, refused: newRefusedEmitter(cfg.Queue, cfg.Counters, monotonicSince(serverStart()))}
+	s.refused.ts = cfg.Clock
 	s.errLines.lines = make(chan struct{}, 1)
 	// http/1.1 comes first, so a client that offers both gets http/1.1. A client
 	// that offers only acme-tls/1 is a challenge client. If the list has no
@@ -541,7 +545,8 @@ func (s *Server) sweep(servers []*http.Server) {
 func (s *Server) RefusedEventErrors() uint64 { return s.refused.errs.Load() }
 
 // serverStart gives the start of the monotonic clock of the refused caps. A
-// test replaces it.
+// test replaces it. time.Now is a monotonic use: the caps read only the
+// elapsed time, and no stored time comes from it.
 var serverStart = time.Now
 
 // ErrorLines is the number of lines that the server wrote to its net/http

@@ -12,7 +12,11 @@ import (
 
 // recorder makes one request event for each request and puts it on the queue.
 type recorder struct {
-	q    *event.Queue
+	q *event.Queue
+	// now is the clock of the event time. Production sets S. Nil is the wall
+	// clock. The wall time is never stored: with no S the store has no writer
+	// that stores events.
+	now  event.Clock
 	errs atomic.Uint64 // requests for which NewEvent returned an error
 }
 
@@ -37,7 +41,7 @@ func (rc *recorder) record(r *http.Request, vhost string, code int) {
 		}
 	}
 	st := int64(code)
-	e, err := event.NewEvent(nil, event.Input{
+	e, err := event.NewEvent(rc.now, event.Input{
 		Kind:     event.KindRequest,
 		Vhost:    vhost,
 		Method:   r.Method,

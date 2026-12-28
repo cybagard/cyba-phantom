@@ -7,6 +7,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/cybagard/cyba-phantom/internal/event"
 	"github.com/cybagard/cyba-phantom/internal/sensortime"
 )
 
@@ -113,6 +114,17 @@ func (w *Writer) StartClock(src sensortime.Source) error {
 	}
 	w.lastCheck = res.State.BootClock
 	return nil
+}
+
+// EventClock returns the clock for the time of an event: S (ADR-043). Call it
+// after StartClock. It gives nil when the writer has no clock. NewEvent then
+// reads the wall clock. The store never keeps that time. A writer with no
+// clock has stopped at its start check, and it stores no event.
+func (w *Writer) EventClock() event.Clock {
+	if w.clk == nil {
+		return nil
+	}
+	return w.clk.EventClock()
 }
 
 // StartCheck runs the start check of the writer one time and returns its error.

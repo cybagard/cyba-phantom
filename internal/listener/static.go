@@ -373,6 +373,8 @@ func (s *CertSource) warnExpiry(ctx context.Context, logger *slog.Logger) <-chan
 	}
 	now, newTicker := s.now, s.newTicker
 	if now == nil {
+		// Wall use (ADR-043 decision 1): the warning compares with the TLS
+		// validity of a certificate. It stores no time.
 		now = time.Now
 	}
 	if newTicker == nil {

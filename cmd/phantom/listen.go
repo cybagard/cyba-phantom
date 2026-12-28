@@ -208,6 +208,7 @@ func serveWith(ctx context.Context, a serveArgs) int {
 		HeaderBytes: int(headerBytes.Int),
 		Queue:       q,
 		Counters:    counters,
+		Clock:       s.EventClock(),
 	}, decoyHandler(cfg, b, s, q, decoys))
 	if err != nil {
 		fmt.Fprintln(stderr, "phantom: decoy listener does not start")
@@ -274,6 +275,7 @@ func serveWith(ctx context.Context, a serveArgs) int {
 // so the first request reads the value.
 func decoyHandler(cfg *config.Config, b *bundlePart, s *storePart, q *event.Queue, decoys []string) http.Handler {
 	hello := listener.NewHelloHandler(decoys, q)
+	hello.SetClock(s.EventClock())
 	if b.l == nil {
 		return hello
 	}

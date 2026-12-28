@@ -45,6 +45,22 @@ func TestTU30StoredTimesAreOfS(t *testing.T) {
 	}
 }
 
+// T-U-30: a checkpoint row that the writer stores with the wall clock 2 d after
+// S has created_at = S.
+func TestTU30CheckpointCreatedAtIsSWithWallTwoDaysAhead(t *testing.T) {
+	r, _ := clockRig(t)
+	r.w.clock = func() time.Time { return time.UnixMilli(wall0).Add(48 * time.Hour) }
+	if err := r.w.storeRow(rowRequest{size: 1, msg: []byte("note")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := count(t, r.db, fmt.Sprintf("SELECT count(*) FROM checkpoint WHERE created_at = %d", wall0)); got != 1 {
+		t.Errorf("%d checkpoint rows with the time of S, want 1", got)
+	}
+	if got := count(t, r.db, "SELECT count(*) FROM checkpoint WHERE created_at <> "+fmt.Sprint(wall0)); got != 0 {
+		t.Errorf("%d checkpoint rows with another time, want 0", got)
+	}
+}
+
 // failingSrc is the source of f. Its boot clock fails while fail is true.
 func failingSrc(f *fakeSrc, fail *atomic.Bool) sensortime.Source {
 	src := f.source()

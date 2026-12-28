@@ -87,6 +87,7 @@ func run(args, env []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	// Wall use (ADR-043 decision 1): bundle expires is an external time.
 	c, ok := checkContent(cfg, time.Now(), stderr)
 	if !ok {
 		return 1
