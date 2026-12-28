@@ -150,7 +150,8 @@ const (
 	loadCallMax = 25 * time.Millisecond
 	// loadCallMaxCapped is the bound for the case of 4 096 grace rows. It is
 	// the chunk budget of ADR-040 in real time. One step call reads all the
-	// rows, and the host load changes its time.
+	// rows, and the host load changes its time. In 200 runs without -race at
+	// 1 CPU, the longest call took 11.0 ms.
 	loadCallMaxCapped = 100 * time.Millisecond
 )
 
@@ -230,7 +231,7 @@ func loadCheckAges(t *testing.T, db *sql.DB, grace []graceRow) {
 
 // T-U-27, SEC-40: the budget test runs two times. The first run has the 360
 // grace rows of a 6 h grace. The second run has 4 096 rows, the most that the
-// writer adds. The second run has a J of 1 s plus 1 ms for each row. So the
+// writer adds. In the second run, row i has a J of 1 s plus (i+1) ms. So the
 // sums of the entries stay small. The cost of a call does not depend on J.
 func TestTU27ChunksWithGraceRowsEndInTheirBudget(t *testing.T) {
 	for _, c := range []struct {
@@ -246,10 +247,10 @@ func TestTU27ChunksWithGraceRowsEndInTheirBudget(t *testing.T) {
 	}
 }
 
-// loadBudgetRun is the run of TestTU27ChunksWithGraceRowsEndInTheirBudget for
-// rows nested grace rows.
+// loadBudgetRun is the run of TestTU27ChunksWithGraceRowsEndInTheirBudget. The
+// table has the given count of nested grace rows.
 //
-// T-U-27, ADR-040: there are grace rows. A run ends each chunk in its
+// T-U-27, ADR-040: a run ends each chunk in its
 // budget plus one step call. The test clock is the real time times loadFactor.
 // So 100 ms of budget is 20 µs of real time. The runner and the test read that
 // clock. At least 5 chunks end on the budget. Such a chunk changed fewer
