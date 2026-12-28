@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -43,6 +44,7 @@ type retireFx struct {
 	dir  string
 	cfg  string
 	code int
+	env  []string
 	out  strings.Builder
 	err  strings.Builder
 }
@@ -94,7 +96,7 @@ func (f *retireFx) run() *retireFx {
 	f.t.Helper()
 	f.out.Reset()
 	f.err.Reset()
-	f.code = retire(f.dir, f.cfg, nil, &f.out, &f.err)
+	f.code = retire(f.dir, f.cfg, f.env, &f.out, &f.err)
 	return f
 }
 
@@ -537,12 +539,20 @@ func TestTS39_RetirePrintout(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.run()
+		db, _ := f.rels()
+		b := path.Base(db)
 		want := "old origin: test/origin\n" +
 			"retired public key: " + vkey + "\n" +
 			fmt.Sprintf("retired key hash: %08x\n", s.KeyHash()) +
+			"retired directory: retired/2026-12-28\n" +
+			"absent: store/" + b + "\nabsent: store/" + b + "-wal\n" +
+			"absent: store/" + b + "-shm\nabsent: store/" + b + "-journal\n" +
+			"absent: tlog\nabsent: checkpoints\n" +
+			"absent: checkpoint.state\nabsent: checkpoint.state.tmp\n" +
+			"absent: keys/checkpoint.vkey\nremoved: keys/checkpoint.key\n" +
+			"absent: writer.stop\n" +
 			"set a new tlog.origin before the next start\n" +
-			"delete the retired database by: 2027-01-04\n" +
-			"retired directory: retired/2026-12-28\n"
+			"delete the retired database by: 2027-01-04\n"
 		if f.code != 0 || f.out.String() != want || f.err.Len() != 0 {
 			t.Errorf("exit %d, stdout %q, stderr %q; want %q", f.code, f.out.String(), f.err.String(), want)
 		}
@@ -596,14 +606,7 @@ func TestTS39_RetirePrintout(t *testing.T) {
 // The temporary files of keys/ stay.
 func TestTS39_RetireNoDatabase(t *testing.T) {
 	f := newRetireFx(t)
-	paths, err := config.LoadPaths(f.cfg, nil, netFor(true))
-	if err != nil {
-		t.Fatal(err)
-	}
-	rel, err := filepath.Rel(config.DefaultStateRoot, paths.StorePath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	rel, _ := f.rels()
 	// This is a SQLite file header with no valid page.
 	db := append([]byte("SQLite format 3\x00"), bytes.Repeat([]byte{7}, 4096)...)
 	f.put(rel, db, 0o600)
@@ -614,25 +617,28 @@ func TestTS39_RetireNoDatabase(t *testing.T) {
 	f.key(retireOrigin)
 	f.put("keys/checkpoint.key.tmp", []byte("x"), 0o600)
 	f.put("keys/checkpoint.vkey.tmp", []byte("y"), 0o644)
-	before := snapshot(t, f.dir, true)
 	if f.run(); f.code != 0 {
 		t.Fatalf("exit %d, stderr %q", f.code, f.err.String())
 	}
-	// The record in retired/ and the mtime of the state directory are new.
-	after := slices.DeleteFunc(snapshot(t, f.dir, true), func(l string) bool {
-		return strings.HasPrefix(l, f.dir+"|") || strings.HasPrefix(l, filepath.Join(f.dir, "retired"))
-	})
-	before = slices.DeleteFunc(before, func(l string) bool { return strings.HasPrefix(l, f.dir+"|") })
-	if !slices.Equal(before, after) {
-		t.Errorf("the state directory changed:\nbefore %q\nafter  %q", before, after)
+	// The temporary files of keys/ are not in the move list.
+	for _, name := range []string{"keys/checkpoint.key.tmp", "keys/checkpoint.vkey.tmp"} {
+		if !f.exists(name) {
+			t.Errorf("%s is gone", name)
+		}
 	}
-	fi, err := os.Stat(filepath.Join(f.dir, rel))
+	target := filepath.Join(f.dir, "retired", retireDay, "store", path.Base(rel))
+	fi, err := os.Stat(target)
 	if err != nil || !fi.ModTime().Equal(old) {
 		t.Errorf("the database file: %v, %v; want the old mtime", fi, err)
 	}
+	if got := f.read("retired/" + retireDay + "/store/" + path.Base(rel)); got != string(db) {
+		t.Error("the database bytes changed")
+	}
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-		if _, err := os.Lstat(filepath.Join(f.dir, rel+suffix)); err == nil {
-			t.Errorf("a %s file appeared", suffix)
+		for _, p := range []string{rel + suffix, "retired/" + retireDay + "/store/" + path.Base(rel) + suffix} {
+			if f.exists(p) {
+				t.Errorf("a %s file appeared", p)
+			}
 		}
 	}
 }

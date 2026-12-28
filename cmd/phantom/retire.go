@@ -100,7 +100,7 @@ func retire(dir, cfgPath string, env []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	now := retireNow()
-	name, line := recordRetire(root, paths.TLogOrigin, pub, now)
+	name, moved, line := recordRetire(root, paths.TLogOrigin, pub, now, retireList(paths))
 	if line != "" {
 		fmt.Fprintln(stderr, line)
 		return 1
@@ -112,10 +112,13 @@ func retire(dir, cfgPath string, env []string, stdout, stderr io.Writer) int {
 	} else {
 		fmt.Fprintln(stdout, "retired public key: absent")
 	}
+	fmt.Fprintf(stdout, "retired directory: retired/%s\n", name)
+	for _, l := range moved {
+		fmt.Fprintln(stdout, l)
+	}
 	fmt.Fprintln(stdout, "set a new tlog.origin before the next start")
 	by := now.UTC().AddDate(0, 0, retireDeleteDays)
 	fmt.Fprintf(stdout, "delete the retired database by: %s\n", by.Format(time.DateOnly))
-	fmt.Fprintf(stdout, "retired directory: retired/%s\n", name)
 	return 0
 }
 
