@@ -1,12 +1,16 @@
 package main
 
 import (
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/mod/sumdb/note"
 
 	"github.com/cybagard/cyba-phantom/internal/config"
 	"github.com/cybagard/cyba-phantom/internal/safefile/safefiletest"
@@ -31,7 +35,8 @@ func (f *retireFx) rels() (db, tlogDir string) {
 }
 
 // fill writes each entry of the move list and the files that stay. It returns
-// the sources and the targets in the order of the list, with the key last.
+// the sources and the targets of the moved entries in the order of the list.
+// The key is not in them: it is removed, and it stays in the state directory.
 func (f *retireFx) fill() (src, dst []string) {
 	f.t.Helper()
 	db, tl := f.rels()
@@ -63,6 +68,8 @@ func (f *retireFx) remove(names ...string) {
 	}
 }
 
+// exists reports whether an entry is at the name below the state directory. A
+// link counts as an entry and is not followed.
 func (f *retireFx) exists(name string) bool {
 	_, err := os.Lstat(filepath.Join(f.dir, name))
 	return err == nil
@@ -111,45 +118,79 @@ func TestTS39_RetireMoves(t *testing.T) {
 }
 
 // TestTS39_RetireKeySync checks that keys/ is synced after the key is removed.
-// A failed sync refuses the run.
+// A failed sync refuses the run. The run that resumes with the key absent
+// syncs keys/ again before it prints "absent".
 func TestTS39_RetireKeySync(t *testing.T) {
 	f := newRetireFx(t)
 	f.fill()
-	var synced bool
+	var syncs int
 	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
 		if step == "dirsync" && strings.HasSuffix(name, "keys") && !f.exists("keys/checkpoint.key") {
-			synced = true
-			return errors.New("sync fails")
+			syncs++
+			if syncs == 1 {
+				return errors.New("sync fails")
+			}
 		}
 		return nil
 	}})
-	f.run().exit1(retireKeyLine)
-	if !synced {
-		t.Error("keys/ is not synced after the removal")
+	f.run().exit1(wantKeysSync)
+	if syncs != 1 || f.exists("keys/checkpoint.key") {
+		t.Errorf("%d syncs after the removal, or the key stays", syncs)
+	}
+	if f.run(); f.code != 0 || syncs != 2 || !strings.Contains(f.out.String(), "absent: keys/checkpoint.key\n") {
+		t.Errorf("exit %d, %d syncs, stdout %q, stderr %q", f.code, syncs, f.out.String(), f.err.String())
+	}
+}
+
+// TestTS39_RetireKeyType checks the type rule of the key removal itself, past
+// the origin check. A link or a directory at keys/checkpoint.key gives the type
+// line, and the entry stays.
+func TestTS39_RetireKeyType(t *testing.T) {
+	for _, kind := range []string{"link", "dir"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newRetireFx(t)
+			f.fill()
+			f.swap("keys/checkpoint.key", kind)
+			root, err := os.OpenRoot(f.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			e := retireEntry{"keys/checkpoint.key", "keys/checkpoint.key", entryKey}
+			verb, line := moveEntry(root, root, e)
+			if verb != "" || line != retireTypeLine || !f.exists(e.src) {
+				t.Errorf("verb %q, line %q, entry present %v", verb, line, f.exists(e.src))
+			}
+		})
+	}
+}
+
+// swap replaces the entry with a link, a directory or a file.
+func (f *retireFx) swap(name, kind string) {
+	f.t.Helper()
+	p := filepath.Join(f.dir, name)
+	f.put("real", []byte("x"), 0o600)
+	err := os.RemoveAll(p)
+	switch {
+	case err != nil:
+	case kind == "link":
+		err = os.MkdirAll(filepath.Dir(p), 0o700)
+		if err == nil {
+			err = os.Symlink("real", p)
+		}
+	case kind == "dir":
+		err = os.MkdirAll(p, 0o700)
+	default:
+		f.put(name, []byte("x"), 0o600)
+	}
+	if err != nil {
+		f.t.Fatal(err)
 	}
 }
 
 // TestTS39_RetireMoveFaults checks the refusals of the moves. Each gives exit
 // 1 and one fixed line. retired/pending and the earlier moves stay.
 func TestTS39_RetireMoveFaults(t *testing.T) {
-	// swap replaces the entry with a link, a directory or a file.
-	swap := func(f *retireFx, name, kind string) {
-		p := filepath.Join(f.dir, name)
-		f.put("real", []byte("x"), 0o600)
-		err := os.RemoveAll(p)
-		switch {
-		case err != nil:
-		case kind == "link":
-			err = os.Symlink("real", p)
-		case kind == "dir":
-			err = os.MkdirAll(p, 0o700)
-		default:
-			f.put(name, []byte("x"), 0o600)
-		}
-		if err != nil {
-			f.t.Fatal(err)
-		}
-	}
 	rows := []struct {
 		name string
 		src  int // index of the entry in fill
@@ -164,7 +205,7 @@ func TestTS39_RetireMoveFaults(t *testing.T) {
 		t.Run(r.name, func(t *testing.T) {
 			f := newRetireFx(t)
 			src, _ := f.fill()
-			swap(f, src[r.src], r.kind)
+			f.swap(src[r.src], r.kind)
 			f.run().exit1(retireTypeLine)
 			if !f.exists("retired/pending/retire.txt") || !f.exists(src[r.src]) {
 				t.Error("retired/pending or the source is gone")
@@ -175,18 +216,20 @@ func TestTS39_RetireMoveFaults(t *testing.T) {
 		for _, kind := range []string{"link", "dir"} {
 			f := newRetireFx(t)
 			f.fill()
-			swap(f, "keys/checkpoint.key", kind)
-			if f.run(); f.code != 1 || f.out.Len() != 0 || !f.exists("keys/checkpoint.key") {
-				t.Errorf("exit %d, stdout %q, stderr %q", f.code, f.out.String(), f.err.String())
+			f.swap("keys/checkpoint.key", kind)
+			f.run().exit1(wantPart) // the origin check refuses it
+			if !f.exists("keys/checkpoint.key") {
+				t.Errorf("%s: the entry is gone", kind)
 			}
 		}
 	})
 	t.Run("source and target both exist", func(t *testing.T) {
 		f := newRetireFx(t)
 		src, dst := f.fill()
-		f.put("retired/pending/"+dst[6], []byte("old"), 0o600)
+		// The moved state is read by the origin check, so it has a first line.
+		f.put("retired/pending/"+dst[6], []byte(retireOrigin+"\n0\nold\n"), 0o600)
 		f.run().exit1(retireBothLine)
-		if f.read("retired/pending/"+dst[6]) != "old" || !f.exists(src[6]) {
+		if f.read("retired/pending/"+dst[6]) != retireOrigin+"\n0\nold\n" || !f.exists(src[6]) {
 			t.Error("a file changed")
 		}
 		for i := range 6 {
@@ -242,7 +285,7 @@ func TestTS39_RetireResumeMoves(t *testing.T) {
 		src, dst := f.fill()
 		f.pending("")
 		for _, i := range []int{0, 6} {
-			f.put("retired/pending/"+dst[i], []byte("done"), 0o600)
+			f.put("retired/pending/"+dst[i], []byte(retireOrigin+"\n0\ndone\n"), 0o600)
 		}
 		f.remove(src[0], src[6], "writer.stop")
 		f.run()
@@ -261,17 +304,56 @@ func TestTS39_RetireResumeMoves(t *testing.T) {
 		f.remove(src[0])
 		f.run().exit1(retireMoveLine)
 	})
+	t.Run("a done move with the wrong type", func(t *testing.T) {
+		rows := []struct {
+			name, kind string
+			i          int // the entry in fill
+		}{
+			{"link at a file target", "link", 0}, {"directory at a file target", "dir", 7},
+			{"file at a directory target", "file", 5}, {"link at a directory target", "link", 4},
+		}
+		for _, r := range rows {
+			t.Run(r.name, func(t *testing.T) {
+				f := newRetireFx(t)
+				src, dst := f.fill()
+				f.pending("")
+				if err := os.RemoveAll(filepath.Join(f.dir, src[r.i])); err != nil {
+					t.Fatal(err)
+				}
+				f.swap("retired/pending/"+dst[r.i], r.kind)
+				f.run().exit1(retireTypeLine)
+				if !f.exists("retired/pending/retire.txt") {
+					t.Error("retired/pending is gone")
+				}
+			})
+		}
+	})
 	t.Run("a changed record", func(t *testing.T) {
+		skey, vkey, err := note.GenerateKey(rand.Reader, retireOrigin)
+		if err != nil {
+			t.Fatal(err)
+		}
 		var outs, trees []string
-		for _, txt := range []string{"origin test/origin\n", "origin /etc/passwd\nmove /a /b\n"} {
+		// The control keeps the record that the first run wrote.
+		for _, txt := range []string{"", "origin /etc/passwd\nmove /a /b\n"} {
 			f := newRetireFx(t)
 			f.fill()
-			// The key text differs from run to run, so the key goes.
-			f.remove("keys/checkpoint.key", "keys/checkpoint.vkey")
-			f.pending(txt)
+			f.put("keys/checkpoint.key", []byte(skey), 0o600)
+			f.put("keys/checkpoint.vkey", []byte(vkey+"\n"), 0o644)
+			// The first run stops at this target, before the key removal.
+			f.put("retired/pending/checkpoint.state.tmp", []byte("old"), 0o600)
+			f.run().exit1(retireBothLine)
+			if !f.exists("keys/checkpoint.key") {
+				t.Fatal("the first run removed the key")
+			}
+			f.remove("retired/pending/checkpoint.state.tmp")
+			if txt != "" {
+				f.put("retired/pending/retire.txt", []byte(txt), 0o600)
+			}
 			f.run()
-			if f.code != 0 {
-				t.Fatalf("exit %d, stderr %q", f.code, f.err.String())
+			if f.code != 0 || f.exists("keys/checkpoint.key") ||
+				!strings.Contains(f.out.String(), "removed: keys/checkpoint.key\n") {
+				t.Fatalf("exit %d, stdout %q, stderr %q", f.code, f.out.String(), f.err.String())
 			}
 			var tree []string
 			for _, l := range snapshot(t, filepath.Join(f.dir, "retired", retireDay), false) {
@@ -285,5 +367,74 @@ func TestTS39_RetireResumeMoves(t *testing.T) {
 		if outs[0] != outs[1] || trees[0] != trees[1] {
 			t.Errorf("the two runs differ:\n%q\n%q\n%q\n%q", outs[0], outs[1], trees[0], trees[1])
 		}
+	})
+}
+
+// TestTS39_RetireResumeOrigin checks the origin check of a run that resumes
+// after an earlier run moved the parts and removed the key. The parts in
+// retired/pending count, and the printout keeps the removed key.
+func TestTS39_RetireResumeOrigin(t *testing.T) {
+	// first makes a run that moves the parts, removes the key and then
+	// refuses at a planted target. It gives the lines of the key printout.
+	first := func(t *testing.T) (*retireFx, string) {
+		f := newRetireFx(t)
+		f.fill()
+		s, err := note.NewSigner(f.read("keys/checkpoint.key"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf("retired public key: %s\nretired key hash: %08x\n",
+			strings.TrimSpace(f.read("keys/checkpoint.vkey")), s.KeyHash())
+		f.put("retired/pending/writer.stop", []byte("old"), 0o600)
+		f.run().exit1(retireBothLine)
+		if f.exists("keys/checkpoint.key") || f.exists("keys/checkpoint.vkey") || f.exists("checkpoint.state") {
+			t.Fatal("the first run left a part or the key")
+		}
+		f.remove("retired/pending/writer.stop")
+		return f, want
+	}
+	t.Run("the same origin", func(t *testing.T) {
+		f, want := first(t)
+		if f.run(); f.code != 0 || !strings.Contains(f.out.String(), want) {
+			t.Errorf("exit %d, stdout %q, stderr %q; want %q", f.code, f.out.String(), f.err.String(), want)
+		}
+	})
+	t.Run("another origin", func(t *testing.T) {
+		f, _ := first(t)
+		f.cfg = writeFile(t, strings.Replace(validBody(t), "origin: test/origin", "origin: second/origin", 1))
+		before := snapshot(t, f.dir, true)
+		f.run().refused(before, wantOrigin)
+		if got := f.read("retired/origins"); got != retireOrigin+"\n" {
+			t.Errorf("retired/origins: %q", got)
+		}
+	})
+	t.Run("a public key of another origin in pending", func(t *testing.T) {
+		f, _ := first(t)
+		_, v, err := note.GenerateKey(rand.Reader, "other/origin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.put("retired/pending/keys/checkpoint.vkey", []byte(v+"\n"), 0o644)
+		before := snapshot(t, f.dir, true)
+		f.run().refused(before, wantOrigin)
+	})
+	t.Run("the state in pending names another origin", func(t *testing.T) {
+		f, _ := first(t)
+		f.put("retired/pending/checkpoint.state", []byte("other/origin\n0\nAAAA\n"), 0o600)
+		before := snapshot(t, f.dir, true)
+		f.run().refused(before, wantOrigin)
+	})
+	t.Run("a part in pending that cannot be read", func(t *testing.T) {
+		f, _ := first(t)
+		f.put("retired/pending/keys/checkpoint.vkey", []byte("bad\n"), 0o644)
+		before := snapshot(t, f.dir, true)
+		f.run().refused(before, wantPart)
+	})
+	t.Run("a pending that breaks the rule", func(t *testing.T) {
+		f, _ := first(t)
+		if err := os.Chmod(filepath.Join(f.dir, "retired/pending"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f.run().exit1(wantRecDir)
 	})
 }

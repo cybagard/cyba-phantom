@@ -25,6 +25,8 @@ const (
 		" retired/pending stays"
 	retireKeyLine = "phantom: key retire: keys/checkpoint.key cannot be" +
 		" removed; retired/pending stays"
+	retireKeysSyncLine = "phantom: key retire: keys/ cannot be synced;" +
+		" retired/pending stays"
 )
 
 // entryKind is the type rule of an entry.
@@ -47,11 +49,10 @@ type retireEntry struct {
 // from fixed names only. The command never reads it from retire.txt. The
 // order is the order of the moves and of the printed lines.
 func retireList(p config.Paths) []retireEntry {
+	// The config refuses a path outside the state directory, so Rel has no
+	// error here.
 	rel := func(abs string) string {
-		r, err := filepath.Rel(stateDir, abs)
-		if err != nil {
-			return abs
-		}
+		r, _ := filepath.Rel(stateDir, abs)
 		return filepath.ToSlash(r)
 	}
 	db := rel(p.StorePath)
@@ -86,19 +87,31 @@ func moveEntries(root, pd *os.Root, list []retireEntry) ([]string, string) {
 	return out, ""
 }
 
+// typeOK reports whether fi, from Lstat, has the type of the entry: a
+// directory for a directory entry, else a regular file. A link has neither.
+func typeOK(e retireEntry, fi fs.FileInfo) bool {
+	if e.kind == entryDir {
+		return fi.IsDir()
+	}
+	return fi.Mode().IsRegular()
+}
+
 // moveEntry does one entry. The source is checked with Lstat first, so a link
 // or a wrong type is refused and never followed. An absent source with a
-// target is a move that is done already.
+// target of the right type is a move that is done already. An absent key
+// syncs keys/, so a resume after a failed sync makes the removal durable.
 func moveEntry(root, pd *os.Root, e retireEntry) (verb, line string) {
 	fi, err := root.Lstat(e.src)
 	if errors.Is(err, fs.ErrNotExist) {
 		if e.kind == entryKey {
-			return "absent", ""
+			return syncKeys(root, "absent")
 		}
-		_, err = pd.Lstat(e.dst)
+		ti, err := pd.Lstat(e.dst)
 		switch {
-		case err == nil:
+		case err == nil && typeOK(e, ti):
 			return "moved", ""
+		case err == nil:
+			return "", retireTypeLine
 		case errors.Is(err, fs.ErrNotExist):
 			return "absent", ""
 		}
@@ -107,7 +120,7 @@ func moveEntry(root, pd *os.Root, e retireEntry) (verb, line string) {
 	if err != nil {
 		return "", retireMoveLine
 	}
-	if e.kind == entryDir && !fi.IsDir() || e.kind != entryDir && !fi.Mode().IsRegular() {
+	if !typeOK(e, fi) {
 		return "", retireTypeLine
 	}
 	if e.kind == entryKey {
@@ -143,11 +156,22 @@ func removeKey(root *os.Root, e retireEntry) (string, string) {
 		err = keys.Remove(path.Base(e.src))
 		keys.Close()
 	}
-	if err == nil {
-		err = safefile.SyncDir(root, "keys", retiredDirRule)
-	}
 	if err != nil {
 		return "", retireKeyLine
 	}
-	return "removed", ""
+	return syncKeys(root, "removed")
+}
+
+// syncKeys syncs keys/ when it exists and returns the verb. A failed sync
+// gives the fixed line of the sync.
+func syncKeys(root *os.Root, verb string) (string, string) {
+	if _, err := root.Lstat("keys"); errors.Is(err, fs.ErrNotExist) {
+		return verb, ""
+	} else if err != nil {
+		return "", retireMoveLine
+	}
+	if err := safefile.SyncDir(root, "keys", retiredDirRule); err != nil {
+		return "", retireKeysSyncLine
+	}
+	return verb, ""
 }

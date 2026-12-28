@@ -36,6 +36,8 @@ const (
 		" set tlog.origin back to the old origin first"
 	wantPart = "phantom: key retire: a key part or the signer state" +
 		" cannot be read"
+	wantKeysSync = "phantom: key retire: keys/ cannot be synced;" +
+		" retired/pending stays"
 )
 
 // retireFx is one state directory and one config file for a retire run.
@@ -601,8 +603,8 @@ func TestTS39_RetirePrintout(t *testing.T) {
 }
 
 // TestTS39_RetireNoDatabase checks that the retire does not open the database.
-// The bytes and the mtime of a file at store.path stay.
-// No -wal, -shm or -journal file appears.
+// The file at store.path moves to retired/<date>/store with its bytes and its
+// mtime. No -wal, -shm or -journal file appears.
 // The temporary files of keys/ stay.
 func TestTS39_RetireNoDatabase(t *testing.T) {
 	f := newRetireFx(t)
