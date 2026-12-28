@@ -541,7 +541,8 @@ func TestTS39_RetirePrintout(t *testing.T) {
 			"retired public key: " + vkey + "\n" +
 			fmt.Sprintf("retired key hash: %08x\n", s.KeyHash()) +
 			"set a new tlog.origin before the next start\n" +
-			"delete the retired database by: 2027-01-04\n"
+			"delete the retired database by: 2027-01-04\n" +
+			"retired directory: retired/2026-12-28\n"
 		if f.code != 0 || f.out.String() != want || f.err.Len() != 0 {
 			t.Errorf("exit %d, stdout %q, stderr %q; want %q", f.code, f.out.String(), f.err.String(), want)
 		}
@@ -582,8 +583,8 @@ func TestTS39_RetirePrintout(t *testing.T) {
 			f := newRetireFx(t)
 			retireNow = func() time.Time { return d.now }
 			f.run()
-			if want := "delete the retired database by: " + d.want + "\n"; !strings.HasSuffix(f.out.String(), want) {
-				t.Errorf("stdout %q; want the end %q", f.out.String(), want)
+			if want := "delete the retired database by: " + d.want + "\n"; !strings.Contains(f.out.String(), want) {
+				t.Errorf("stdout %q; want the line %q", f.out.String(), want)
 			}
 		})
 	}
@@ -617,7 +618,12 @@ func TestTS39_RetireNoDatabase(t *testing.T) {
 	if f.run(); f.code != 0 {
 		t.Fatalf("exit %d, stderr %q", f.code, f.err.String())
 	}
-	if after := snapshot(t, f.dir, true); !slices.Equal(before, after) {
+	// The record in retired/ and the mtime of the state directory are new.
+	after := slices.DeleteFunc(snapshot(t, f.dir, true), func(l string) bool {
+		return strings.HasPrefix(l, f.dir+"|") || strings.HasPrefix(l, filepath.Join(f.dir, "retired"))
+	})
+	before = slices.DeleteFunc(before, func(l string) bool { return strings.HasPrefix(l, f.dir+"|") })
+	if !slices.Equal(before, after) {
 		t.Errorf("the state directory changed:\nbefore %q\nafter  %q", before, after)
 	}
 	fi, err := os.Stat(filepath.Join(f.dir, rel))
@@ -631,8 +637,8 @@ func TestTS39_RetireNoDatabase(t *testing.T) {
 	}
 }
 
-// TestTS39_RetireMakesLock checks that the lock file is the one change: a run
-// with no store.lock makes it, and nothing else.
+// TestTS39_RetireMakesLock checks that a run with no store.lock makes it.
+// The only other change is the record in retired/.
 func TestTS39_RetireMakesLock(t *testing.T) {
 	f := newRetireFx(t)
 	if err := os.Remove(filepath.Join(f.dir, lockName)); err != nil {
@@ -642,8 +648,14 @@ func TestTS39_RetireMakesLock(t *testing.T) {
 	if f.run(); f.code != 0 {
 		t.Fatalf("exit %d, stderr %q", f.code, f.err.String())
 	}
-	after := snapshot(t, f.dir, false)
-	if len(after) != len(before)+1 || !strings.Contains(after[len(after)-1], lockName) {
-		t.Errorf("before %q, after %q; want only store.lock added", before, after)
+	var added []string
+	for _, l := range snapshot(t, f.dir, false) {
+		if !slices.Contains(before, l) && !strings.HasPrefix(l, f.dir+"|") &&
+			!strings.HasPrefix(l, filepath.Join(f.dir, "retired")) {
+			added = append(added, l)
+		}
+	}
+	if len(added) != 1 || !strings.HasPrefix(added[0], filepath.Join(f.dir, lockName)+"|") {
+		t.Errorf("added %q; want only store.lock outside retired/", added)
 	}
 }

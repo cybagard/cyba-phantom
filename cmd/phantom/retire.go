@@ -65,8 +65,9 @@ func keyCommand(args, env []string, stdout, stderr io.Writer) int {
 
 // retire runs phantom key retire for the state directory dir. It reads the
 // config with LoadPaths only, so it needs no *_env variable and holds no
-// *config.Config. It opens no database. The only file that it can make is an
-// absent store.lock. It returns the exit code: 0, or 1 for each refusal.
+// *config.Config. It opens no database. It can make an absent store.lock, and
+// after the origin check it makes the record in retired/. It returns the exit
+// code: 0, or 1 for each refusal.
 func retire(dir, cfgPath string, env []string, stdout, stderr io.Writer) int {
 	paths, err := config.LoadPaths(cfgPath, env, netFor(true))
 	if err != nil {
@@ -98,6 +99,12 @@ func retire(dir, cfgPath string, env []string, stdout, stderr io.Writer) int {
 	if !ok {
 		return 1
 	}
+	now := retireNow()
+	name, line := recordRetire(root, paths.TLogOrigin, pub, now)
+	if line != "" {
+		fmt.Fprintln(stderr, line)
+		return 1
+	}
 	fmt.Fprintf(stdout, "old origin: %s\n", paths.TLogOrigin)
 	if pub.Present {
 		fmt.Fprintf(stdout, "retired public key: %s\n", pub.VKey)
@@ -106,8 +113,9 @@ func retire(dir, cfgPath string, env []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "retired public key: absent")
 	}
 	fmt.Fprintln(stdout, "set a new tlog.origin before the next start")
-	by := retireNow().UTC().AddDate(0, 0, retireDeleteDays)
+	by := now.UTC().AddDate(0, 0, retireDeleteDays)
 	fmt.Fprintf(stdout, "delete the retired database by: %s\n", by.Format(time.DateOnly))
+	fmt.Fprintf(stdout, "retired directory: retired/%s\n", name)
 	return 0
 }
 
