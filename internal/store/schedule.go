@@ -489,7 +489,7 @@ func (s *Schedule) runKind(stop context.Context, st time.Time, capOnly bool) {
 		if s.w.clk != nil {
 			known = &s.w.knownJump
 		}
-		steps = runStepsKnown(st, st, st, s.ip, s.raw, s.events, known)
+		steps = runStepsKnown(st, st, st, s.ip, s.raw, s.events, known, s.w.stored)
 		steps = withCap(steps, run, s.w, s.maxBytes, s.dbRel, st, s.capUnmet, s.tune)
 	}
 	_ = s.exec(stop, run, steps)
@@ -561,16 +561,18 @@ func eventTime(tDel time.Time, raw, events int) time.Time {
 // retention_last.
 //
 // The time of the run is `st`. The mark step takes it. This form is for tests
-// that need no clock_jump bound. See runStepsKnown.
+// that need no clock_jump bound. The mint step reads tDel as its S. See
+// runStepsKnown.
 func runSteps(st, tDel, tPriv time.Time, ip, raw, events int) []retentionStep {
-	return runStepsKnown(st, tDel, tPriv, ip, raw, events, nil)
+	return runStepsKnown(st, tDel, tPriv, ip, raw, events, nil, func() (time.Time, error) { return tDel, nil })
 }
 
-// runStepsKnown is runSteps with a bound for the clock_jump delete. The mark
-// step takes `st`, the S at the start of the run. The clock_jump delete reads
-// *known when it runs: the largest clock_jump id at StartClock (see
-// newJumpExpireStep). A nil known gives no protected row.
-func runStepsKnown(st, tDel, tPriv time.Time, ip, raw, events int, known *int64) []retentionStep {
+// runStepsKnown is runSteps with a bound for the clock_jump delete and a read
+// of S. The mark step takes `st`, the S at the start of the run. The clock_jump
+// delete reads *known when it runs: the largest clock_jump id at StartClock
+// (see newJumpExpireStep). A nil known gives no protected row. The mint step
+// calls `stored` at each call (see newMintStep).
+func runStepsKnown(st, tDel, tPriv time.Time, ip, raw, events int, known *int64, stored func() (time.Time, error)) []retentionStep {
 	return []retentionStep{
 		newRollupStep(tDel, raw),
 		newRollupDayStep(tDel, raw),
@@ -582,7 +584,7 @@ func runStepsKnown(st, tDel, tPriv time.Time, ip, raw, events int, known *int64)
 		newJumpSessionExpireStep(tDel, events),
 		newJumpExpireStep(known),
 		newFieldClearStep(tPriv, raw),
-		newMintStep(tDel, raw),
+		newMintStep(tDel, raw, stored),
 		markStep(st),
 	}
 }
