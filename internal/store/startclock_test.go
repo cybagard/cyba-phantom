@@ -395,9 +395,42 @@ func TestTU27SCapStepOrdersMintUnitsByS(t *testing.T) {
 		}
 	}
 	k.s.run = serveWithRun(k.r)
-	k.s.runOnce(context.Background())
+	// A cap run has no mint step. In a full run, the mint step deletes the
+	// second unit, as it is outside the window. See the full-run test below.
+	k.s.runKind(context.Background(), start, true)
 	if got := rawText(t, k.r.db, "SELECT coalesce(group_concat(first), '') FROM mint"); got != "2" {
 		t.Fatalf("mint rows left %q, want the second unit only", got)
+	}
+}
+
+// T-U-27: the cap step of a full run takes S as its time. The two mint units
+// are 1000 and 100 units before S, so the mint step keeps both. The wall hook
+// and the host time are 2^19 + 500 units before S, modulo 2^20. In their order,
+// the later unit is older. In the unit order of S, the first unit is older and
+// goes. The units are on different days, so the evict step deletes one unit.
+func TestTU27SFullRunCapStepOrdersMintUnitsByS(t *testing.T) {
+	const unit = 10 * time.Minute
+	start := time.Now().Add((1<<19 + 500) * unit)
+	k := sSchedule(t, start, time.UTC)
+	k.r.w.clock = time.Now
+	addMint(t, k.r.db, "01", start.Add(-1000*unit).UnixMilli(), 1)
+	addMint(t, k.r.db, "01", start.Add(-100*unit).UnixMilli(), 2)
+	check(t, k.s.SetMaxBytes(1, "events.db"))
+	k.s.tune = func(c *capRun) {
+		c.begun, c.over = true, true
+		c.measure = func(ctx context.Context, tx *sql.Tx) (int64, error) {
+			var rows int64
+			err := tx.QueryRowContext(ctx, "SELECT count(*) FROM mint").Scan(&rows)
+			if rows > 1 {
+				return 1 << 40, err
+			}
+			return 0, err
+		}
+	}
+	k.s.run = serveWithRun(k.r)
+	k.s.runKind(context.Background(), start, false)
+	if got := rawText(t, k.r.db, "SELECT coalesce(group_concat(first), '') FROM mint"); got != "2" {
+		t.Fatalf("mint rows left %q, want the later unit only", got)
 	}
 }
 
