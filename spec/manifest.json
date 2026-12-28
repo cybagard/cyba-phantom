@@ -1,9 +1,9 @@
 {
-  "synced": "2026-12-27",
+  "synced": "2026-12-28",
   "files": {
     "01-prd.md": "cf27e890c6e7755633464ea350dba8e28f5f15a45133cf1ce5f33afc6088cbc5",
-    "04-interfaces.md": "f718dc8c4449660811e214c0fc45cb484c3fde733317de87c70e43f94006ee04",
-    "07-test-plan.md": "846a720ecb49f2e5351f14b4e7c624e027d29b853aa60d7935ef362a776da767",
+    "04-interfaces.md": "098c47430346fe86030155e8de90c539e66961c0a4a03ddf02f4ebd19039d285",
+    "07-test-plan.md": "81682dcb0b96884dec3299f43ce35bd9545a4642cee18a2a246231f65a6da217",
     "08-traceability.md": "aa24d060240b1ed881181c0bb75fdecf20b6adc15001f9167a65b04513fac741",
     "README.md": "59b9b908a15ff3f09c5bc4ba1688821de4f79df5dbee335ec82a3be56db42d82",
     "constitution-table.md": "e50c6e461a1ac26de14c82a21508dcf6ae64acaad1afd24fd288c0d1a43bbba3"
