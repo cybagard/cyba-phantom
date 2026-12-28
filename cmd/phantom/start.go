@@ -231,8 +231,9 @@ type storePart struct {
 	lock    *os.File
 	lockErr error // the lock did not start: the error of lockStore
 
-	bootLine string     // the boot check refused the start: its fixed line
-	fault    *bootFault // writes the fault file; nil without a boot check
+	retiredLine string     // the retired directory refused: its fixed line
+	bootLine    string     // the boot check refused the start: its fixed line
+	fault       *bootFault // writes the fault file; nil without a boot check
 }
 
 // refusal gives the fixed stderr line of a refused start, or "" when the start
@@ -241,6 +242,8 @@ func (s *storePart) refusal() string {
 	switch {
 	case s.bootLine != "":
 		return s.bootLine
+	case s.retiredLine != "":
+		return s.retiredLine
 	case errors.Is(s.lockErr, errSensorRuns):
 		return "phantom: sensor runs"
 	case s.lockErr != nil:
@@ -300,6 +303,10 @@ func start(p startParams, q *event.Queue, d startDeps, lg *slog.Logger) *storePa
 		// The lock comes before the log and the store. A refused start opens
 		// no log and no store, and makes no other file.
 		lg.Error("store lock does not take", "error", s.lockErr)
+	} else if s.retiredLine = checkRetired(s.root, p.Origin); s.retiredLine != "" {
+		// The lock is held. A pending retire or a retired origin refuses the
+		// start before the log, the store and the key open.
+		lg.Error("start refused by the retired directory")
 	} else if s.log, err = d.openLog(s.root, p.TlogDir, s.faultReport()); err != nil {
 		lg.Error("log does not open", "error", err)
 		s.log = nil
