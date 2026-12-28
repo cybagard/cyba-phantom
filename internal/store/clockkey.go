@@ -133,10 +133,10 @@ func (w *Writer) EventClock() event.Clock {
 // time. Many goroutines can call it. A call starts no goroutine. It never reads
 // the wall clock.
 //
-// When Now returns an error, the function gives the last S that it gave. If it
-// gave none, it gives the seed. The seed is the S of the start key. So the time
-// never moves back and is never a wall time. On an error, an event can get an
-// S that lags.
+// When Now returns an error, the function gives the last S that it gave. If
+// it gave none, it gives the seed. The seed is the S of the start key. So the
+// time never moves back and is never a wall time. On an error, the S can lag
+// by the time since the last good read, or since the start.
 func EventClock(c *sensortime.Clock, seed int64) event.Clock {
 	var last atomic.Int64
 	last.Store(seed)
