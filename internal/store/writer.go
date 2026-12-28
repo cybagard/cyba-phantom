@@ -183,10 +183,10 @@ type Writer struct {
 
 	// clk and src are the sensor time clock and its source. StartClock sets
 	// them. A writer with no StartClock call has no clock and writes no key.
-	// The writer goroutine owns the fields below. EventClock reads clk, startS.
+	// After StartClock, the writer goroutine owns the fields below.
 	clk *sensortime.Clock
 	src sensortime.Source
-	// startS is the S of the start key. StartClock sets it.
+	// startS is the S of the start key. EventClock also reads it and clk.
 	startS int64
 	// floorEvent and floorSession are the rowid floor that the writer wrote
 	// last. A key write never gives a lower floor.
