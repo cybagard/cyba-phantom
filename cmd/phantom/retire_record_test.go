@@ -244,28 +244,29 @@ func TestTS39_RetireName(t *testing.T) {
 // TestTS39_RetireLink checks that a link at retired/ or at retired/pending is
 // refused and not followed. The target is inside the state directory.
 func TestTS39_RetireLink(t *testing.T) {
-	rows := []struct{ name, link, to string }{
-		{"retired", "retired", "target"},
-		{"pending", "retired/pending", "../target"},
+	// The pending target is inside retired/, so only the link check refuses it.
+	rows := []struct{ name, link, to, dir string }{
+		{"retired", "retired", "target", "target"},
+		{"pending", "retired/pending", "target", "retired/target"},
 	}
 	for _, r := range rows {
 		t.Run(r.name, func(t *testing.T) {
 			f := newRetireFx(t)
-			if err := os.Mkdir(filepath.Join(f.dir, "target"), 0o700); err != nil {
-				t.Fatal(err)
-			}
 			if r.link != "retired" {
 				f.pending("")
 				if err := os.Remove(filepath.Join(f.dir, r.link)); err != nil {
 					t.Fatal(err)
 				}
 			}
+			if err := os.Mkdir(filepath.Join(f.dir, r.dir), 0o700); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.Symlink(r.to, filepath.Join(f.dir, r.link)); err != nil {
 				t.Fatal(err)
 			}
 			before := snapshot(t, f.dir, true)
 			f.run().refused(before, wantRecDir)
-			if es, err := os.ReadDir(filepath.Join(f.dir, "target")); err != nil || len(es) != 0 {
+			if es, err := os.ReadDir(filepath.Join(f.dir, r.dir)); err != nil || len(es) != 0 {
 				t.Errorf("the link target has %v, %v", es, err)
 			}
 		})
