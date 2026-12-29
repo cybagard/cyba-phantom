@@ -1835,11 +1835,12 @@ func dirLockFree(t *testing.T, dir string) {
 	}
 }
 
-// T-U-30: when lockStore fails, it closes each file that it opened. The test
-// looks at the directory lock after the error. The lock is free only when
-// lockStore closed the directory file. Two cases fail a lock call. One case
+// T-U-30: when lockStore fails, it closes the directory file. The test looks
+// at the directory lock after the error. Two cases fail a lock call. One case
 // has a lock file that the rule refuses. One case has a directory with no
-// write bit, so the make of the lock file fails.
+// write bit, so the make of the lock file fails. The check sees a directory
+// file that stays open only when that file holds the lock. A failed first
+// lock call takes no lock, so that case does not show a leak.
 func TestTU30_LockErrorClosesFiles(t *testing.T) {
 	orig := flockFn
 	t.Cleanup(func() { flockFn = orig })
