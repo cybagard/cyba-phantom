@@ -110,7 +110,7 @@ func clockReset(dir, cfgPath string, hours int64, env []string, stdout, stderr i
 	defer root.Close()
 	// The owner check comes before the lock and the open, so a refused user
 	// makes no file. An absent database must not reach Open, which makes one.
-	// A delete of the database between this check and the open is not covered.
+	// The check does not find a delete of the database after the check.
 	// The open then makes an empty database. Only the owner or root can do
 	// that delete.
 	exists, err := store.CheckOwner(root, rel, resetEUID())
