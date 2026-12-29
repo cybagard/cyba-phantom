@@ -37,7 +37,10 @@ func main() {
 //
 // Exit code 2 means a usage error: the flags do not parse, or there is not
 // exactly one config path. A first argument "key" with any form other than
-// "key retire <config-path>" also gives code 2. An unrecovered panic or a
+// "key retire <config-path>" also gives code 2. So does a first argument
+// "clock" with any form other than "clock reset [--forward-hours N]
+// <config-path>", or with an N that is not 1 to 7 decimal digits or is above
+// 2562047. An unrecovered panic or a
 // fatal runtime error also ends the process with code 2. The decoy HTTP
 // servers recover a panic in a TLS handshake or a request.
 //
@@ -54,10 +57,16 @@ func main() {
 //   - With key retire, the store lock cannot be taken.
 //   - With key retire, a key part or the signer state names another origin.
 //   - With key retire, a key part or the signer state cannot be read.
+//   - With clock reset, the config does not load, the user does not own the
+//     store files, the database is absent, a sensor runs, or the store or
+//     its stored time is not valid or not the newest schema.
+//   - With clock reset, the stored time is not before the wall clock, or N is
+//     missing or differs from the gap by more than 1 hour.
 //
 // Exit code 0 means one of these causes:
 //   - With --check, the config is valid.
 //   - With key retire, all checks pass and the command prints the result.
+//   - With clock reset, the reset is committed and the command prints its size.
 //   - In serve mode, the close ends in its time bound, and no serve call
 //     ends with an error.
 //
@@ -70,6 +79,10 @@ func run(args, env []string, stdout, stderr io.Writer) int {
 	// A config file with that name is reached as "./key".
 	if len(args) > 0 && args[0] == "key" {
 		return keyCommand(args[1:], env, stdout, stderr)
+	}
+	// The same holds for "clock".
+	if len(args) > 0 && args[0] == "clock" {
+		return clockCommand(args[1:], env, stdout, stderr)
 	}
 	fs := flag.NewFlagSet("phantom", flag.ContinueOnError)
 	fs.SetOutput(io.Discard) // The flag package prints a flag name raw, so run prints a fixed usage line.
