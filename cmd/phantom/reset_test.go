@@ -322,8 +322,8 @@ func TestTU30_ResetSameBoot(t *testing.T) {
 	}
 }
 
-// T-U-30: a boot id error alone, and a boot clock error alone, each refuse
-// with the source line and change nothing.
+// T-U-30: a boot id error alone refuses. So does a boot clock error alone.
+// Each gives the source line and changes nothing.
 func TestTU30_ResetSourceErrors(t *testing.T) {
 	boom := errors.New("source error")
 	for _, c := range [][2]error{{boom, nil}, {nil, boom}} {
