@@ -281,6 +281,7 @@ func decoyHandler(cfg *config.Config, b *bundlePart, s *storePart, q *event.Queu
 		return hello
 	}
 	h := bait.NewWithDayKey(b.l, hello, q, s.DayKey())
+	h.SetClock(clk)
 	h.SetRing(b.l.Ring())
 	if !cfg.Must("privacy.session_cookie").Bool {
 		h.DisableSessionCookie()
