@@ -361,6 +361,24 @@ func TestTU30_ResetSensorRuns(t *testing.T) {
 	f.refused(f.run(2), "phantom: clock reset: a sensor runs on this state directory", before)
 }
 
+// T-U-30: a holder keeps the lock when someone deletes store.lock and makes a
+// new file with the same name. No link and no other handle of the old file
+// stays. The reset refuses with exit code 1 and changes nothing.
+func TestTU30_ResetNewLockFile(t *testing.T) {
+	f := newResetFx(t, 2*resetHour, nil)
+	root, err := os.OpenRoot(f.p.Root)
+	mustOK(t, err)
+	defer root.Close()
+	held, err := lockStore(root)
+	mustOK(t, err)
+	defer held.Close()
+	name := filepath.Join(f.p.Root, "store.lock")
+	mustOK(t, os.Remove(name))
+	mustOK(t, os.WriteFile(name, nil, 0o600))
+	before := f.state()
+	f.refused(f.run(2), "phantom: clock reset: a sensor runs on this state directory", before)
+}
+
 // T-U-30: another user gets the store owner error and no file. The test sets
 // the effective user, so it needs no root.
 func TestTU30_ResetOtherUser(t *testing.T) {
