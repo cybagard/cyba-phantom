@@ -657,8 +657,7 @@ func text(s string, max int, path bool) *string {
 func NewEvent(now Clock, in Input) (*Event, error) {
 	if now == nil {
 		// Wall default for a caller that has no S. The listener passes S. The
-		// bait handler, beacon and callback still pass nil, so the store keeps
-		// the wall time of their events.
+		// bait handler passes S for its request, beacon and callback events.
 		now = time.Now
 	}
 	if in.Session != "" && in.Kind.isSystem() {

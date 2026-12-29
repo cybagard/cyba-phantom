@@ -23,6 +23,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -148,6 +149,41 @@ func TestTU30_ListenerEventsAndSessionRowsCarryS(t *testing.T) {
 	})
 }
 
+// T-U-30: decoyHandler gives the bait handler the event clock. The clock here
+// is 2 d before the host time. The bait handler has a bundle. It answers the
+// unknown host with the fixed 404 page and writes the request event. The
+// event ts is the clock time.
+func TestTU30_DecoyHandlerGivesBaitTheEventClock(t *testing.T) {
+	old := bundleTrust
+	t.Cleanup(func() { bundleTrust = old })
+	bundleTrust = testTrust
+	dir := t.TempDir()
+	mustOK(t, os.Chmod(dir, 0o700))
+	putBundle(t, dir, bundleFile, archiveOf(t, referenceFiles()...), seedKey(goodSeed))
+	p := startParams{Root: dir, StorePath: "events.db", TlogDir: "tlog", Origin: "test/origin", CacheDir: "certs",
+		BundlePath: bundleFile, Reserved: []string{"tlog", "certs", "bundle"}, Interval: time.Hour, MaxBytes: 1 << 30}
+	q, err := event.NewQueue(16, event.NewCounters())
+	mustOK(t, err)
+	lg := slog.New(slog.NewTextHandler(io.Discard, nil))
+	s := start(p, q, realDeps, lg)
+	b := startBundle(p, s, q, lg)
+	https, plain, caAddr := openListeners(t)
+	cfg := serveCfg(t, https.Addr().String(), plain.Addr().String(), caAddr)
+	at := time.Now().Add(-48 * time.Hour).Truncate(time.Millisecond)
+	// The handler gets its own queue. The store writer then takes no event.
+	bq, err := event.NewQueue(16, event.NewCounters())
+	mustOK(t, err)
+	h := decoyHandler(cfg, b, s, bq, nil, func() time.Time { return at })
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Host = "unrouted.example"
+	h.ServeHTTP(httptest.NewRecorder(), r)
+	evs := bq.Drain()
+	s.Stop()
+	if len(evs) != 1 || evs[0].Kind() != event.KindRequest || evs[0].Record().TS != at.UnixMilli() {
+		t.Errorf("%d events, want one request event with ts %d (the clock)", len(evs), at.UnixMilli())
+	}
+}
+
 // wallUse is one allowed time.Now site (ADR-043 decision 1). It has the file
 // and the function or var that holds the site. It also has the reason that
 // the site stores no time. Each entry allows one site.
@@ -156,7 +192,9 @@ type wallUse struct{ file, fn, why string }
 var wallUses = []wallUse{
 	{"cmd/phantom/main.go", "run", "bundle expires and TLS validity: external times"},
 	{"cmd/phantom/retire.go", "retireNow", "no store and no S: dates the retire record"},
-	{"internal/event/record.go", "NewEvent", "nil default: bait callers still pass nil"},
+	{"internal/event/record.go", "NewEvent", "nil default for a caller with no S: the listener and bait pass S"},
+	{"internal/bait/handler.go", "capStart", "monotonic: elapsed time of the callback cap only"},
+	{"internal/bait/handler.go", "NewWithDayKey", "nil clock default: no store or a stop marker, so no row is written"},
 	{"internal/listener/server.go", "serverStart", "monotonic: elapsed time only"},
 	{"internal/listener/static.go", "CertSource.warnExpiry", "TLS validity"},
 }
@@ -203,12 +241,13 @@ func declName(d ast.Decl, at token.Pos) string {
 	return "?"
 }
 
-// T-U-30: each time.Now of internal/event, internal/listener and cmd/phantom
-// is in wallUses by file and function, and has a comment. The test finds the
-// "time" import of each file, also under an alias or as a dot import.
+// T-U-30: each time.Now of internal/bait, internal/event, internal/listener
+// and cmd/phantom is in wallUses by file and function, and has a comment. The
+// test finds the "time" import of each file, also under an alias or as a dot
+// import.
 func TestTU30TimeNowUsesAreTheListedWallUses(t *testing.T) {
 	found := map[[2]string]int{}
-	for _, dir := range []string{".", "../../internal/event", "../../internal/listener"} {
+	for _, dir := range []string{".", "../../internal/bait", "../../internal/event", "../../internal/listener"} {
 		files, err := os.ReadDir(dir)
 		if err != nil {
 			t.Fatal(err)

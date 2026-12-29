@@ -171,7 +171,7 @@ func (h *Handler) callbackEvents(r *http.Request, sess *reqSession, e *entry, co
 				d["reference_seed"] = event.Bool(true)
 			}
 		}
-		ev, err := event.NewEvent(nil, event.Input{
+		ev, err := event.NewEvent(sess.clock(), event.Input{
 			Kind: event.KindCallback, Session: sess.id, Vhost: e.cb.vhost, Method: r.Method,
 			Path: e.route.Path, Status: &st, TrapID: rs.Trap, TokenID: id,
 			Surface: surfaces[i], Detail: d, ClientIP: sess.ip,

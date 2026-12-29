@@ -105,7 +105,7 @@ func (h *Handler) beaconPost(w http.ResponseWriter, r *http.Request, sess *reqSe
 	}
 	if isTicket && sess.key.CheckBeaconTicket(string(buf[:n]), sess.id, sess.at) {
 		st := int64(http.StatusNoContent)
-		e, evErr := event.NewEvent(nil, event.Input{
+		e, evErr := event.NewEvent(sess.clock(), event.Input{
 			Kind: event.KindBeacon, Session: sess.id, Vhost: bp.vhost, Method: r.Method,
 			Path: bp.post, Status: &st, ClientIP: sess.ip,
 		})
