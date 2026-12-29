@@ -1,6 +1,7 @@
 package token
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -107,8 +108,9 @@ func TestTU22_RingSwap(t *testing.T) {
 	sets, toks := keys(t, 4)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			c := &clock{unitTime(110)}
-			r := NewRing(c.now)
+			b := &bootRig{}
+			r := NewRing(func() time.Time { return unitTime(110) })
+			r.SetClocks(nil, b.read)
 			for _, s := range tc.swaps {
 				var k *KeySet
 				if s != none {
@@ -116,7 +118,7 @@ func TestTU22_RingSwap(t *testing.T) {
 				}
 				r.Swap(k)
 			}
-			c.t = c.t.Add(tc.wait)
+			b.at += tc.wait
 			for i, tok := range toks {
 				got := r.Verify(tok)
 				if got.OK != (tc.want[i] != none) || got.OK && got.Set != tc.want[i] {
@@ -144,28 +146,162 @@ func TestTU22_NoMatchNoClass(t *testing.T) {
 	}
 }
 
-// T-U-22: the 25 h end is wall time. The clock has a monotonic reading, as
-// time.Now has. The stored end has none. The replaced key set verifies at 25 h
-// minus 1 ns, and it gives no token at 25 h.
-func TestTU22_RingEndWallTime(t *testing.T) {
+// bootRig is a boot clock that a test sets. err is the read error.
+type bootRig struct {
+	at  time.Duration
+	err error
+}
+
+func (b *bootRig) read() (time.Duration, error) { return b.at, b.err }
+
+// T-U-22: the 25 h end is boot clock time. The replaced key set verifies at
+// 25 h minus 1 ns after the Swap. At 25 h it gives no token.
+func TestTU22_RingEndBootTime(t *testing.T) {
 	sets, toks := keys(t, 2)
-	base := time.Now()
-	var d time.Duration
-	r := NewRing(func() time.Time { return base.Add(d) })
+	b := &bootRig{at: 7 * time.Hour}
+	r := NewRing(func() time.Time { return unitTime(110) })
+	r.SetClocks(nil, b.read)
 	r.Swap(sets[0])
 	r.Swap(sets[1])
-	if until := r.cur.Load().until; until != until.Round(0) {
-		t.Errorf("the end %v has a monotonic reading", until)
-	}
 	for _, tc := range []struct {
 		d  time.Duration
 		ok bool
 	}{{replacedFor - time.Nanosecond, true}, {replacedFor, false}} {
-		d = tc.d
+		b.at = 7*time.Hour + tc.d
 		if got := r.Verify(toks[0]); got.OK != tc.ok {
 			t.Errorf("at %v: Verify = %+v", tc.d, got)
 		}
 	}
+}
+
+// T-C-06: a step of S moves no end. A jump of 3 h of the boot clock, as
+// after a host suspend, counts in the end. The replaced key set is in the
+// ring at 22 h. It leaves the ring after the jump.
+func TestTC06_RingEndIgnoresSteps(t *testing.T) {
+	sets, toks := keys(t, 2)
+	for _, step := range []time.Duration{48 * time.Hour, -48 * time.Hour} {
+		b := &bootRig{}
+		s := &clock{unitTime(110)}
+		r := NewRing(s.now)
+		r.SetClocks(nil, b.read)
+		r.Swap(sets[0])
+		r.Swap(sets[1])
+		b.at = 22 * time.Hour
+		s.t = s.t.Add(step)
+		if got := r.Verify(toks[0]); !got.OK || got.Set != Second || r.Len() != 2 {
+			t.Errorf("step %v of S: Verify = %+v, Len = %d", step, got, r.Len())
+		}
+		b.at += 3 * time.Hour
+		if got := r.Verify(toks[0]); got.OK || r.Len() != 1 {
+			t.Errorf("step %v, boot jump of 3 h: Verify = %+v, Len = %d", step, got, r.Len())
+		}
+	}
+}
+
+// T-C-06: a step of the wall clock moves no end and no class. The window is S,
+// and S stays fixed. The replaced key set is in the ring at 22 h of boot
+// clock, and its token stays fresh. A boot jump of 3 h removes it.
+func TestTC06_WallStepMovesNoEnd(t *testing.T) {
+	sets, toks := keys(t, 2)
+	for _, step := range []time.Duration{48 * time.Hour, -48 * time.Hour} {
+		wall, s, b := &clock{unitTime(110)}, &clock{unitTime(110)}, &bootRig{}
+		r := NewRing(wall.now)
+		r.SetClocks(s.now, b.read)
+		r.Swap(sets[0])
+		r.Swap(sets[1])
+		b.at = 22 * time.Hour
+		wall.t = wall.t.Add(step)
+		got := r.Verify(toks[0])
+		if !got.OK || got.Set != Second || got.Stale || got.Future || r.Len() != 2 {
+			t.Errorf("wall step %v: Verify = %+v, Len = %d", step, got, r.Len())
+		}
+		b.at += 3 * time.Hour
+		if got := r.Verify(toks[0]); got.OK || r.Len() != 1 {
+			t.Errorf("wall step %v, boot jump of 3 h: Verify = %+v, Len = %d", step, got, r.Len())
+		}
+	}
+}
+
+// T-C-06: a read error of the boot clock. At a Verify, a Check and a Len, the
+// replaced key set does not count. A Swap that gets the error gives the
+// replaced key set no end, so it never counts. The current key set always
+// verifies. No call panics, and no call refuses a token for its age.
+func TestTC06_BootClockError(t *testing.T) {
+	sets, toks := keys(t, 2)
+	b := &bootRig{}
+	r := NewRing(func() time.Time { return unitTime(110) })
+	r.SetClocks(nil, b.read)
+	r.Swap(sets[0])
+	r.Swap(sets[1])
+	b.err = errors.New("no boot clock")
+	if got := r.Verify(toks[0]); got.OK || r.Len() != 1 {
+		t.Errorf("error at Verify: %+v, Len = %d", got, r.Len())
+	}
+	if got := r.Check([Positions]string{Text(toks[0]), Text(toks[1])}); got[0].OK || !got[1].OK || got[1].Stale {
+		t.Errorf("error at Check: %+v", got)
+	}
+	b.err = nil
+	if got := r.Verify(toks[0]); !got.OK || r.Len() != 2 {
+		t.Errorf("boot clock back: %+v, Len = %d", got, r.Len())
+	}
+	b.err = errors.New("no boot clock")
+	r.Swap(sets[0])
+	b.err = nil
+	if got := r.Verify(toks[1]); got.OK || r.Len() != 1 {
+		t.Errorf("error at Swap: %+v, Len = %d", got, r.Len())
+	}
+	if got := r.Verify(toks[0]); !got.OK || got.Set != First || got.Stale {
+		t.Errorf("current key set after an error: %+v", got)
+	}
+}
+
+// T-U-30: the class of a token is the class by S. S is the window clock. The
+// wall clock is 2 d ahead of S, 2 d behind S, or 2 h behind S. It changes no
+// class. The first two give a flag that the wall age would add. The last
+// misses a flag: a token of 26 h is stale by S and fresh by the wall clock.
+func TestTU30_TokenClassesOfS(t *testing.T) {
+	k := newSet(t, testKey, 2)
+	s := unitTime(5000)
+	rows := []struct {
+		name          string
+		tokenAt       time.Time
+		stale, future bool
+	}{
+		{"1 h old", s.Add(-time.Hour), false, false},
+		{"1 h ahead", s.Add(time.Hour), false, false},
+		{"now", s, false, false},
+		{"26 h old", s.Add(-26 * time.Hour), true, false},
+		{"2 d old", s.Add(-48 * time.Hour), true, false},
+		{"2 d ahead", s.Add(48 * time.Hour), true, true},
+	}
+	for _, off := range []time.Duration{48 * time.Hour, -48 * time.Hour, -2 * time.Hour} {
+		for _, row := range rows {
+			t.Run(off.String()+"/"+row.name, func(t *testing.T) {
+				wall := &clock{s.Add(off)}
+				r := NewRing(wall.now)
+				r.SetClocks((&clock{s}).now, nil)
+				r.Swap(k)
+				tok, _ := k.Mint(1, row.tokenAt)
+				got := r.Verify(tok)
+				if !got.OK || got.Stale != row.stale || got.Future != row.future {
+					t.Fatalf("Verify = %+v, want stale %v, future %v", got, row.stale, row.future)
+				}
+				if res := r.Check([Positions]string{Text(tok)}); res[0].Stale != row.stale || res[0].Future != row.future {
+					t.Errorf("Check = %+v", res[0])
+				}
+				if want := btoi(row.future) * 2; r.Futures() != uint64(want) {
+					t.Errorf("Futures = %d, want %d", r.Futures(), want)
+				}
+			})
+		}
+	}
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // T-U-22: after 100 swaps the ring holds 2 key sets, the last two. A new ring

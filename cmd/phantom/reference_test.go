@@ -138,9 +138,9 @@ func devKey(t *testing.T) ed25519.PrivateKey {
 // startReference packs the source tree in memory. It signs the archive with a
 // new key of the test (devKey) and starts a sensor on it. The trust set has
 // that key as its one key of class reference. The loader clock is `created` +
-// 1 h of the manifest, through the loader seam. The tokens come from the real
-// clock of the handler. The ring classes them by the loader clock. See
-// refAgeClass.
+// 1 h of the manifest, through the loader seam. The tokens come from S, the
+// event clock of the handler. The ring classes them by S too, so the loader
+// clock gives no class.
 func startReference(t *testing.T) *refRun {
 	t.Helper()
 	var files []tarFile
@@ -185,25 +185,6 @@ func startReference(t *testing.T) *refRun {
 	s := startBait(t, baitOpt{names: []string{refHost, refHostB}, trust: trust, seed: seed})
 	s.arch = arch
 	return &refRun{s, traps, clock}
-}
-
-// refAgeClass tells if the ring of the loader must class a token of the run as
-// stale and as future. The ring reads the loader clock (r.clock). The mint
-// reads the real clock of the handler. The age is the first minus the second,
-// in units of 10 min. A token is future above 1 h ahead of the loader clock.
-// It is stale above 25 h behind it, or when it is future. The tokens come from
-// the window from t0 to t1. known is false when the window does not fix the
-// classes. The unit of a token can then be on either side of a limit.
-// The ring compares whole 10 min units. So a mint time 70 min or more ahead of
-// the loader clock is always future.
-func (r *refRun) refAgeClass(t0, t1 time.Time) (stale, future, known bool) {
-	switch {
-	case t0.Sub(r.clock) >= 70*time.Minute:
-		return true, true, true
-	case t1.Sub(r.clock) <= time.Hour && r.clock.Sub(t0) <= 25*time.Hour:
-		return false, false, true
-	}
-	return false, false, false
 }
 
 // slotTexts returns the text of each in-page slot of the page in body, by the
@@ -500,20 +481,17 @@ func refCallbackRequest(t *testing.T, r *refRun, v refVhost, ip net.IP, route, t
 // reference_seed: true. It has a leaf in the log, and the callback session. The
 // token row has the session of the render and cb_count 1. The 4 surfaces of
 // vhost A (path, query, header, body) are in the 16 traps. The classes stale
-// and future follow the loader clock, which the run sets to `created` + 1 h.
+// and future follow S, so no callback has them.
 // The key of the run is new for the test.
 func TestTI04_ReferenceCallbackRoutes(t *testing.T) {
 	r := startReference(t)
 	r.needSecondAddr(t)
 	db := readStore(t, r.baitSensor)
 	toks := map[string]string{}
-	t0 := time.Now()
 	for _, v := range refVhosts {
 		got, _ := r.allTokens(t, v, nil)
 		maps.Copy(toks, got)
 	}
-	t1 := time.Now()
-	wantStale, wantFuture, known := r.refAgeClass(t0, t1)
 	renderSession := r.keyedID(t)
 	var mints int
 	pollRow(t, db, "SELECT count(*) FROM mint WHERE session_id = ? HAVING count(*) > 0", []any{renderSession}, &mints)
@@ -542,16 +520,12 @@ func TestTI04_ReferenceCallbackRoutes(t *testing.T) {
 			[]any{id}, &got, &trap, &vhost, &detail, &session, &leaf)
 		var d map[string]any
 		mustOK(t, json.Unmarshal([]byte(detail), &d))
-		// The ring sets stale and future. It reads the loader clock, which
-		// is the clock of this run. The mint time is the real clock of the
-		// handler. So the real clock alone does not give the age. The loader
-		// clock is `created` + 1 h, so the tokens of a later day are future.
-		if known {
-			for k, want := range map[string]bool{"stale": wantStale, "future": wantFuture} {
-				if _, has := d[k]; has != want {
-					t.Errorf("trap %s: detail %s; want %s present: %v (loader clock %v, mint from %v to %v)",
-						tr.ID, detail, k, want, r.clock, t0, t1)
-				}
+		// The ring reads S, and the mint reads S. So a token of this run has
+		// no class. The loader clock is `created` + 1 h, a past time. It does
+		// not change the class.
+		for _, k := range []string{"stale", "future"} {
+			if _, has := d[k]; has {
+				t.Errorf("trap %s: detail %s has the key %s; want no class", tr.ID, detail, k)
 			}
 		}
 		if got != tr.Surface || trap != tr.ID || vhost != v.host || d["reference_seed"] != true {
