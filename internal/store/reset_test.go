@@ -91,8 +91,8 @@ func TestTU30_ResetClockPragmas(t *testing.T) {
 }
 
 // T-U-30: the view has the largest ids and the row counts of the last jump.
-// Each of these changes nothing: a refused step, a jump id at the limit, a
-// state that does not encode, an old schema, a missing key and a bad key.
+// Each of these changes nothing. A refused step. A jump id at the limit. A
+// state that does not encode. An old schema. A missing key. A bad key.
 func TestTU30_ResetClockView(t *testing.T) {
 	r := newRig(t, 8)
 	st := keyAt(3, 2)
