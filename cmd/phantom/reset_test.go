@@ -35,10 +35,10 @@ type resetFx struct {
 	out, err strings.Builder
 }
 
-// newResetFx makes a state directory with a store.lock and a database with 3
-// events, 2 sessions, a clock_jump row (id 7) and a key: S = wall - gap, boot
-// resetBootA at 10 min, last jump id 3. mut changes the key. The seams give the
-// same boot at 12 min.
+// newResetFx makes a state directory with a store.lock. The database has 3
+// events, 2 sessions and a clock_jump row (id 7). The key has S = wall - gap,
+// boot resetBootA at 10 min and last jump id 3. mut changes the key. The seams
+// give the same boot at 12 min.
 func newResetFx(t *testing.T, gap int64, mut func(*sensortime.State)) *resetFx {
 	t.Helper()
 	f := &resetFx{t: t, p: testParams(t, "events.db"), cfg: writeFile(t, validBody(t)), boot: 12 * time.Minute, id: resetBootA}
@@ -125,8 +125,8 @@ func (f *resetFx) refused(code int, line string, before string) {
 	}
 }
 
-// T-U-30: the wall clock 3 days back (stored S after the wall) refuses, with or
-// without the flag, and changes nothing.
+// T-U-30: a stored S after the wall refuses, with or without the flag. It
+// changes nothing.
 func TestTU30_ResetStoredAfterWall(t *testing.T) {
 	for _, c := range []struct {
 		gap int64
@@ -138,9 +138,9 @@ func TestTU30_ResetStoredAfterWall(t *testing.T) {
 	}
 }
 
-// T-U-30: a reset moves S to the wall clock, changes no row time, and stores the
-// new jump, U = 0 and the new boot fields. It prints the last jump, the gap and
-// the size of the move.
+// T-U-30: a reset moves S to the wall clock and changes no row time. The key
+// has the new jump, U = 0 and the new boot fields. The command prints the last
+// jump, the gap and the size of the move.
 func TestTU30_ResetForward(t *testing.T) {
 	gap := 5*resetHour + resetHour/2
 	f := newResetFx(t, gap, nil)
@@ -230,8 +230,8 @@ func TestTU30_ResetFlagBound(t *testing.T) {
 	}
 }
 
-// T-U-30: a start on the same host boot after a reset gives S = the wall clock
-// of the reset plus the boot clock time since the reset.
+// T-U-30: a start on the same host boot after a reset gives S. It is the wall
+// clock of the reset plus the boot clock time since then.
 func TestTU30_ResetThenStart(t *testing.T) {
 	f := newResetFx(t, 2*resetHour, nil)
 	if code := f.run(2); code != 0 {
@@ -269,8 +269,8 @@ func TestTU30_ResetSensorRuns(t *testing.T) {
 	f.refused(f.run(2), "phantom: clock reset: a sensor runs on this state directory", before)
 }
 
-// T-U-30: another user gets the store owner error and no file. The test sets the
-// effective user, so it needs no root.
+// T-U-30: another user gets the store owner error and no file. The test sets
+// the effective user, so it needs no root.
 func TestTU30_ResetOtherUser(t *testing.T) {
 	f := newResetFx(t, 2*resetHour, nil)
 	mustOK(t, os.Remove(filepath.Join(f.p.Root, "store.lock")))
@@ -281,7 +281,7 @@ func TestTU30_ResetOtherUser(t *testing.T) {
 
 // T-U-30: as root, a state directory or a database file of another owner gives
 // the store owner error. The refusal makes no store.lock, also when the user
-// owns the directory. The test needs root, because only root can change an owner.
+// owns the directory. Only root can change an owner, so the test needs root.
 func TestTU30_ResetOtherOwnerRoot(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("the test must run as root to change an owner")
@@ -351,8 +351,8 @@ func TestTU30_ResetUsage(t *testing.T) {
 }
 
 // T-U-30: lockStore makes a file with the name store.lock in the state
-// directory. The test spells the name, so a change of the constant fails it. The
-// config loader and the store refuse the same name for store.path
+// directory. The test spells the name, so a change of the constant fails it.
+// The config loader and the store refuse the same name for store.path
 // (validate_test.go, open_test.go).
 func TestTU30_LockFileName(t *testing.T) {
 	dir := t.TempDir()

@@ -39,8 +39,8 @@ func main() {
 // exactly one config path. A first argument "key" with any form other than
 // "key retire <config-path>" also gives code 2. So does a first argument
 // "clock" with any form other than "clock reset [--forward-hours N]
-// <config-path>", or with an N that is not 1 to 7 decimal digits or is above
-// 2562047. An unrecovered panic or a
+// <config-path>". An N that is not 1 to 7 decimal digits, or is above 2562047,
+// also gives code 2. An unrecovered panic or a
 // fatal runtime error also ends the process with code 2. The decoy HTTP
 // servers recover a panic in a TLS handshake or a request.
 //

@@ -56,7 +56,8 @@ var errRefused = errors.New("refused")
 // clockCommand runs the clock commands. The caller gives the arguments after
 // "clock". Each form other than "reset [--forward-hours N] <config-path>" is a
 // usage error (exit 2). So is an N that is not 1 to 7 decimal digits, or is
-// above maxResetHours. A valid N that is wrong for the gap is a refusal (exit 1).
+// above maxResetHours. A valid N that is wrong for the gap is a refusal
+// (exit 1).
 func clockCommand(args, env []string, stdout, stderr io.Writer) int {
 	hours := int64(-1) // -1: no flag
 	if len(args) == 4 && args[0] == "reset" && args[1] == "--forward-hours" {

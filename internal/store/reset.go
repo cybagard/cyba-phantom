@@ -25,9 +25,9 @@ var (
 )
 
 // CheckOwner runs the checks of Open that need no file and make none. The user
-// euid must own the state directory. Each directory of rel below it, and the
-// database file with its -wal, -shm and -journal files when present, must pass
-// the rules of Open. Only the state directory uses euid. The other checks use
+// euid must own the state directory. Each directory of rel below it must pass
+// the rules of Open. So must the database file, and its -wal, -shm and -journal
+// files when present. Only the state directory uses euid. The other checks use
 // the effective user of the process. The result tells if the database file
 // exists. An error is an *Error with a fixed rule.
 func CheckOwner(root *os.Root, rel string, euid int) (exists bool, err error) {
@@ -50,20 +50,20 @@ func CheckOwner(root *os.Root, rel string, euid int) (exists bool, err error) {
 	return db != nil, err
 }
 
-// ClockView is what ResetClock reads in its transaction. The largest ids are 0
+// ClockView is what ResetClock reads in its transaction. A largest id is 0
 // for an empty table. The two counts are 0 when State has no jump.
 type ClockView struct {
 	State                         sensortime.State
 	MaxEvent, MaxSession, MaxJump int64
-	// JumpEvents and JumpSessions count the event rows with an id, and the
-	// session rows with a rowid, at or above the first rowid of State.Jump.
+	// JumpEvents and JumpSessions count the rows at or above the first rowids
+	// of State.Jump: event ids and session rowids.
 	JumpEvents, JumpSessions int64
 }
 
 // readView reads the view in tx. The database must have the newest schema
 // version and a stored sensor time that decodes. It runs no migration.
 func readView(ctx context.Context, tx *sql.Tx) (v ClockView, err error) {
-	set, _ := fs.Sub(migrationFiles, "migrations") // fails only for an invalid name
+	set, _ := fs.Sub(migrationFiles, "migrations") // the name is valid
 	scripts, err := readScripts(set)
 	if err != nil {
 		return v, err

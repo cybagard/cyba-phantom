@@ -90,9 +90,9 @@ func TestTU30_ResetClockPragmas(t *testing.T) {
 	}
 }
 
-// T-U-30: the view has the largest ids and the row counts of the last jump. A
-// refused or failed step, a jump id at the limit, a state that does not encode,
-// an old schema, a missing key and a key that does not decode change nothing.
+// T-U-30: the view has the largest ids and the row counts of the last jump.
+// Each of these changes nothing: a refused step, a jump id at the limit, a
+// state that does not encode, an old schema, a missing key and a bad key.
 func TestTU30_ResetClockView(t *testing.T) {
 	r := newRig(t, 8)
 	st := keyAt(3, 2)
@@ -183,8 +183,8 @@ func TestTU30_ResetClockKillHelper(t *testing.T) {
 	t.Fatalf("the helper process was not killed: %v", err)
 }
 
-// T-U-30: a kill between the key write and the COMMIT leaves the old key, the
-// old rows and the same files.
+// T-U-30: a kill between the key write and the COMMIT leaves the old key and
+// rows, and the same files.
 func TestTU30_ResetClockKill(t *testing.T) {
 	root, state, _ := newState(t)
 	db := mustOpen(t, root, "events.db")
