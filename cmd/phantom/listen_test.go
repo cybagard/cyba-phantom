@@ -150,8 +150,9 @@ func TestTU30_ListenerEventsAndSessionRowsCarryS(t *testing.T) {
 }
 
 // T-U-30: decoyHandler gives the bait handler the event clock. The clock here
-// is 2 d before the host time. The bait handler answers with a bundle. It
-// writes the request event. The event ts is the clock time.
+// is 2 d before the host time. The bait handler has a bundle. It answers the
+// unknown host with the fixed 404 page and writes the request event. The
+// event ts is the clock time.
 func TestTU30_DecoyHandlerGivesBaitTheEventClock(t *testing.T) {
 	old := bundleTrust
 	t.Cleanup(func() { bundleTrust = old })
@@ -193,7 +194,7 @@ var wallUses = []wallUse{
 	{"cmd/phantom/retire.go", "retireNow", "no store and no S: dates the retire record"},
 	{"internal/event/record.go", "NewEvent", "nil default for a caller with no S: the listener and bait pass S"},
 	{"internal/bait/handler.go", "capStart", "monotonic: elapsed time of the callback cap only"},
-	{"internal/bait/handler.go", "NewWithDayKey", "nil clock default: the store did not open or stopped, so it drops each event"},
+	{"internal/bait/handler.go", "NewWithDayKey", "nil clock default: no store or a stop marker, so no row is written"},
 	{"internal/listener/server.go", "serverStart", "monotonic: elapsed time only"},
 	{"internal/listener/static.go", "CertSource.warnExpiry", "TLS validity"},
 }

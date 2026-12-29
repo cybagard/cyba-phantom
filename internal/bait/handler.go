@@ -156,10 +156,10 @@ func (h *Handler) DisableSessionCookie() { h.cookieOff.Store(true) }
 // SetClock sets the clock of the request time: S in production (ADR-043).
 // The handler reads it one time for each request. The request event, the
 // beacon event, the callback event, the mint and the day key all use that
-// one read. Call it before the first request. A nil clock keeps the wall
-// clock. The clock is nil when the store did not open or its writer saw a
-// stop marker. Then the writer drops each event, so no row gets a wall time.
-// This is the nil default of event.NewEvent.
+// one read. Call it before the first request. A nil clock keeps time.Now.
+// The clock is nil only when the store did not open or the writer saw a
+// stop marker. With no store, the drain drops each event. With a stop
+// marker, the stopped writer drops each event. So no row gets a wall time.
 func (h *Handler) SetClock(now event.Clock) {
 	if now != nil {
 		h.now = now
@@ -167,7 +167,7 @@ func (h *Handler) SetClock(now event.Clock) {
 }
 
 // capStart gives the start of the clock of the callback cap. A test replaces
-// it. Elapsed time only: it stores no time.
+// it. It gives elapsed time only and stores no time.
 var capStart = time.Now
 
 // New returns a handler for the bundle of src. With no running bundle, fallback
@@ -307,8 +307,8 @@ func (h *Handler) record(r *http.Request, s *reqSession, code int) {
 	h.q.Enqueue(e)
 }
 
-// clock gives a clock that returns the one read of the request. The event ts
-// is thus the same S as the mint time and the day key date.
+// clock gives a clock that returns the one read of the request. So the event
+// ts is the same S as the mint time and the day key date.
 func (s *reqSession) clock() event.Clock {
 	return func() time.Time { return s.at }
 }

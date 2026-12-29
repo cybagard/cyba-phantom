@@ -22,10 +22,10 @@ func clockFiles(t *testing.T) map[string]string {
 	return files
 }
 
-// T-U-30, T-U-18: the real bait handler and a real store writer, with the
-// handler wall clock 2 d after S. The mint row, its unit, the three event kinds
-// and token.first_cb_at carry S. None carries the wall time. The handler reads
-// the clock one time for each request.
+// T-U-30, T-U-18: the test uses the real bait handler and a real store
+// writer. The handler wall clock is 2 d after S. The mint row, its unit,
+// the three event kinds and token.first_cb_at carry S. None carries the
+// wall time. The handler reads the clock one time for each request.
 func TestTU30_BaitMintBeaconAndCallbackTimesCarryS(t *testing.T) {
 	const ahead = 48 * time.Hour
 	rig := newStoreRig(t)
@@ -110,8 +110,9 @@ func TestTU30_BaitMintBeaconAndCallbackTimesCarryS(t *testing.T) {
 	}
 }
 
-// A nil clock keeps the wall clock of the handler. The store did not open or
-// saw a stop marker. It then drops each event.
+// T-U-30: a nil clock keeps the wall clock of the handler. The clock is nil
+// when the store did not open or the writer saw a stop marker. Then no row is
+// written.
 func TestTU30_BaitNilClockKeepsWallClock(t *testing.T) {
 	h := New(fixedSource{mixedBundle(t, 0x09, "f", "n")}, &fallbackFn{}, queueOf(t, 4))
 	h.SetClock(nil)
