@@ -199,10 +199,9 @@ func (br *bundleRun) rows(tb testing.TB) []bundleRow {
 // store. The load does not run, and the test reads no row. The store lock
 // refuses a state directory with a group or other bit before the start line.
 // TestTU30_StartRefusesBadDir tests that case.
-// kind is the kind of the one bundle row: "" for no row, "-" for a refused
-// store (the test reads no row). path is the
-// bundle.path ("" is the default). errLine is the one bundle line of stderr
-// ("" is not checked).
+// kind is the kind of the one bundle row: "" for no row. "-" is for a refused
+// store. path is the bundle.path ("" is the default). errLine is the one
+// bundle line of stderr ("" is not checked).
 func TestTU08_StartLoadsBundle(t *testing.T) {
 	// put writes a valid bundle and, with file, one more file as [path, text].
 	put := func(seed byte, file ...string) func(*testing.T, startParams) {
