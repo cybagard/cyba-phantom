@@ -194,10 +194,14 @@ func (br *bundleRun) rows(tb testing.TB) []bundleRow {
 // (T-U-08, C3). A valid bundle gives one bundle_load row with the source
 // start and a healthy bundle part. The load runs before the serve calls. Each
 // other row serves the decoys and ends only at the stop. Its start line has
-// " — bundle not healthy". A refused store, a trust set that fails Check,
-// and an install key fault make no load. kind is the kind of the one bundle
-// row: "" for no row, "-" for a refused store. path is the bundle.path ("" is
-// the default). errLine is the one bundle line of stderr ("" is not checked).
+// " — bundle not healthy". A trust set that fails Check and an install key
+// fault make no load. A database file with a group or other bit is a refused
+// store. The load does not run, and the test reads no row. The store lock
+// refuses a state directory with a group or other bit before the start line.
+// TestTU30_StartRefusesBadDir tests that case.
+// kind is the kind of the one bundle row: "" for no row. "-" is for a refused
+// store. path is the bundle.path ("" is the default). errLine is the one
+// bundle line of stderr ("" is not checked).
 func TestTU08_StartLoadsBundle(t *testing.T) {
 	// put writes a valid bundle and, with file, one more file as [path, text].
 	put := func(seed byte, file ...string) func(*testing.T, startParams) {
@@ -223,14 +227,16 @@ func TestTU08_StartLoadsBundle(t *testing.T) {
 		{"no bundle", testTrust(), nil, 1, "bundle_rejected", "", ""},
 		{"bad signature", testTrust(), put(wrongSeed), 1, "bundle_rejected", "", ""},
 		{"state file does not parse", testTrust(), put(goodSeed, "bundle/"+bundle.StateName, "x\n"), 1, "", "", ""},
-		{"state directory others can write", testTrust(), func(t *testing.T, p startParams) {
-			put(goodSeed)(t, p)
-			mustOK(t, os.Chmod(p.Root, 0o777))
-		}, 0, "-", "", ""},
 		{"trust set fails Check", bundle.TrustSet{k, k}, put(goodSeed), 0, "", "",
 			`level=ERROR msg="bundle does not load: trust set is not valid"`},
 		{"install key fault", testTrust(), put(goodSeed, "keys/install.pub", "x\n"), 0, "", "",
 			`level=ERROR msg="bundle does not load: install key is not valid"`},
+		{"refused store", testTrust(), func(t *testing.T, p startParams) {
+			put(goodSeed)(t, p)
+			db := filepath.Join(p.Root, p.StorePath)
+			mustOK(t, os.WriteFile(db, nil, 0o644))
+			mustOK(t, os.Chmod(db, 0o644))
+		}, 0, "-", "", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			br := startBundleRun(t, c.trust, cmp.Or(c.path, bundleFile), c.prep)
@@ -246,7 +252,7 @@ func TestTU08_StartLoadsBundle(t *testing.T) {
 				t.Errorf("keys/install.key: %v; loads %d", err, c.loads)
 			}
 			if c.kind == "-" {
-				return
+				return // the store is refused, so the test cannot read it
 			}
 			rows := br.rows(t)
 			if (c.kind == "") != (len(rows) == 0) || len(rows) > 1 || (len(rows) == 1 &&
