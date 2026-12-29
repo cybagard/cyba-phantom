@@ -110,8 +110,8 @@ func TestTU30_BaitMintBeaconAndCallbackTimesCarryS(t *testing.T) {
 	}
 }
 
-// A nil clock keeps the wall clock of the handler (the store did not open or
-// saw a stop marker, so it drops each event).
+// A nil clock keeps the wall clock of the handler. The store did not open or
+// saw a stop marker. It then drops each event.
 func TestTU30_BaitNilClockKeepsWallClock(t *testing.T) {
 	h := New(fixedSource{mixedBundle(t, 0x09, "f", "n")}, &fallbackFn{}, queueOf(t, 4))
 	h.SetClock(nil)

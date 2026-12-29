@@ -150,8 +150,8 @@ func TestTU30_ListenerEventsAndSessionRowsCarryS(t *testing.T) {
 }
 
 // T-U-30: decoyHandler gives the bait handler the event clock. The clock here
-// is 2 d before the host time. The bait handler answers with a bundle, so it
-// writes the request event, and the event ts is the clock time.
+// is 2 d before the host time. The bait handler answers with a bundle. It
+// writes the request event. The event ts is the clock time.
 func TestTU30_DecoyHandlerGivesBaitTheEventClock(t *testing.T) {
 	old := bundleTrust
 	t.Cleanup(func() { bundleTrust = old })
@@ -169,7 +169,7 @@ func TestTU30_DecoyHandlerGivesBaitTheEventClock(t *testing.T) {
 	https, plain, caAddr := openListeners(t)
 	cfg := serveCfg(t, https.Addr().String(), plain.Addr().String(), caAddr)
 	at := time.Now().Add(-48 * time.Hour).Truncate(time.Millisecond)
-	// The handler gets its own queue, so the store writer does not take the event.
+	// The handler gets its own queue. The store writer then takes no event.
 	bq, err := event.NewQueue(16, event.NewCounters())
 	mustOK(t, err)
 	h := decoyHandler(cfg, b, s, bq, nil, func() time.Time { return at })
@@ -240,9 +240,10 @@ func declName(d ast.Decl, at token.Pos) string {
 	return "?"
 }
 
-// T-U-30: each time.Now of internal/bait, internal/event, internal/listener and
-// cmd/phantom is in wallUses by file and function, and has a comment. The test finds the
-// "time" import of each file, also under an alias or as a dot import.
+// T-U-30: each time.Now of internal/bait, internal/event, internal/listener
+// and cmd/phantom is in wallUses by file and function, and has a comment. The
+// test finds the "time" import of each file, also under an alias or as a dot
+// import.
 func TestTU30TimeNowUsesAreTheListedWallUses(t *testing.T) {
 	found := map[[2]string]int{}
 	for _, dir := range []string{".", "../../internal/bait", "../../internal/event", "../../internal/listener"} {
