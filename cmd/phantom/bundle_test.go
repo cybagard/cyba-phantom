@@ -195,9 +195,12 @@ func (br *bundleRun) rows(tb testing.TB) []bundleRow {
 // start and a healthy bundle part. The load runs before the serve calls. Each
 // other row serves the decoys and ends only at the stop. Its start line has
 // " — bundle not healthy". A trust set that fails Check and an install key
-// fault make no load. A state directory with a group or other bit is refused
-// by the store lock before the start line (TestTU30_StartRefusesBadDir).
-// kind is the kind of the one bundle row: "" for no row. path is the
+// fault make no load. A database file with a group or other bit is a refused
+// store. The load does not run, and the test reads no row. The store lock
+// refuses a state directory with a group or other bit before the start line.
+// TestTU30_StartRefusesBadDir tests that case.
+// kind is the kind of the one bundle row: "" for no row, "-" for a refused
+// store (the test reads no row). path is the
 // bundle.path ("" is the default). errLine is the one bundle line of stderr
 // ("" is not checked).
 func TestTU08_StartLoadsBundle(t *testing.T) {
@@ -229,6 +232,12 @@ func TestTU08_StartLoadsBundle(t *testing.T) {
 			`level=ERROR msg="bundle does not load: trust set is not valid"`},
 		{"install key fault", testTrust(), put(goodSeed, "keys/install.pub", "x\n"), 0, "", "",
 			`level=ERROR msg="bundle does not load: install key is not valid"`},
+		{"refused store", testTrust(), func(t *testing.T, p startParams) {
+			put(goodSeed)(t, p)
+			db := filepath.Join(p.Root, p.StorePath)
+			mustOK(t, os.WriteFile(db, nil, 0o644))
+			mustOK(t, os.Chmod(db, 0o644))
+		}, 0, "-", "", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			br := startBundleRun(t, c.trust, cmp.Or(c.path, bundleFile), c.prep)
@@ -242,6 +251,9 @@ func TestTU08_StartLoadsBundle(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(br.p.Root, "keys", "install.key")); (c.loads == 0) != os.IsNotExist(err) {
 				t.Errorf("keys/install.key: %v; loads %d", err, c.loads)
+			}
+			if c.kind == "-" {
+				return // the store is refused, so the test cannot read it
 			}
 			rows := br.rows(t)
 			if (c.kind == "") != (len(rows) == 0) || len(rows) > 1 || (len(rows) == 1 &&

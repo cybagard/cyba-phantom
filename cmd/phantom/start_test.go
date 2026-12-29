@@ -1820,34 +1820,78 @@ func TestTU30_LockCall(t *testing.T) {
 	}
 }
 
-// T-U-30: when a lock call fails, each file that lockStore opened is closed.
-// The test fails the first or the second call, and looks at the descriptors.
+// dirLockFree opens the directory again and takes an exclusive flock on it.
+// A flock belongs to an open file description. So the call fails with
+// EWOULDBLOCK while a file of an earlier open of the directory stays open.
+func dirLockFree(t *testing.T, dir string) {
+	t.Helper()
+	d, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := syscall.Flock(int(d.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Errorf("the directory lock is not free after the error: %v", err)
+	}
+}
+
+// T-U-30: when lockStore fails, it closes each file that it opened. The test
+// looks at the directory lock after the error. The lock is free only when
+// lockStore closed the directory file. Two cases fail a lock call. One case
+// has a lock file that the rule refuses. One case has a directory with no
+// write bit, so the make of the lock file fails.
 func TestTU30_LockErrorClosesFiles(t *testing.T) {
-	root, _ := lockDir(t)
 	orig := flockFn
 	t.Cleanup(func() { flockFn = orig })
 	for _, failAt := range []int{1, 2} {
-		var fds []int
-		flockFn = func(fd, how int) error {
-			fds = append(fds, fd)
-			if len(fds) == failAt {
-				return syscall.EBADF
+		t.Run("lock call "+strconv.Itoa(failAt), func(t *testing.T) {
+			root, dir := lockDir(t)
+			calls := 0
+			flockFn = func(fd, how int) error {
+				if calls++; calls == failAt {
+					return syscall.EBADF
+				}
+				return orig(fd, how)
 			}
-			return orig(fd, how)
-		}
-		if l, err := lockStore(root); l != nil || !errors.Is(err, syscall.EBADF) {
-			t.Fatalf("fail at %d: lockStore = %v, %v", failAt, l, err)
-		}
-		if len(fds) != failAt {
-			t.Fatalf("fail at %d: %d lock calls", failAt, len(fds))
-		}
-		for _, fd := range fds {
-			var st syscall.Stat_t
-			if err := syscall.Fstat(fd, &st); !errors.Is(err, syscall.EBADF) {
-				t.Errorf("fail at %d: descriptor %d is open after the error", failAt, fd)
+			t.Cleanup(func() { flockFn = orig })
+			if l, err := lockStore(root); l != nil || !errors.Is(err, syscall.EBADF) {
+				t.Fatalf("lockStore = %v, %v; want %v", l, err, syscall.EBADF)
 			}
-		}
+			if calls != failAt {
+				t.Fatalf("%d lock calls, want %d", calls, failAt)
+			}
+			flockFn = orig
+			dirLockFree(t, dir)
+		})
 	}
+	t.Run("lock file mode 0644", func(t *testing.T) {
+		root, dir := lockDir(t)
+		name := filepath.Join(dir, lockName)
+		if err := os.WriteFile(name, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(name, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if l, err := lockStore(root); l != nil || err == nil || errors.Is(err, errSensorRuns) {
+			t.Fatalf("lockStore = %v, %v; want a refusal that is not %v", l, err, errSensorRuns)
+		}
+		dirLockFree(t, dir)
+	})
+	t.Run("directory mode 0500", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores the directory mode")
+		}
+		root, dir := lockDir(t)
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(dir, 0o700) })
+		if l, err := lockStore(root); l != nil || err == nil || errors.Is(err, errSensorRuns) {
+			t.Fatalf("lockStore = %v, %v; want a refusal that is not %v", l, err, errSensorRuns)
+		}
+		dirLockFree(t, dir)
+	})
 }
 
 // T-U-30: the state directory lock holds when someone deletes the lock file
@@ -1869,6 +1913,29 @@ func TestTU30_LockSurvivesNewLockFile(t *testing.T) {
 	}
 	if f, err := tryLock(t, root, func() { held.Close() }); f != nil || !errors.Is(err, errSensorRuns) {
 		t.Errorf("lock after a new lock file = %v, %v; want %v", f, err, errSensorRuns)
+	}
+}
+
+// T-U-30: a refused lock makes no lock file. A holder runs, and someone
+// deletes the lock file and makes no new one. Then lockStore gives the sensor
+// runs error, and the lock file is still absent. So lockStore takes the
+// directory lock before it makes the lock file.
+func TestTU30_RefusedLockMakesNoLockFile(t *testing.T) {
+	root, dir := lockDir(t)
+	held, err := lockStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	name := filepath.Join(dir, lockName)
+	if err := os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := tryLock(t, root, func() { held.Close() }); f != nil || !errors.Is(err, errSensorRuns) {
+		t.Errorf("lock beside a holder = %v, %v; want %v", f, err, errSensorRuns)
+	}
+	if _, err := os.Lstat(name); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("lock file after the refusal: %v; want %v", err, fs.ErrNotExist)
 	}
 }
 
@@ -1895,9 +1962,9 @@ func TestTU30_SensorSurvivesNewLockFile(t *testing.T) {
 	}
 }
 
-// T-U-30: a state directory with a group or other bit is refused. The error is
-// not the sensor runs error. No lock is taken. As root, a directory of another
-// owner gives the same. Only root can change an owner.
+// T-U-30: lockStore refuses a state directory with a group or other bit. The
+// error is not the sensor runs error. lockStore takes no lock. As root, a
+// directory of another owner gives the same. Only root can change an owner.
 func TestTU30_LockDirRefused(t *testing.T) {
 	check := func(t *testing.T, dir string) {
 		t.Helper()
