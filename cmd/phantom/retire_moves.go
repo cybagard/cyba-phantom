@@ -108,10 +108,10 @@ func typeOK(e retireEntry, fi fs.FileInfo) bool {
 
 // savePublicKey writes the public key text of the key to
 // retired/pending/keys/checkpoint.vkey before the key is removed. It writes
-// only when the key is a regular file and the target is absent. A file that an
-// earlier move put there stays as it is. The file keeps the name of the key,
-// so a resume after the removal can check the origin. A failure gives a fixed
-// line, and the key stays.
+// only when the key is a regular file, pub is present and the target is
+// absent. A file that an earlier move put there stays as it is. The text
+// names the origin of the key, so a resume after the removal can check the
+// origin. A failure gives a fixed line, and the key stays.
 func savePublicKey(root, pd *os.Root, e retireEntry, pub tlog.KeyPart) string {
 	fi, err := root.Lstat(e.src)
 	if err != nil || !typeOK(e, fi) || !pub.Present {

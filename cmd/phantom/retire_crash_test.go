@@ -31,7 +31,9 @@ const (
 // names. It stops the run at step stop, as a crash does. Stop 0 is no stop.
 // That step and each later step give Crash, so the run does nothing more.
 // Before each step, it checks the directories made since the last step.
-// Each one must be synced at once. Turn off ends the hook for the next run.
+// At most one can be new, and then the step must be a directory sync. It does
+// not check which directory the sync is for. The field off ends the hook for
+// the next run.
 type stepper struct {
 	t     *testing.T
 	f     *retireFx
