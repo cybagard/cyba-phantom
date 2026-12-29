@@ -484,7 +484,7 @@ func TestTU27EachStepRunsBeforeTheTokenEpoch(t *testing.T) {
 	for _, st := range []time.Time{time.Date(2025, 6, 1, 12, 0, 0, 0, time.UTC), time.UnixMilli(5 * rawDay)} {
 		t.Run(st.Format("2006-01-02"), func(t *testing.T) {
 			ago := func(d int) int64 { return st.UnixMilli() - int64(d)*rawDay }
-			r, _ := rollRig(t, runSteps(st, st, st, 7, 30, 90)...)
+			r, _ := rollRig(t, runSteps(st, 7, 30, 90)...)
 			addSessions(t, r.db, "ip", 0, 1, ago(8), 0, "192.0.2.1")
 			addSessions(t, r.db, "old", 0, 1, ago(100), 0, nil)
 			addEvents(t, r.db, "request", 1, ago(40), 0, nil, "v")
@@ -621,7 +621,7 @@ func TestTU27EventDeleteWithANegativeSumKeepsRowsAtTheGate(t *testing.T) {
 // T-U-11: the clock_jump delete runs after the event delete. One run deletes
 // the last event row of a range and the clock_jump row of that range.
 func TestTU11JumpExpireRunsAfterTheEventDeleteInOneRun(t *testing.T) {
-	r, _ := rollRig(t, runSteps(rollTDel, rollTDel, rollTDel, 7, 30, 90)...)
+	r, _ := rollRig(t, runSteps(rollTDel, 7, 30, 90)...)
 	addEvents(t, r.db, "callback", 1, rollCutoff(90)-rawDay, 0, nil, nil)
 	mustExec(t, r.db, "INSERT INTO clock_jump VALUES (1, 1, 1, 50, 49, 5, 5)")
 	runOK(t, r)

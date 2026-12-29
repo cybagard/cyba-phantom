@@ -861,40 +861,43 @@ func TestTS34MintStatementsUsePrimaryKey(t *testing.T) {
 }
 
 // T-U-11, T-S-34: the run of the writer takes the three steps, and each step
-// gets its own time. The delete and the mint step get tDel. The field clear
-// gets tPriv, 2 d later. Rows of 31 d by tDel are gone. A row of 29 d by tDel
-// is kept, and its fields are cleared, as tPriv makes it 31 d. The mint step
-// keeps the units up to unit(tDel) + 6. A unit after that goes.
+// gets the one time S. The delete and the mint step get S. The field clear
+// gets S too. Rows of 30.5 d are gone. A row of 29.5 d is kept with its
+// fields. A callback row of 30.5 d keeps its row and loses its fields. The
+// mint step keeps the units up to unit(S) + 6. A unit after that goes. Each
+// row is 12 h from its cutoff. So a step with S 24 h off gives another result.
 func TestTU11RunStepsRunsTheRawSteps(t *testing.T) {
-	r := newRig(t, 4000)
-	tDel, tPriv := rollTDel, rollTDel.Add(48*time.Hour)
-	cut := rollCutoff(30)
-	oldUnit, youngUnit := int64(token.Unit(time.UnixMilli(cut-3_600_000))), int64(token.Unit(time.UnixMilli(cut+rawDay)))
+	s := rollTDel
+	cut, half := rollCutoff(30), rawDay/2
+	// The two callback rows have a leaf in a real log, so the writer starts.
+	r := evidenceRig(t, []string{"callback", "callback"}, []int64{cut - half, cut + half})
+	mustExec(t, r.db, "UPDATE event SET body_prefix = x'62', detail = '{}'")
+	oldUnit, youngUnit := int64(token.Unit(time.UnixMilli(cut-half))), int64(token.Unit(time.UnixMilli(cut+half)))
 	for _, k := range []string{"refused", "beacon"} {
-		addFull(t, r.db, k, 1, cut-1, 0)
-		addFull(t, r.db, k, 1, cut+rawDay, 0)
+		addFull(t, r.db, k, 1, cut-half, 0)
+		addFull(t, r.db, k, 1, cut+half, 0)
 	}
 	addMintRow(t, r.db, 1, oldUnit, 1, 0)
 	addMintRow(t, r.db, 1, youngUnit, 2, 0)
-	nowUnit := int64(token.Unit(tDel))
+	nowUnit := int64(token.Unit(s))
 	addMintRow(t, r.db, 1, nowUnit+6, 3, 0)
 	addMintRow(t, r.db, 1, nowUnit+7, 4, 0)
 	// The trigger notes each row that an UPDATE changes. The delete runs before
-	// the clear, so the clear never writes the two old rows.
+	// the clear, so the clear never writes the two old rows of the raw kinds.
 	mustExec(t, r.db, "CREATE TABLE touched (id INTEGER)")
 	mustExec(t, r.db, "CREATE TRIGGER note AFTER UPDATE ON event BEGIN INSERT INTO touched VALUES (old.id); END")
-	if err := runWith(t, r, runSteps(tDel, tDel, tPriv, 7, 30, 90)); err != nil {
+	if err := runWith(t, r, runSteps(s, 7, 30, 90)); err != nil {
 		t.Fatal(err)
 	}
-	q := "SELECT group_concat(kind || ':' || (ts - " + strconv.FormatInt(cut, 10) + ") || ':' || (" + rawCleared + "), ' ') FROM (SELECT * FROM event ORDER BY kind)"
-	if got, want := rawText(t, r.db, q), fmt.Sprintf("beacon:%d:1 refused:%d:1", rawDay, rawDay); got != want {
+	q := "SELECT group_concat(kind || ':' || (ts - " + strconv.FormatInt(cut, 10) + ") || ':' || (" + rawCleared + "), ' ') FROM (SELECT * FROM event ORDER BY kind, ts)"
+	if got, want := rawText(t, r.db, q), fmt.Sprintf("beacon:%d:0 callback:%d:1 callback:%d:0 refused:%d:0", half, -half, half, half); got != want {
 		t.Fatalf("rows left %q, want %q", got, want)
 	}
 	if got, want := mintLeft(t, r.db), fmt.Sprintf("01/%d/2 01/%d/3", youngUnit, nowUnit+6); got != want {
 		t.Fatalf("mint rows left %q, want %q", got, want)
 	}
-	if n := count(t, r.db, "SELECT count(*) FROM touched"); n != 2 {
-		t.Fatalf("the clear wrote %d rows, want the 2 young rows", n)
+	if n := count(t, r.db, "SELECT count(*) FROM touched"); n != 1 {
+		t.Fatalf("the clear wrote %d rows, want the 1 old callback row", n)
 	}
 }
 

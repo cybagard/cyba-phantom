@@ -60,20 +60,20 @@ type rollupKey struct{ day, vhost, band, family string }
 // rollupCount is what one call adds to the row of a key.
 type rollupCount struct{ sessions, requests, callbacks int }
 
-// retentionCutoff returns the cutoff in unix ms: tDel minus days x 24 h. Days
-// must be in the range 1 to maxDays. Outside this range, or with a zero tDel,
+// retentionCutoff returns the cutoff in unix ms: S minus days x 24 h. Days
+// must be in the range 1 to maxDays. Outside this range, or with a zero S,
 // ok is false.
-func retentionCutoff(tDel time.Time, days, maxDays int) (cutoff int64, ok bool) {
-	if days < 1 || days > maxDays || tDel.IsZero() {
+func retentionCutoff(s time.Time, days, maxDays int) (cutoff int64, ok bool) {
+	if days < 1 || days > maxDays || s.IsZero() {
 		return 0, false
 	}
-	return tDel.Add(-time.Duration(days) * 24 * time.Hour).UnixMilli(), true
+	return s.Add(-time.Duration(days) * 24 * time.Hour).UnixMilli(), true
 }
 
 // rollupCutoff is retentionCutoff for the raw days. The configuration keeps
 // them in the range 1 to 30.
-func rollupCutoff(tDel time.Time, days int) (cutoff int64, ok bool) {
-	return retentionCutoff(tDel, days, 30)
+func rollupCutoff(s time.Time, days int) (cutoff int64, ok bool) {
+	return retentionCutoff(s, days, 30)
 }
 
 // rollupRefused is the step for bad parameters. It runs no statement. The error
@@ -128,7 +128,7 @@ func rollupFloor(ctx context.Context, tx *sql.Tx) (string, error) {
 }
 
 // newRollupStep returns the roll-up step for the request rows (SEC-39). It
-// takes the rows with ts before tDel minus `days` x 24 h. The step reads no
+// takes the rows with ts before S minus `days` x 24 h. The step reads no
 // clock. Each request row costs 3 changed rows. Thus each call takes at most
 // `limit`/3 rows, oldest first. It adds the rows and the new sessions of each
 // key to aggregate_day. Then it deletes the rows. All this is in the
@@ -155,10 +155,10 @@ func rollupFloor(ctx context.Context, tx *sql.Tx) (string, error) {
 // A row after year 9999 rolls up with no pair and no session. Its day is
 // never done.
 //
-// With days outside 1 to 30, or a zero tDel, the step runs no statement and
+// With days outside 1 to 30, or a zero S, the step runs no statement and
 // returns an error. The runner then stops the writer.
-func newRollupStep(tDel time.Time, days int) retentionStep {
-	cutoff, ok := rollupCutoff(tDel, days)
+func newRollupStep(s time.Time, days int) retentionStep {
+	cutoff, ok := rollupCutoff(s, days)
 	if !ok {
 		return rollupRefused
 	}
@@ -289,10 +289,10 @@ func scanOne(row *sql.Row, dst ...any) (ok bool, err error) {
 // day with data.
 //
 // The step returns less than `limit` only when no done day is left. With
-// days outside 1 to 30, or a zero tDel, it runs no statement and returns an
+// days outside 1 to 30, or a zero S, it runs no statement and returns an
 // error.
-func newRollupDayStep(tDel time.Time, days int) retentionStep {
-	cutoff, ok := rollupCutoff(tDel, days)
+func newRollupDayStep(s time.Time, days int) retentionStep {
+	cutoff, ok := rollupCutoff(s, days)
 	if !ok {
 		return rollupRefused
 	}

@@ -110,7 +110,7 @@ func TestTU11CapTierTwoEvictsTheSessionOfAPendingDay(t *testing.T) {
 // counts the day of the request, so the test checks only the day of the
 // callback.
 func TestTU11CallbackBandSurvivesEventsEqualRaw(t *testing.T) {
-	r, _ := rollRig(t, runSteps(rollTDel, rollTDel, rollTDel, 7, 30, 30)...)
+	r, _ := rollRig(t, runSteps(rollTDel, 7, 30, 30)...)
 	r.w.clock = func() time.Time { return rollTDel }
 	r.writeOK(
 		sessEvent(t, event.KindRequest, "s1", "192.0.2.1", "", utc("2027-01-01T05:00:00Z")),
@@ -122,7 +122,7 @@ func TestTU11CallbackBandSurvivesEventsEqualRaw(t *testing.T) {
 		t.Fatalf("after run 1: %d session rows, day 2027-01-11 %q; want 1 and none", n, callbackDay(t, r.db))
 	}
 	next := rollTDel.Add(oneDay)
-	runAgain(t, r, runSteps(next, next, next, 7, 30, 30)...)
+	runAgain(t, r, runSteps(next, 7, 30, 30)...)
 	if got, want := callbackDay(t, r.db), "2027-01-11|agent-confirmed|f|0|0|1"; got != want {
 		t.Fatalf("after run 2: day 2027-01-11 %q, want %q", got, want)
 	}
