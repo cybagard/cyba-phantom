@@ -79,8 +79,8 @@ func newResetFx(t *testing.T, gap int64, mut func(*sensortime.State)) *resetFx {
 	return f
 }
 
-// startS runs a start on the same boot id d after the boot clock of the seams,
-// with a wall clock far back. It gives the new S.
+// startS runs a start on the same boot id. The boot clock is d after the
+// seams, and the wall clock is far back. It gives the new S.
 func (f *resetFx) startS(d time.Duration) int64 {
 	f.t.Helper()
 	root, err := os.OpenRoot(f.p.Root)
@@ -293,11 +293,11 @@ func TestTU30_ResetThenStart(t *testing.T) {
 	}
 }
 
-// T-U-30: on the same host boot, the gap is the wall clock minus the S that a
-// start takes now: the stored S plus the boot clock time since the stored
-// value. If that S is after the wall clock, the reset refuses and changes
-// nothing. Else the move and the jump size are the wall clock minus that S, and
-// a start after the reset is not below the S of a start with no reset.
+// T-U-30: on the same host boot, the gap is the wall clock minus the S of a
+// start now. That S is the stored S plus the boot clock time since then. If it
+// is after the wall clock, the reset refuses and changes nothing. Else the
+// move and the jump size are the gap. A start after the reset is not below
+// the S of a start with no reset.
 func TestTU30_ResetSameBoot(t *testing.T) {
 	f := newResetFx(t, 72*resetHour, nil)
 	f.boot = 10*time.Minute + 240*time.Hour
@@ -322,8 +322,8 @@ func TestTU30_ResetSameBoot(t *testing.T) {
 	}
 }
 
-// T-U-30: a boot id error alone and a boot clock error alone each refuse with
-// the source line and change nothing.
+// T-U-30: a boot id error alone, and a boot clock error alone, each refuse
+// with the source line and change nothing.
 func TestTU30_ResetSourceErrors(t *testing.T) {
 	boom := errors.New("source error")
 	for _, c := range [][2]error{{boom, nil}, {nil, boom}} {

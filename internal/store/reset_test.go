@@ -235,8 +235,8 @@ func TestTU30_ResetClockKill(t *testing.T) {
 }
 
 // dirNames gives the names of the files in dir. It leaves out -wal and -shm
-// files, which the store makes when it opens the database and may leave after a
-// kill. The caller checks the database content.
+// files. The store makes them at the open and a kill can leave them. The
+// caller checks the database content.
 func dirNames(t *testing.T, dir string) (names []string) {
 	t.Helper()
 	es, err := os.ReadDir(dir)
