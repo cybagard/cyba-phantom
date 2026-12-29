@@ -26,15 +26,19 @@ const (
 	resetLockErr   = "phantom: clock reset: the store lock cannot be taken"
 	resetSrcErr    = "phantom: clock reset: the boot clock or the boot id cannot be read"
 	resetNoJump    = "phantom: clock reset: no forward jump is recorded"
-	resetNotBehind = "phantom: clock reset: the stored time is not before the wall clock;" +
-		" nothing is changed"
+	resetNotBehind = "phantom: clock reset: the start time is not before the wall clock;" +
+		" the command changes nothing"
 	resetNeedHours = "phantom: clock reset: give --forward-hours N, the whole hours that" +
-		" the wall clock is ahead of the stored time"
+		" the wall clock is ahead of the start time"
 	resetBadHours = "phantom: clock reset: --forward-hours differs from the gap by more than 1 hour"
 )
 
-// maxResetHours is the largest N: 9223372036854 ms, the largest S, in hours.
-const maxResetHours = 2562047
+// maxResetS is the largest S in ms. maxResetHours is the largest N: that S in
+// hours.
+const (
+	maxResetS     = 9223372036854
+	maxResetHours = 2562047
+)
 
 // hourMS is one hour in ms. It is the bound of the flag.
 const hourMS = int64(time.Hour / time.Millisecond)
@@ -106,6 +110,9 @@ func clockReset(dir, cfgPath string, hours int64, env []string, stdout, stderr i
 	defer root.Close()
 	// The owner check comes before the lock and the open, so a refused user
 	// makes no file. An absent database must not reach Open, which makes one.
+	// A delete of the database after this check and before the open is not
+	// covered: the open then makes an empty database. Only the owner or root
+	// can do that delete.
 	exists, err := store.CheckOwner(root, rel, resetEUID())
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -175,9 +182,17 @@ func resetStep(v store.ClockView, hours int64, stdout, stderr io.Writer) (sensor
 		fmt.Fprintf(stdout, "phantom: clock reset: last forward jump: id %d, size %d ms, at %d ms,"+
 			" event rows %d, session rows %d\n", j.ID, j.Size, j.At, v.JumpEvents, v.JumpSessions)
 	}
-	gap := wall - st.S
-	fmt.Fprintf(stdout, "phantom: clock reset: stored time %d ms, wall clock %d ms,"+
-		" wall clock minus stored time %d ms (%d hours)\n", st.S, wall, gap, gap/hourMS)
+	// On the same host boot, a start takes the stored S plus the boot clock
+	// time since the stored value. The gap is the wall clock minus that start
+	// S. In each other case, a start takes the stored S or the wall clock.
+	sameBoot := st.BootID != "" && st.BootID == id && bc >= st.BootClock
+	base := st.S
+	if sameBoot {
+		base = min(max(st.S+(bc-st.BootClock).Milliseconds(), 0), maxResetS)
+	}
+	gap := wall - base
+	fmt.Fprintf(stdout, "phantom: clock reset: stored time %d ms, start time %d ms, wall clock %d ms,"+
+		" wall clock minus start time %d ms (%d hours)\n", st.S, base, wall, gap, gap/hourMS)
 	refuse := func(line string) (sensortime.State, int64, error) {
 		fmt.Fprintln(stderr, line)
 		return sensortime.State{}, 0, errRefused
@@ -196,7 +211,7 @@ func resetStep(v store.ClockView, hours int64, stdout, stderr io.Writer) (sensor
 	n.NextEvent, n.NextSession = floorEv, floorSes
 	// The next start on this boot takes the reset values and runs no reboot
 	// rule. So the reset applies the reboot rule here.
-	if st.BootID == "" || st.BootID != id || bc < st.BootClock {
+	if !sameBoot {
 		n.FirstEvent, n.FirstSession, n.CatchUp = floorEv, floorSes, 0
 	}
 	n.Jump = sensortime.Jump{

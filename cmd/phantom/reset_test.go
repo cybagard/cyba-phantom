@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -32,16 +33,18 @@ type resetFx struct {
 	cfg      string
 	boot     time.Duration
 	id       string
+	idErr    error // the errors of the boot id and of the boot clock
+	bcErr    error
 	out, err strings.Builder
 }
 
 // newResetFx makes a state directory with a store.lock. The database has 3
 // events, 2 sessions and a clock_jump row (id 7). The key has S = wall - gap,
 // boot resetBootA at 10 min and last jump id 3. mut changes the key. The seams
-// give the same boot at 12 min.
+// give the same boot at the same boot clock, so a start takes the stored S.
 func newResetFx(t *testing.T, gap int64, mut func(*sensortime.State)) *resetFx {
 	t.Helper()
-	f := &resetFx{t: t, p: testParams(t, "events.db"), cfg: writeFile(t, validBody(t)), boot: 12 * time.Minute, id: resetBootA}
+	f := &resetFx{t: t, p: testParams(t, "events.db"), cfg: writeFile(t, validBody(t)), boot: 10 * time.Minute, id: resetBootA}
 	st := sensortime.State{
 		S: resetWall.UnixMilli() - gap, BootID: resetBootA, BootClock: 10 * time.Minute,
 		FirstEvent: 1, FirstSession: 1, CatchUp: 500, NextEvent: 2, NextSession: 1,
@@ -69,11 +72,32 @@ func newResetFx(t *testing.T, gap int64, mut func(*sensortime.State)) *resetFx {
 	resetSource = func() sensortime.Source {
 		return sensortime.Source{
 			Wall:      func() time.Time { return resetWall },
-			BootClock: func() (time.Duration, error) { return f.boot, nil },
-			BootID:    func() (string, error) { return f.id, nil },
+			BootClock: func() (time.Duration, error) { return f.boot, f.bcErr },
+			BootID:    func() (string, error) { return f.id, f.idErr },
 		}
 	}
 	return f
+}
+
+// startS runs a start on the same boot id d after the boot clock of the seams,
+// with a wall clock far back. It gives the new S.
+func (f *resetFx) startS(d time.Duration) int64 {
+	f.t.Helper()
+	root, err := os.OpenRoot(f.p.Root)
+	mustOK(f.t, err)
+	defer root.Close()
+	q, err := event.NewQueue(8, event.NewCounters())
+	mustOK(f.t, err)
+	withState(f.t, f.p, "events.db", func(db *sql.DB) {
+		w := store.NewWriter(db, q, false, slog.New(slog.DiscardHandler), store.Recovery{State: root, Origin: f.p.Origin})
+		src := sensortime.Source{
+			Wall:      func() time.Time { return resetWall.Add(-240 * time.Hour) },
+			BootClock: func() (time.Duration, error) { return f.boot + d, nil },
+			BootID:    func() (string, error) { return resetBootA, nil },
+		}
+		mustOK(f.t, w.StartClock(src))
+	})
+	return f.key().S
 }
 
 // run runs "phantom clock reset" with the flag value n, or with no flag for -1.
@@ -91,8 +115,9 @@ func (f *resetFx) run(n int) int {
 // state gives the file listing and each row of the database, the key too.
 func (f *resetFx) state() (s string) {
 	f.t.Helper()
+	l := listing(f.t, f.p.Root) // before the open: a left -wal or -shm shows
 	withState(f.t, f.p, "events.db", func(db *sql.DB) { s = dumpRows(f.t, db) })
-	return listing(f.t, f.p.Root) + s
+	return l + s
 }
 
 // key gives the stored key.
@@ -126,37 +151,54 @@ func (f *resetFx) refused(code int, line string, before string) {
 }
 
 // T-U-30: a stored S after the wall refuses, with or without the flag. It
-// changes nothing.
+// changes nothing. Three days with no recorded jump and no clock_jump row is
+// one case. The command prints the jump line, or the line for no jump.
 func TestTU30_ResetStoredAfterWall(t *testing.T) {
 	for _, c := range []struct {
-		gap int64
-		n   int
-	}{{-72 * resetHour, -1}, {-72 * resetHour, 0}, {-72 * resetHour, 72}, {-resetHour / 2, 0}, {0, 0}} {
-		f := newResetFx(t, c.gap, nil)
+		gap    int64
+		n      int
+		noJump bool
+	}{
+		{-72 * resetHour, -1, false}, {-72 * resetHour, 0, false}, {-72 * resetHour, 72, false},
+		{-resetHour / 2, 0, false}, {0, 0, false}, {-72 * resetHour, 72, true},
+	} {
+		var mut func(*sensortime.State)
+		if c.noJump {
+			mut = func(s *sensortime.State) { s.Jump = sensortime.Jump{} }
+		}
+		f := newResetFx(t, c.gap, mut)
+		if c.noJump {
+			withState(t, f.p, "events.db", func(db *sql.DB) { mustExec(t, db, "DELETE FROM clock_jump") })
+		}
 		before := f.state()
-		f.refused(f.run(c.n), "phantom: clock reset: the stored time is not before the wall clock; nothing is changed", before)
+		f.refused(f.run(c.n), resetNotBehind, before)
+		if got := strings.Contains(f.out.String(), resetNoJump); got != c.noJump ||
+			strings.Contains(f.out.String(), "last forward jump: id 3,") == c.noJump {
+			t.Errorf("gap %d, no jump %v: stdout %q", c.gap, c.noJump, f.out.String())
+		}
 	}
 }
 
 // T-U-30: a reset moves S to the wall clock and changes no row time. The key
 // has the new jump, U = 0 and the new boot fields. The command prints the last
-// jump, the gap and the size of the move.
+// jump, the gap and the size of the move. A stored U above 0 is 0 after it.
 func TestTU30_ResetForward(t *testing.T) {
 	gap := 5*resetHour + resetHour/2
-	f := newResetFx(t, gap, nil)
+	f := newResetFx(t, gap, func(s *sensortime.State) { s.GraceSum = 1000 })
 	rows := f.tables()
 	wall := resetWall.UnixMilli()
 	if code := f.run(5); code != 0 || f.err.Len() != 0 {
 		t.Fatalf("exit %d, stderr %q", code, f.err.String())
 	}
 	want := "phantom: clock reset: last forward jump: id 3, size 50 ms, at 100 ms, event rows 2, session rows 2\n" +
-		fmt.Sprintf("phantom: clock reset: stored time %d ms, wall clock %d ms, wall clock minus stored time %d ms (5 hours)\n", wall-gap, wall, gap) +
+		fmt.Sprintf("phantom: clock reset: stored time %d ms, start time %d ms, wall clock %d ms,"+
+			" wall clock minus start time %d ms (5 hours)\n", wall-gap, wall-gap, wall, gap) +
 		fmt.Sprintf("phantom: clock reset: moved %d ms, kind reset\n", gap)
 	if f.out.String() != want {
 		t.Errorf("stdout %q, want %q", f.out.String(), want)
 	}
 	wantKey := sensortime.State{
-		S: wall, BootID: resetBootA, BootClock: 12 * time.Minute, FirstEvent: 1, FirstSession: 1, CatchUp: 500,
+		S: wall, BootID: resetBootA, BootClock: 10 * time.Minute, FirstEvent: 1, FirstSession: 1, CatchUp: 500,
 		NextEvent: 4, NextSession: 3,
 		Jump: sensortime.Jump{ID: 8, Size: gap, At: wall, FirstEvent: 4, FirstSession: 3},
 	}
@@ -169,21 +211,27 @@ func TestTU30_ResetForward(t *testing.T) {
 }
 
 // T-U-30: the boot fields of the new key follow the reboot rule of a start. A
-// stored floor above the rowids stays.
+// stored floors above the rowids stay. The new jump id is 1 more than the
+// larger of the stored id and the largest clock_jump id.
 func TestTU30_ResetBootFields(t *testing.T) {
+	floors := func(s *sensortime.State) { s.NextEvent, s.NextSession = 50, 40 }
 	for _, c := range []struct {
 		name         string
 		id           string
 		boot         time.Duration
 		mut          func(*sensortime.State)
 		first, floor int64 // FirstEvent and NextEvent of the new key
-		catchUp      int64
+		catchUp, ses int64 // CatchUp, and NextSession and Jump.FirstSession
+		jumpID       int64
 	}{
-		{"same boot", resetBootA, 12 * time.Minute, nil, 1, 4, 500},
-		{"other boot", resetBootB, 12 * time.Minute, nil, 4, 4, 0},
-		{"boot clock below", resetBootA, 9 * time.Minute, nil, 4, 4, 0},
-		{"no stored boot id", resetBootA, 12 * time.Minute, func(s *sensortime.State) { s.BootID = "" }, 4, 4, 0},
-		{"stored floor above the rows", resetBootB, 12 * time.Minute, func(s *sensortime.State) { s.NextEvent = 50 }, 50, 50, 0},
+		{"same boot", resetBootA, 12 * time.Minute, nil, 1, 4, 500, 3, 8},
+		{"equal boot clock", resetBootA, 10 * time.Minute, nil, 1, 4, 500, 3, 8},
+		{"other boot", resetBootB, 12 * time.Minute, nil, 4, 4, 0, 3, 8},
+		{"boot clock below", resetBootA, 9 * time.Minute, nil, 4, 4, 0, 3, 8},
+		{"no stored boot id", resetBootA, 12 * time.Minute, func(s *sensortime.State) { s.BootID = "" }, 4, 4, 0, 3, 8},
+		{"stored floors above the rows", resetBootB, 12 * time.Minute, floors, 50, 50, 0, 40, 8},
+		{"stored jump id above the rows", resetBootA, 12 * time.Minute,
+			func(s *sensortime.State) { s.Jump.ID = 20 }, 1, 4, 500, 3, 21},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newResetFx(t, 2*resetHour, c.mut)
@@ -194,6 +242,9 @@ func TestTU30_ResetBootFields(t *testing.T) {
 			st := f.key()
 			if st.FirstEvent != c.first || st.NextEvent != c.floor || st.CatchUp != c.catchUp || st.Jump.FirstEvent != c.floor {
 				t.Errorf("key %+v; want first %d, floor %d, catch-up %d", st, c.first, c.floor, c.catchUp)
+			}
+			if st.NextSession != c.ses || st.Jump.FirstSession != c.ses || st.Jump.ID != c.jumpID {
+				t.Errorf("key %+v; want session floor %d and jump id %d", st, c.ses, c.jumpID)
 			}
 			if st.BootID != c.id || st.BootClock != c.boot || st.GraceSum != 0 {
 				t.Errorf("key %+v; want the boot id and clock of the source and U = 0", st)
@@ -221,9 +272,9 @@ func TestTU30_ResetFlagBound(t *testing.T) {
 		case c.runs && code != 0:
 			t.Errorf("gap %d, N %d: exit %d, stderr %q; want a reset", c.gap, c.n, code, f.err.String())
 		case !c.runs:
-			line := "phantom: clock reset: --forward-hours differs from the gap by more than 1 hour"
+			line := resetBadHours
 			if c.n < 0 {
-				line = "phantom: clock reset: give --forward-hours N, the whole hours that the wall clock is ahead of the stored time"
+				line = resetNeedHours
 			}
 			f.refused(code, line, before)
 		}
@@ -237,23 +288,64 @@ func TestTU30_ResetThenStart(t *testing.T) {
 	if code := f.run(2); code != 0 {
 		t.Fatalf("exit %d, stderr %q", code, f.err.String())
 	}
-	root, err := os.OpenRoot(f.p.Root)
-	mustOK(t, err)
-	defer root.Close()
-	q, err := event.NewQueue(8, event.NewCounters())
-	mustOK(t, err)
-	withState(t, f.p, "events.db", func(db *sql.DB) {
-		w := store.NewWriter(db, q, false, slog.New(slog.DiscardHandler), store.Recovery{State: root, Origin: f.p.Origin})
-		src := sensortime.Source{
-			Wall:      func() time.Time { return resetWall.Add(-240 * time.Hour) },
-			BootClock: func() (time.Duration, error) { return f.boot + 90*time.Second, nil },
-			BootID:    func() (string, error) { return resetBootA, nil },
-		}
-		mustOK(t, w.StartClock(src))
-	})
-	if got, want := f.key().S, resetWall.UnixMilli()+90000; got != want {
+	if got, want := f.startS(90*time.Second), resetWall.UnixMilli()+90000; got != want {
 		t.Errorf("S after the start %d, want %d", got, want)
 	}
+}
+
+// T-U-30: on the same host boot, the gap is the wall clock minus the S that a
+// start takes now: the stored S plus the boot clock time since the stored
+// value. If that S is after the wall clock, the reset refuses and changes
+// nothing. Else the move and the jump size are the wall clock minus that S, and
+// a start after the reset is not below the S of a start with no reset.
+func TestTU30_ResetSameBoot(t *testing.T) {
+	f := newResetFx(t, 72*resetHour, nil)
+	f.boot = 10*time.Minute + 240*time.Hour
+	before := f.state()
+	f.refused(f.run(72), resetNotBehind, before)
+
+	f = newResetFx(t, 10*resetHour, nil)
+	f.boot = 10*time.Minute + 4*time.Hour
+	before = f.state()
+	f.refused(f.run(10), resetBadHours, before)
+	if code := f.run(6); code != 0 || f.err.Len() != 0 {
+		t.Fatalf("exit %d, stderr %q", code, f.err.String())
+	}
+	wall := resetWall.UnixMilli()
+	want := fmt.Sprintf("phantom: clock reset: moved %d ms, kind reset\n", 6*resetHour)
+	if j := f.key().Jump; j.Size != 6*resetHour || !strings.HasSuffix(f.out.String(), want) {
+		t.Errorf("jump %+v, stdout %q; want size and move %d", j, f.out.String(), 6*resetHour)
+	}
+	noReset := wall - 10*resetHour + 4*resetHour + 90000
+	if got := f.startS(90 * time.Second); got != wall+90000 || got < noReset {
+		t.Errorf("S after the start %d, want %d, and not below %d", got, wall+90000, noReset)
+	}
+}
+
+// T-U-30: a boot id error alone and a boot clock error alone each refuse with
+// the source line and change nothing.
+func TestTU30_ResetSourceErrors(t *testing.T) {
+	boom := errors.New("source error")
+	for _, c := range [][2]error{{boom, nil}, {nil, boom}} {
+		f := newResetFx(t, 2*resetHour, nil)
+		f.idErr, f.bcErr = c[0], c[1]
+		before := f.state()
+		f.refused(f.run(2), resetSrcErr, before)
+	}
+}
+
+// T-U-30: a failed FULL pragma gives exit 1 and changes nothing.
+func TestTU30_ResetFullPragmaFails(t *testing.T) {
+	f := newResetFx(t, 2*resetHour, nil)
+	old := store.SetResetPragmaHook(func(stmt string) error {
+		if stmt == "PRAGMA synchronous=FULL" {
+			return errors.New("refused")
+		}
+		return nil
+	})
+	t.Cleanup(func() { store.SetResetPragmaHook(old) })
+	before := f.state()
+	f.refused(f.run(2), "store: writer database write failed", before)
 }
 
 // T-U-30: a sensor that holds the store lock refuses the reset.
@@ -343,7 +435,7 @@ func TestTU30_ResetUsage(t *testing.T) {
 			t.Errorf("%q: exit %d, stdout %q, stderr %q; want exit 2 and the usage line", args, code, so.String(), se.String())
 		}
 	}
-	for s, want := range map[string]int64{"0": 0, "0007": 7, "2562047": 2562047} {
+	for s, want := range map[string]int64{"0": 0, "9": 9, "19": 19, "0007": 7, "2562047": 2562047} {
 		if n, ok := parseHours(s); !ok || n != want {
 			t.Errorf("parseHours(%q) = %d, %v", s, n, ok)
 		}

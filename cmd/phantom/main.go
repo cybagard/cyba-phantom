@@ -40,9 +40,9 @@ func main() {
 // "key retire <config-path>" also gives code 2. So does a first argument
 // "clock" with any form other than "clock reset [--forward-hours N]
 // <config-path>". An N that is not 1 to 7 decimal digits, or is above 2562047,
-// also gives code 2. An unrecovered panic or a
-// fatal runtime error also ends the process with code 2. The decoy HTTP
-// servers recover a panic in a TLS handshake or a request.
+// also gives code 2. An unrecovered panic or a fatal runtime error also ends
+// the process with code 2. The decoy HTTP servers recover a panic in a TLS
+// handshake or a request.
 //
 // Exit code 1 means one of these causes:
 //   - The config file does not load, or a file that it names is not valid.
@@ -63,7 +63,7 @@ func main() {
 // Exit code 0 means one of these causes:
 //   - With --check, the config is valid.
 //   - With key retire, all checks pass and the command prints the result.
-//   - With clock reset, the reset is committed and the command prints its size.
+//   - With clock reset, the command commits the reset and prints its size.
 //   - In serve mode, the close ends in its time bound, and no serve call
 //     ends with an error.
 //

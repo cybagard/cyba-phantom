@@ -17,12 +17,21 @@ const (
 )
 
 // beforeResetPragma runs before each PRAGMA of ResetClock. An error from it is
-// the error of that statement. beforeResetCommit runs after the key write and
-// before the COMMIT. A test sets them. They are nil in production.
+// the error of that statement. beforeResetBegin runs before the BEGIN.
+// beforeResetCommit runs after the key write and before the COMMIT. It gets the
+// transaction. A test sets them. They are nil in production.
 var (
 	beforeResetPragma func(stmt string) error
-	beforeResetCommit func()
+	beforeResetBegin  func()
+	beforeResetCommit func(tx *sql.Tx)
 )
+
+// SetResetPragmaHook sets the function that runs before each PRAGMA of
+// ResetClock, and returns the old one. Only tests call it.
+func SetResetPragmaHook(f func(stmt string) error) (old func(stmt string) error) {
+	old, beforeResetPragma = beforeResetPragma, f
+	return old
+}
 
 // CheckOwner runs the checks of Open that need no file and make none. The user
 // euid must own the state directory. Each directory of rel below it must pass
@@ -108,12 +117,13 @@ func readView(ctx context.Context, tx *sql.Tx) (v ClockView, err error) {
 
 // ResetClock writes a new sensor time key in one transaction, for the offline
 // reset. The caller holds the store lock. It sets synchronous=FULL on the
-// connection before BEGIN, and NORMAL after it. The pool takes the write lock
-// at BEGIN, so the read and the write see the same rows. It calls step with the
-// view and writes the state that step returns. An error of step is returned as
-// it is. A state with a jump id of lastJumpID or more, or that does not encode,
-// is refused. The write changes the meta key only. A COMMIT that worked and a
-// failed NORMAL pragma give an error, and the database keeps the key.
+// connection before BEGIN, and NORMAL after the COMMIT or the rollback. The
+// pool takes the write lock at BEGIN, so the read and the write see the same
+// rows. It calls step with the view and writes the state that step returns. An
+// error of step is returned as it is. A state with a jump id of lastJumpID or
+// more, or that does not encode, is refused. The write changes the meta key
+// only. A COMMIT that worked and a failed NORMAL pragma give an error, and the
+// database keeps the key.
 func ResetClock(ctx context.Context, db *sql.DB, step func(ClockView) (sensortime.State, error)) (err error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -128,6 +138,9 @@ func ResetClock(ctx context.Context, db *sql.DB, step func(ClockView) (sensortim
 			err = dbFail(e)
 		}
 	}()
+	if beforeResetBegin != nil {
+		beforeResetBegin()
+	}
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return dbFail(err)
@@ -149,7 +162,7 @@ func ResetClock(ctx context.Context, db *sql.DB, step func(ClockView) (sensortim
 		return dbFail(err)
 	}
 	if beforeResetCommit != nil {
-		beforeResetCommit()
+		beforeResetCommit(tx)
 	}
 	if err := tx.Commit(); err != nil {
 		return dbFail(err)

@@ -78,7 +78,7 @@ func TestTU30_ResetClockPragmas(t *testing.T) {
 				}
 				return nil
 			})
-			setHook(t, &beforeResetCommit, func() { seq = append(seq, "COMMIT") })
+			setHook(t, &beforeResetCommit, func(*sql.Tx) { seq = append(seq, "COMMIT") })
 			err := ResetClock(context.Background(), r.db, moved)
 			if (err != nil) != (c.fail != "") || !slices.Equal(seq, c.wantSeq) {
 				t.Fatalf("error %v, statements %q; want %q", err, seq, c.wantSeq)
@@ -131,12 +131,15 @@ func TestTU30_ResetClockView(t *testing.T) {
 		"no key":       {"DELETE FROM meta WHERE key = 'sensor_time'", "store: sensor time has no stored value"},
 		"bad key":      {"UPDATE meta SET value = 'x' WHERE key = 'sensor_time'", storedText},
 		"max event id": {"INSERT INTO event (id, ts, kind) VALUES (" + maxRowid + ", 1, 'request')", storedText},
+		"max session rowid": {"INSERT INTO session (rowid, id, first_seen, last_seen, ip_hmac, band) VALUES (" +
+			maxRowid + ", 'z', 1, 1, 'h', 'human')", storedText},
 	} {
 		r := newRig(t, 8)
 		putKey(t, r.db, st)
 		mustExec(t, r.db, c.sql)
-		if err := ResetClock(context.Background(), r.db, moved); err == nil || err.Error() != c.want {
-			t.Fatalf("%s: error %v, want %q", name, err, c.want)
+		before := dbText(t, r.db)
+		if err := ResetClock(context.Background(), r.db, moved); err == nil || err.Error() != c.want || dbText(t, r.db) != before {
+			t.Fatalf("%s: error %v, want %q; database changed %v", name, err, c.want, dbText(t, r.db) != before)
 		}
 	}
 }
@@ -178,7 +181,17 @@ func TestTU30_ResetClockKillHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := mustOpen(t, root, "events.db")
-	beforeResetCommit = func() { syscall.Kill(os.Getpid(), syscall.SIGKILL) }
+	beforeResetCommit = func(tx *sql.Tx) {
+		// The transaction must hold the new key now. Else exit 3, not a kill.
+		var key string
+		if tx.QueryRow(readSensorTime).Scan(&key) != nil {
+			os.Exit(3)
+		}
+		if st, err := sensortime.Decode(key); err != nil || st.S != resetNewS {
+			os.Exit(3)
+		}
+		syscall.Kill(os.Getpid(), syscall.SIGKILL)
+	}
 	err = ResetClock(context.Background(), db, moved)
 	t.Fatalf("the helper process was not killed: %v", err)
 }
@@ -195,6 +208,7 @@ func TestTU30_ResetClockKill(t *testing.T) {
 	mustExec(t, db, insertEv)
 	before := dbText(t, db)
 	db.Close()
+	names := dirNames(t, state)
 	file := filepath.Join(state, "events.db")
 	old, err := os.ReadFile(file)
 	if err != nil {
@@ -207,6 +221,9 @@ func TestTU30_ResetClockKill(t *testing.T) {
 	if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 		t.Fatalf("helper error %v, output:\n%s", err, out)
 	}
+	if got := dirNames(t, state); !slices.Equal(got, names) {
+		t.Fatalf("files after the kill %q, want %q", got, names)
+	}
 	db = mustOpen(t, root, "events.db")
 	defer db.Close()
 	if got := dbText(t, db); got != before {
@@ -215,10 +232,35 @@ func TestTU30_ResetClockKill(t *testing.T) {
 	if now, _ := os.ReadFile(file); string(now) != string(old) {
 		t.Fatal("the database file changed")
 	}
-	es, _ := os.ReadDir(state)
+}
+
+// dirNames gives the names of the files in dir. It leaves out -wal and -shm
+// files, which the store makes when it opens the database and may leave after a
+// kill. The caller checks the database content.
+func dirNames(t *testing.T, dir string) (names []string) {
+	t.Helper()
+	es, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, e := range es {
-		if !slices.Contains([]string{"events.db", "events.db-wal", "events.db-shm"}, e.Name()) {
-			t.Fatalf("unexpected file %s", e.Name())
+		if n := e.Name(); !strings.HasSuffix(n, "-wal") && !strings.HasSuffix(n, "-shm") {
+			names = append(names, n)
 		}
+	}
+	return names
+}
+
+// T-U-30: a BEGIN that fails gives an error. The database does not change, and
+// the call does not hang. The hook cancels the context before the BEGIN.
+func TestTU30_ResetClockBeginFails(t *testing.T) {
+	r := newRig(t, 8)
+	putKey(t, r.db, keyAt(1, 1))
+	before := dbText(t, r.db)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	setHook(t, &beforeResetBegin, func() { cancel() })
+	if err := ResetClock(ctx, r.db, moved); err == nil || dbText(t, r.db) != before {
+		t.Fatalf("error %v; database changed %v", err, dbText(t, r.db) != before)
 	}
 }
