@@ -105,7 +105,7 @@ func recordRetire(root *os.Root, origin string, pub tlog.KeyPart, now time.Time,
 			return "", nil, retireOriginsLine
 		}
 	}
-	lines, line := moveEntries(root, pd, list)
+	lines, line := moveEntries(root, pd, list, pub)
 	if line != "" {
 		return "", nil, line
 	}
