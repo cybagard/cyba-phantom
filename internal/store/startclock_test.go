@@ -173,8 +173,9 @@ func TestTU24_DayKeyFollowsSNotTheWall(t *testing.T) {
 	if want := *r.w.dk.At(time.UnixMilli(wall0)).SessionID(ip, ""); first != want {
 		t.Fatalf("session id %q, want the id of the key of S %q", first, want)
 	}
-	// The wall clock steps over UTC dates: to 39 d, to 41 d, then to 3 d
-	// before S. Two steps go back and one goes forward. S stays on its date.
+	// The wall clock steps to 39 d and 41 d after S, then to 3 d before S.
+	// Each step crosses a UTC date. Two steps go back and one goes forward.
+	// S stays on its date.
 	for _, back := range []time.Duration{39 * day, 41 * day, -3 * day} {
 		r.w.clock = func() time.Time { return time.UnixMilli(wall0).Add(back) }
 		if got := id(); got != first {
