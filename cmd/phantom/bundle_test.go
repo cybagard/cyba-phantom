@@ -25,6 +25,7 @@ import (
 
 	"github.com/cybagard/cyba-phantom/internal/bundle"
 	"github.com/cybagard/cyba-phantom/internal/event"
+	"github.com/cybagard/cyba-phantom/internal/sensortime"
 	"github.com/cybagard/cyba-phantom/internal/store"
 )
 
@@ -335,6 +336,47 @@ func startBoth(tb testing.TB, arch []byte) (dir string, bp *bundlePart, stop fun
 	lg := slog.New(slog.NewTextHandler(io.Discard, nil))
 	s := start(p, q, realDeps, lg)
 	return dir, startBundle(p, s, q, lg), s.Stop
+}
+
+// T-U-30, T-C-06: the start gives the token ring S as the window clock. It
+// also gives the boot clock for the 25 h end. Both come before the start
+// load. S here is 2 d behind the wall clock. A token of S is fresh, so the
+// ring does not read the wall clock. The start load reads the boot clock.
+func TestTU30_StartBundleRingReadsSAndBootClock(t *testing.T) {
+	const ahead = 48 * time.Hour
+	oldTrust, oldBoot := bundleTrust, ringBootClock
+	t.Cleanup(func() { bundleTrust, ringBootClock = oldTrust, oldBoot })
+	bundleTrust = testTrust
+	var boots atomic.Int32
+	ringBootClock = func() (time.Duration, error) { boots.Add(1); return time.Hour, nil }
+	dir := t.TempDir()
+	mustOK(t, os.Chmod(dir, 0o700))
+	putBundle(t, dir, bundleFile, archiveOf(t, callbackFiles()...), seedKey(goodSeed))
+	p := startParams{Root: dir, StorePath: "events.db", TlogDir: "tlog", Origin: "test/origin", CacheDir: "certs",
+		BundlePath: bundleFile, Reserved: []string{"tlog", "certs", "bundle"}, Interval: time.Hour, MaxBytes: 1 << 30}
+	q, err := event.NewQueue(16, event.NewCounters())
+	mustOK(t, err)
+	lg := slog.New(slog.NewTextHandler(io.Discard, nil))
+	d := realDeps
+	d.startClock = func(w *store.Writer) error {
+		src := sensortime.DefaultSource()
+		src.Wall = func() time.Time { return time.Now().Add(-ahead) }
+		return w.StartClock(src)
+	}
+	s := start(p, q, d, lg)
+	defer s.Stop()
+	bp := startBundle(p, s, q, lg)
+	if bp.l == nil || bp.l.Current() == nil {
+		t.Fatal("the start load did not accept the bundle")
+	}
+	if boots.Load() == 0 {
+		t.Error("the start load did not read the boot clock of the ring")
+	}
+	tok, err := bp.l.Current().Tokens().Mint(0, s.EventClock()())
+	mustOK(t, err)
+	if got := bp.l.Ring().Verify(tok); !got.OK || got.Stale || got.Future {
+		t.Errorf("token of S: Verify = %+v, want fresh", got)
+	}
 }
 
 // TestTU08_HealthFollowsLoaderState checks that the bundle part is healthy

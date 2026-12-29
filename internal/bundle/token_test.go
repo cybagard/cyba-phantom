@@ -229,6 +229,13 @@ func TestTU01_BundleTrapIndex(t *testing.T) {
 	}
 }
 
+// bootFollows gives the ring of l a boot clock that moves with *now. The 25 h
+// end of the ring reads the boot clock, not the clock of the loader.
+func bootFollows(l *Loader, now *time.Time) {
+	base := *now
+	l.Ring().SetClocks(nil, func() (time.Duration, error) { return now.Sub(base), nil })
+}
+
 // ringCheck checks the position of the matching key set of a token in the
 // ring of the loader. want is -1 for no match.
 func ringCheck(t *testing.T, l *Loader, what string, tok [token.Size]byte, want int) {
@@ -247,6 +254,7 @@ func TestTU22_BundleRing(t *testing.T) {
 	l, two := e.seedLoader(nil), keyTwo(e)
 	now := testNow
 	l.now = func() time.Time { return now }
+	bootFollows(l, &now)
 	if l.Ring().Len() != 0 {
 		t.Fatal("a new loader has a ring that is not empty")
 	}
@@ -278,6 +286,7 @@ func TestTU22_BundleRingSameBundle(t *testing.T) {
 	first := testNow
 	now := first
 	l.now = func() time.Time { return now }
+	bootFollows(l, &now)
 	tA, _ := e.loadTokens(l, two, 2, plainEnt(seedA), "a").Tokens().Mint(0, now)
 	b := e.loadTokens(l, two, 3, plainEnt(seedB), "b")
 	tB, _ := b.Tokens().Mint(0, now)

@@ -125,8 +125,8 @@ func TestTS32_CheckOneLoad(t *testing.T) {
 	if next.decrypts.Load() != 0 {
 		t.Errorf("new key set decrypted %d times in the call", next.decrypts.Load())
 	}
-	if calls != 2 { // one in Check, one in the Swap of the test hook
-		t.Errorf("clock read %d times, want 2", calls)
+	if calls != 1 { // Check reads the window clock one time; Swap reads none
+		t.Errorf("clock read %d times, want 1", calls)
 	}
 }
 

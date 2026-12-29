@@ -15,6 +15,7 @@ import (
 	bundlefetch "github.com/cybagard/cyba-phantom/internal/bundle/fetch"
 	"github.com/cybagard/cyba-phantom/internal/config"
 	"github.com/cybagard/cyba-phantom/internal/event"
+	"github.com/cybagard/cyba-phantom/internal/sensortime"
 )
 
 // releaseTrust returns the trust set of the release build. It holds public keys
@@ -26,6 +27,8 @@ func releaseTrust() bundle.TrustSet { return bundle.TrustSet{} }
 var (
 	bundleTrust = releaseTrust
 	newLoader   = bundle.NewLoader
+	// ringBootClock is the boot clock of the token ring. A test replaces it.
+	ringBootClock = sensortime.DefaultSource().BootClock
 	// newFetchClient makes the client of the fetcher. A test replaces it to
 	// see the logger that newFetcher gives.
 	newFetchClient = bundlefetch.New
@@ -121,6 +124,10 @@ func startBundle(p startParams, s *storePart, q *event.Queue, lg *slog.Logger) *
 	}
 	l := newLoader(s.root, p.BundlePath, trust, install)
 	l.SetEvents(q, lg)
+	// The token window reads S, and the 25 h end of the replaced key set
+	// reads the boot clock. With no S, the window keeps the loader clock.
+	// The first Swap is in the start load, so this comes before it.
+	l.Ring().SetClocks(s.EventClock(), ringBootClock)
 	_, _ = l.Load(true) // the loader reports the result; Healthy shows it
 	return &bundlePart{l: l, lg: lg}
 }

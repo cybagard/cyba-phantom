@@ -1,6 +1,7 @@
 package bait
 
 import (
+	"database/sql"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -23,9 +24,10 @@ func clockFiles(t *testing.T) map[string]string {
 }
 
 // T-U-30, T-U-18: the test uses the real bait handler and a real store
-// writer. The handler wall clock is 2 d after S. The mint row, its unit,
-// the three event kinds and token.first_cb_at carry S. None carries the
-// wall time. The handler reads the clock one time for each request.
+// writer. S is 2 d behind the wall clock. The mint row, its unit, the three
+// event kinds and token.first_cb_at carry S. None carries the wall time. The
+// handler reads the clock one time for each request. The ring reads S too, so
+// the callback detail has no stale key and no future key.
 func TestTU30_BaitMintBeaconAndCallbackTimesCarryS(t *testing.T) {
 	const ahead = 48 * time.Hour
 	rig := newStoreRig(t)
@@ -38,6 +40,7 @@ func TestTU30_BaitMintBeaconAndCallbackTimesCarryS(t *testing.T) {
 		t.Fatal("the writer has no event clock")
 	}
 	l := archiveLoader(t, "", clockFiles(t))
+	l.Ring().SetClocks(clk, nil)
 	_, err := l.Load(true)
 	mustOK(t, err)
 	h := NewWithDayKey(l, &fallbackFn{}, rig.q, rig.dk)
@@ -102,6 +105,13 @@ func TestTU30_BaitMintBeaconAndCallbackTimesCarryS(t *testing.T) {
 	mustOK(t, rig.db.QueryRow("SELECT ts FROM event WHERE kind = 'request' AND path = '/t'").Scan(&ts))
 	if ts != issued {
 		t.Errorf("request event ts %d, mint.issued_at %d: one request, one read of S", ts, issued)
+	}
+	var detail sql.NullString
+	mustOK(t, rig.db.QueryRow("SELECT detail FROM event WHERE kind = 'callback'").Scan(&detail))
+	for _, key := range []string{`"stale"`, `"future"`} {
+		if strings.Contains(detail.String, key) {
+			t.Errorf("callback detail %q has the key %s: the ring reads the wall clock", detail.String, key)
+		}
 	}
 	var cb int64
 	mustOK(t, rig.db.QueryRow("SELECT first_cb_at FROM token").Scan(&cb))

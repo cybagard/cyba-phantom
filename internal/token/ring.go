@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"sync/atomic"
 	"time"
+
+	"github.com/cybagard/cyba-phantom/internal/sensortime"
 )
 
 // replacedFor is how long the key set of a replaced bundle stays in the ring
@@ -26,14 +28,19 @@ const replacedFor = 25 * time.Hour
 // This keeps the rule: the ring holds the running bundle and the bundle that
 // it replaced, and nothing older.
 //
-// The clock is the wall clock, which the time unit of a token needs. The end
-// is 25 h of wall time after the Swap. Swap strips the monotonic reading of
-// the clock from the end. A step of the wall clock moves the end: forward
-// makes it earlier, and back makes it later.
+// The ring has two clocks. The window clock gives the time that the time unit
+// of a token needs: S in production (ADR-043). The boot clock gives the 25 h
+// end. It does not move with a step of S or of the wall clock. On Linux it
+// counts a host suspend. A step of S or of the wall clock moves no end.
+//
+// A boot clock error is one fixed rule. At a Swap, the replaced key set gets
+// no end, so it never counts. At a Verify, a Check or a Len, the replaced
+// key set does not count. Verify and Check never refuse a token for its age.
 type Ring struct{ *ringState }
 
 type ringState struct {
-	now     func() time.Time
+	window  func() time.Time
+	boot    func() (time.Duration, error)
 	cur     atomic.Pointer[snapshot]
 	futures atomic.Uint64
 }
@@ -41,29 +48,46 @@ type ringState struct {
 // snapshot is one value of the ring. A Swap makes a new one. A Verify or a
 // Check reads it with one atomic load.
 type snapshot struct {
-	sets  [2]*KeySet // the current key set, then the replaced one
-	until time.Time  // the replaced key set leaves the ring at this time
+	sets [2]*KeySet // the current key set, then the replaced one
+	// until is the boot clock time at which the replaced key set leaves the
+	// ring. It counts only when timed is true.
+	until time.Duration
+	timed bool
 }
 
-// NewRing makes an empty ring. now gives the time of Verify, of Check and of
-// Swap. A nil now is time.Now.
+// NewRing makes an empty ring. now is the window clock: it gives the time of
+// Verify and of Check. A nil now is time.Now. The boot clock is the boot
+// clock of the sensortime package. SetClocks changes both clocks.
 func NewRing(now func() time.Time) *Ring {
 	if now == nil {
 		now = time.Now
 	}
-	return &Ring{&ringState{now: now}}
+	return &Ring{&ringState{window: now, boot: sensortime.DefaultSource().BootClock}}
+}
+
+// SetClocks sets the window clock and the boot clock. A nil clock keeps the
+// one that the ring has. Production gives S as the window clock. It gives
+// nil where no S exists, so the window keeps the wall clock. Call SetClocks
+// before the first Swap and before any Verify or Check. A later call is not
+// safe, because the request goroutines read the clocks.
+func (r *Ring) SetClocks(window func() time.Time, boot func() (time.Duration, error)) {
+	if window != nil {
+		r.window = window
+	}
+	if boot != nil {
+		r.boot = boot
+	}
 }
 
 // Swap makes next the current key set. The old current key set becomes the
-// replaced one, for 25 h. One compare-and-swap of a pointer changes the ring.
-// Thus a Verify or a Check sees the ring before or after a Swap and nothing
-// between.
+// replaced one, for 25 h of boot clock. One compare-and-swap of a pointer
+// changes the ring. Thus a Verify or a Check sees the ring before or after a
+// Swap and nothing between.
 func (r *Ring) Swap(next *KeySet) {
-	// Round(0) strips the monotonic reading, so Before compares wall time.
-	until := r.now().Round(0).Add(replacedFor)
+	at, err := r.boot()
 	for {
 		old := r.cur.Load()
-		s := &snapshot{until: until}
+		s := &snapshot{until: at + replacedFor, timed: err == nil}
 		s.sets[0] = next
 		if old != nil {
 			s.sets[1] = old.sets[0]
@@ -77,7 +101,7 @@ func (r *Ring) Swap(next *KeySet) {
 // Len gives the number of key sets that Verify and Check use now: 0, 1 or 2.
 func (r *Ring) Len() int {
 	n := 0
-	for _, k := range r.active(r.cur.Load(), r.now()) {
+	for _, k := range r.active(r.cur.Load()) {
 		if k != nil && k.keySetState != nil {
 			n++
 		}
@@ -88,13 +112,18 @@ func (r *Ring) Len() int {
 // Futures gives the number of future tokens that Verify and Check have found.
 func (r *Ring) Futures() uint64 { return r.futures.Load() }
 
-// active gives the key sets of s that count at time now.
-func (r *Ring) active(s *snapshot, now time.Time) []*KeySet {
+// active gives the key sets of s that count now. It reads the boot clock one
+// time, and only if the ring has a replaced key set. The replaced key set
+// counts only before its end. It counts only if the Swap and this read both
+// gave a time.
+func (r *Ring) active(s *snapshot) []*KeySet {
 	if s == nil {
 		return nil
 	}
-	if now.Before(s.until) {
-		return s.sets[:]
+	if s.timed && s.sets[1] != nil {
+		if at, err := r.boot(); err == nil && at < s.until {
+			return s.sets[:]
+		}
 	}
 	return s.sets[:1]
 }
@@ -103,13 +132,13 @@ func (r *Ring) active(s *snapshot, now time.Time) []*KeySet {
 // of the function Verify: one decrypt for each key set, and no early return.
 // Result.Set is First for the current key set and Second for the replaced
 // one. For a match, Stale is true for an age of more than 25 h. Future is
-// true for a token more than 1 h ahead of the clock. A future token is also
-// stale, and the counter of Futures counts it. Verify never refuses a token
-// for its age. It does not allocate in steady state.
+// true for a token more than 1 h ahead of the window clock. A future token is
+// also stale, and the counter of Futures counts it. Verify never refuses a
+// token for its age. It does not allocate in steady state.
 func (r *Ring) Verify(tok [Size]byte) Result {
-	now := r.now()
+	now := r.window()
 	buf := scratch.Get().(*[2 * Size]byte)
-	res := r.verifyAt(buf, r.active(r.cur.Load(), now), now, tok, true)
+	res := r.verifyAt(buf, r.active(r.cur.Load()), now, tok, true)
 	clear(buf[:])
 	scratch.Put(buf)
 	return res
