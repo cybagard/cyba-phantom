@@ -370,17 +370,18 @@ func evidenceRig(t *testing.T, kinds []string, ts []int64) *rig {
 }
 
 // T-U-11: the run deletes the event, token and session rows of more than 45 d.
-// It keeps the rows of 44.5 d. The events days are not 90 and not the raw days.
-// Each step gets S. The old rows are 12 h past the cutoff and the young rows
-// are 12 h before it. So a step with S 24 h off gives another result.
+// It keeps the rows of 45 d less 1 min. The events days are not 90 and not
+// the raw days. Each step gets S. The old rows are 1 min before the cutoff and
+// the young rows are 1 min after it. So a step with S 30 min off or more gives
+// another result.
 func TestTU11RunStepsDeletesTheRowsOlderThanTheEventsDays(t *testing.T) {
-	s, cut, half := rollTDel, rollCutoff(45), rawDay/2
+	s, cut, near := rollTDel, rollCutoff(45), int64(time.Minute/time.Millisecond)
 	r := evidenceRig(t, []string{"callback", "score_change", "alert_sent", "callback"},
-		[]int64{cut - half, cut - 1, cut - 40*rawDay, cut + half})
+		[]int64{cut - near, cut - 1, cut - 40*rawDay, cut + near})
 	for _, name := range []string{"token", "session"} {
 		c := expireCaseNamed(name)
-		c.add(t, r.db, cut-half)
-		c.add(t, r.db, cut+half)
+		c.add(t, r.db, cut-near)
+		c.add(t, r.db, cut+near)
 	}
 	// The event delete runs before the field clear. So the clear writes only
 	// the row that stays.
@@ -390,9 +391,9 @@ func TestTU11RunStepsDeletesTheRowsOlderThanTheEventsDays(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range []struct{ name, q string }{
-		{"event", "SELECT count(*) FROM event WHERE ts = " + fmt.Sprint(cut+half)},
-		{"token", "SELECT count(*) FROM token WHERE first_cb_at = " + fmt.Sprint(cut+half)},
-		{"session", "SELECT count(*) FROM session WHERE last_seen = " + fmt.Sprint(cut+half)},
+		{"event", "SELECT count(*) FROM event WHERE ts = " + fmt.Sprint(cut+near)},
+		{"token", "SELECT count(*) FROM token WHERE first_cb_at = " + fmt.Sprint(cut+near)},
+		{"session", "SELECT count(*) FROM session WHERE last_seen = " + fmt.Sprint(cut+near)},
 	} {
 		want := map[string]int{"event": 1, "token": 1, "session": 4}[c.name]
 		if n, all := count(t, r.db, c.q), count(t, r.db, "SELECT count(*) FROM "+c.name); n != all || n != want {
@@ -421,7 +422,7 @@ func TestTU11RunStepsRollsUpBeforeTheEventDelete(t *testing.T) {
 		t.Fatalf("%d event rows left, %d requests counted; want 1 and 2", n, sum)
 	}
 	if got, want := metaValue(t, r.db, retentionLastKey), fmt.Sprint(rollTDel.UnixMilli()); got != want {
-		t.Fatalf("mark %s, want %s", got, want)
+		t.Fatalf("retention_last %s, want %s", got, want)
 	}
 }
 
@@ -515,11 +516,7 @@ func TestTI07RestartAfterTheEventDeleteLogsOrphanLeaves(t *testing.T) {
 	}
 }
 
-const (
-	boundRowStep = 3 * time.Hour // between the deadlines of two rows
-	boundRunStep = 6 * time.Hour // between two retention runs
-	boundDay     = 24 * time.Hour
-)
+const boundDay = 24 * time.Hour
 
 // boundSeq drives the sensor clock through one clock fault. It uses the fake
 // source of the store tests. The boot clock gives the time that the sensor
@@ -592,22 +589,24 @@ func (q *boundSeq) s() time.Time {
 	return time.UnixMilli(ms)
 }
 
-// The measure of the bound table (T-U-27). The sensor writes a row each hour
-// of true time while it runs. The time of the row is the S of that moment.
-// The steps get S at each run. The runs follow the schedule on S. A row has a
-// true write time w. A step has its days d. The true time c is the time of the
-// run that handles the row. Then:
+// The measure of the clock fault sequences (T-U-27). The sensor writes one
+// row for each hour of true time while it runs. The row has the S of that
+// moment as its time. Each run gets S and follows the schedule on S. Let w be
+// the true write time of a row and d the days of a step. Let c be the true
+// time of the run that handles the row. Then:
 //
-//	late  = (c - w - d) - E, where E is the downtime, host suspend and VM
-//	        pause in the time from w + d to c
+//	late  = (c - w - d) - E, where E is the downtime and the pause time
+//	        in the span from w + d to c
 //	early = d - (c - w)
 //
-// A row that a step has not handled at the end counts for late, with the end
-// time as c. It has no early value.
+// Late is the wait after the deadline. Early is the time before the deadline.
+// A row that no run has handled counts for late, with the end as c. It has no
+// early value.
 
-// boundSteps are the steps with a bound: the days of each. Raw fields clear at
-// 30 d, evidence goes at 45 d and the address clears at 7 d. The three values
-// are the arguments of the run.
+// boundSteps are the steps that the sequences measure, with their days. Raw
+// fields clear at 30 d and the address clears at 7 d. Evidence goes at 45 d,
+// not 90: with 90, no evidence row reaches its deadline in the 70 d tail. For
+// any events days above the raw days, eventTime gives the same time.
 var boundSteps = []struct {
 	name string
 	days int
@@ -631,7 +630,7 @@ type boundRun struct {
 	r       *rig
 	q       *boundSeq
 	rows    []boundRow
-	fresh   int        // rows that are not yet in the tables
+	fresh   int        // index of the first row that is not yet in the tables
 	down    [][2]int64 // true time of the downtime and the pauses, in ms
 	lastDay string
 	lastRun time.Duration
@@ -783,34 +782,68 @@ func (b *boundRun) reboot(d time.Duration) {
 	b.boot(startBound(b.t, from+d.Milliseconds(), 0, &st))
 }
 
+// restart makes a process restart on the same host boot. The new clock starts
+// from the snapshot of the old one. The boot clock and the wall clock go on.
+// The schedule, the rows and the clock_jump bounds of the host boot stay.
+func (b *boundRun) restart() {
+	b.flush()
+	st, err := b.q.c.Snapshot()
+	check(b.t, err)
+	q := &boundSeq{t: b.t, f: b.q.f, base: b.q.base, lost: b.q.lost, after: b.check}
+	q.c, _, err = sensortime.Start(q.f.source(), sensortime.StartInput{Stored: &st, NextEvent: 1, NextSession: 1})
+	check(b.t, err)
+	b.q = q
+}
+
 // days returns f days.
 func days(f float64) time.Duration { return time.Duration(f * float64(boundDay)) }
 
-// skip is a cell that the bound table does not give.
-const skip = time.Duration(-1)
+// cellRange is the range [lo, hi) of a measured value. A cell with hi = 0 has
+// no value to check.
+type cellRange struct{ lo, hi time.Duration }
 
-// cell returns a cell of f days. The table gives f with one decimal, so the
-// cell holds up to 0.05 d (72 min) more.
-func cell(f float64) time.Duration { return days(f) + 72*time.Minute }
+// skip is a cell with no value to check.
+var skip = cellRange{}
 
-// T-U-27: the late and early values of rows of the bound table. The steps get
-// S, and the runs follow the schedule. The cells are in the order raw fields,
-// evidence, addresses. With no fault, the late values are the wait for the
-// nightly run.
-func TestTU27BoundTable(t *testing.T) {
-	nightly := [3]time.Duration{23*time.Hour + 15*time.Minute, 22*time.Hour + 15*time.Minute, 23*time.Hour + 15*time.Minute}
-	same := func(d time.Duration) [3]time.Duration { return [3]time.Duration{d, d, d} }
+// exactly is the cell of a value in hours and minutes. The value must match.
+func exactly(d time.Duration) cellRange { return cellRange{d, d + 1} }
+
+// aboutDays is the cell of a value of f days with one decimal. The measure
+// can differ from f by less than 0.05 d (72 min) on each side.
+func aboutDays(f float64) cellRange {
+	return cellRange{days(f) - 72*time.Minute, days(f) + 72*time.Minute}
+}
+
+// holds reports whether v is in the cell. A cell with no value holds for any v.
+func (c cellRange) holds(v time.Duration) bool { return c.hi == 0 || (v >= c.lo && v < c.hi) }
+
+// T-U-27: the late and early values of the clock fault sequences. ADR-043
+// gives the values. The steps get S, and the runs follow the schedule. The
+// cells are in the order raw fields, evidence, addresses. With no fault, a
+// row waits for the next nightly run after its deadline. Each cell must hold
+// on both sides: a measure that returns 0 fails.
+func TestTU27ClockFaultBounds(t *testing.T) {
+	nightly := [3]cellRange{
+		exactly(23*time.Hour + 15*time.Minute), exactly(22*time.Hour + 15*time.Minute), exactly(23*time.Hour + 15*time.Minute)}
+	same := func(d time.Duration) [3]cellRange { return [3]cellRange{exactly(d), exactly(d), exactly(d)} }
 	// A sequence starts at boot clock 0 with the wall clock right. It ends 70 d
 	// after its last fault.
 	fresh := func(t *testing.T) *boundRun { return newBoundRun(t, startBound(t, wall0, wall0, nil)) }
 	for _, c := range []struct {
 		name        string
 		run         func(b *boundRun)
-		late, early [3]time.Duration
+		late, early [3]cellRange
 	}{
 		{"wall step forward of 40 d that stays", func(b *boundRun) {
 			b.hold(420 * time.Minute)
 			b.q.wallOff(40 * boundDay)
+			b.hold(70 * boundDay)
+		}, nightly, same(23*time.Hour + 45*time.Minute)},
+		{"wall step forward of 40 d, then a restart on the same host boot", func(b *boundRun) {
+			b.hold(420 * time.Minute)
+			b.q.wallOff(40 * boundDay)
+			b.hold(10 * time.Minute)
+			b.restart()
 			b.hold(70 * boundDay)
 		}, nightly, same(23*time.Hour + 45*time.Minute)},
 		{"wall step back of 40 d", func(b *boundRun) {
@@ -822,11 +855,12 @@ func TestTU27BoundTable(t *testing.T) {
 			b.hold(days(40.4))
 			b.pause(20 * boundDay)
 			b.hold(70 * boundDay)
-		}, [3]time.Duration{cell(20), skip, cell(6.7)}, same(9*time.Hour + 45*time.Minute)},
+		}, [3]cellRange{aboutDays(20), skip, aboutDays(6.7)}, same(9*time.Hour + 45*time.Minute)},
 		{"no clock, sync before 6 h", func(b *boundRun) {
 			b.hold(45 * boundDay)
 			b.reboot(48 * time.Hour)
-			b.hold(59 * time.Minute)
+			// The rows of these 5 h carry the S that lags the true time.
+			b.hold(5 * time.Hour)
 			b.q.wallOff(0)
 			b.hold(70 * boundDay)
 		}, nightly, same(0)},
@@ -836,18 +870,18 @@ func TestTU27BoundTable(t *testing.T) {
 			b.hold(7 * time.Hour)
 			b.q.wallOff(0)
 			b.hold(70 * boundDay)
-		}, [3]time.Duration{cell(29.1), cell(29.9), skip}, same(23*time.Hour + 45*time.Minute)},
+		}, [3]cellRange{aboutDays(29.1), aboutDays(29.9), skip}, same(23*time.Hour + 45*time.Minute)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			b := fresh(t)
 			c.run(b)
 			res := b.result()
 			for i, bs := range boundSteps {
-				if c.late[i] != skip && res.late[i] > c.late[i] {
-					t.Errorf("%s: late %v, want at most %v", bs.name, res.late[i], c.late[i])
+				if !c.late[i].holds(res.late[i]) {
+					t.Errorf("%s: late %v, want [%v, %v)", bs.name, res.late[i], c.late[i].lo, c.late[i].hi)
 				}
-				if c.early[i] != skip && res.early[i] > c.early[i] {
-					t.Errorf("%s: early %v, want at most %v", bs.name, res.early[i], c.early[i])
+				if !c.early[i].holds(res.early[i]) {
+					t.Errorf("%s: early %v, want [%v, %v)", bs.name, res.early[i], c.early[i].lo, c.early[i].hi)
 				}
 			}
 		})

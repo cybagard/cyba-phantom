@@ -554,15 +554,15 @@ func eventTime(s time.Time, raw, events int) time.Time {
 // day. The event step keeps each row with a stored ts at or after that day.
 // These three deletes come before the field clear. The reason is the same as
 // for the raw delete.
-// The clear does not write rows that the event delete removes. Every step
-// takes its cutoff from the same S.
+// The clear does not write rows that the event delete removes.
 // The clock_jump delete comes after the event and session deletes, so it sees
 // their result. The mark step is last, so a run that ends early writes no
 // retention_last.
 //
-// The time of the run is `s`. The mark step and all cutoffs take it. This form
-// is for tests that need no clock_jump bound. The mint step also reads it as
-// its stored default. See runStepsKnown.
+// The time of the run is `s`. Each cutoff comes from it. The event step takes
+// eventTime(s, ...), which can be earlier. The clock_jump step takes no time.
+// The mark step takes `s`. The mint step reads `stored`, which is `s` here.
+// This form is for tests that need no clock_jump bound. See runStepsKnown.
 func runSteps(s time.Time, ip, raw, events int) []retentionStep {
 	return runStepsKnown(s, ip, raw, events, nil, func() (time.Time, error) { return s, nil })
 }
@@ -571,7 +571,8 @@ func runSteps(s time.Time, ip, raw, events int) []retentionStep {
 // of the stored time. The mark step takes `s`, the S at the start of the run.
 // The clock_jump delete reads *known when it runs: the largest clock_jump id at
 // StartClock (see newJumpExpireStep). A nil known gives no protected row. The
-// mint step calls `stored` at each call (see newMintStep).
+// mint step calls `stored` at each call (see newMintStep). In production,
+// `stored` gives the stored time of the writer.
 func runStepsKnown(s time.Time, ip, raw, events int, known *int64, stored func() (time.Time, error)) []retentionStep {
 	return []retentionStep{
 		newRollupStep(s, raw),
