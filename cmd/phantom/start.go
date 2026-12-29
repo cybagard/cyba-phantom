@@ -49,31 +49,37 @@ var lockRule = safefile.Rule{
 	OneLink: true,
 }
 
-// lockStore takes the lock of the state directory. It makes the lock file if
-// it is absent. An existing file is not an error. The file must pass lockRule.
-// Then lockStore takes an exclusive flock and does not wait. If another open
-// file description holds the lock, the error is errSensorRuns. A file that
-// fails the rule gives another error. The caller keeps the file open for as
-// long as the lock must hold. The kernel drops the lock when the file closes
-// or when the process ends. A signal can interrupt the call, so lockStore
-// repeats on EINTR. On each error, lockStore closes the file.
-func lockStore(root *os.Root) (*os.File, error) {
-	// The file has no content, so it needs no sync.
-	c, err := root.OpenFile(lockName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	switch {
-	case err == nil:
-		c.Close()
-	case !errors.Is(err, fs.ErrExist):
-		return nil, err
+// stateDirRule is the rule of the state directory for the lock. The user of
+// the run owns it, and it has no group or other permission bit.
+var stateDirRule = safefile.Rule{
+	Type:   safefile.Dir,
+	Owner:  safefile.OwnerSelf,
+	Forbid: 0o077,
+}
+
+// storeLock holds the two files of the store lock: the state directory and
+// the lock file. The directory lock stays when someone deletes the lock file
+// and makes a new one.
+type storeLock struct {
+	file, dir *os.File
+}
+
+// Close releases the lock. It closes the lock file first and the directory
+// last. It gives the first error.
+func (l *storeLock) Close() error {
+	err := l.file.Close()
+	if derr := l.dir.Close(); err == nil {
+		err = derr
 	}
-	f, _, err := safefile.Open(root, lockName, lockRule)
-	if err != nil {
-		return nil, err
-	}
+	return err
+}
+
+// flockNB takes an exclusive flock on f and does not wait. A signal can
+// interrupt the call, so it repeats on EINTR. A held lock gives errSensorRuns.
+func flockNB(f *os.File) error {
 	rc, err := f.SyscallConn()
 	if err != nil {
-		f.Close()
-		return nil, err
+		return err
 	}
 	var ferr error
 	if err := rc.Control(func(fd uintptr) {
@@ -84,17 +90,54 @@ func lockStore(root *os.Root) (*os.File, error) {
 			}
 		}
 	}); err != nil {
-		f.Close()
+		return err
+	}
+	if errors.Is(ferr, syscall.EWOULDBLOCK) {
+		return errSensorRuns
+	}
+	return ferr
+}
+
+// lockStore takes the lock of the state directory. It opens the directory
+// and checks the open file against stateDirRule. Then it takes an exclusive
+// flock on the directory and does not wait. Then it makes the lock file if it
+// is absent. An existing file is not an error. The file must pass lockRule.
+// Then lockStore takes an exclusive flock on the file. If another open file
+// description holds one of the locks, the error is errSensorRuns. A directory
+// or a file that fails its rule gives another error. A directory that fails
+// gets no lock. The directory lock holds also when someone deletes the lock
+// file and makes it again. The caller keeps both files open for as long as
+// the lock must hold. The kernel drops the locks when the files close or when
+// the process ends. On each error, lockStore closes the files that it opened.
+func lockStore(root *os.Root) (*storeLock, error) {
+	d, _, err := safefile.Open(root, ".", stateDirRule)
+	if err != nil {
 		return nil, err
 	}
-	switch {
-	case ferr == nil:
-		return f, nil
-	case errors.Is(ferr, syscall.EWOULDBLOCK):
-		ferr = errSensorRuns
+	if err := flockNB(d); err != nil {
+		d.Close()
+		return nil, err
 	}
-	f.Close()
-	return nil, ferr
+	// The file has no content, so it needs no sync.
+	c, err := root.OpenFile(lockName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	switch {
+	case err == nil:
+		c.Close()
+	case !errors.Is(err, fs.ErrExist):
+		d.Close()
+		return nil, err
+	}
+	f, _, err := safefile.Open(root, lockName, lockRule)
+	if err != nil {
+		d.Close()
+		return nil, err
+	}
+	if err := flockNB(f); err != nil {
+		f.Close()
+		d.Close()
+		return nil, err
+	}
+	return &storeLock{file: f, dir: d}, nil
 }
 
 // startParams holds the values of the store start. Each path is relative to Root, in slash form.
@@ -226,9 +269,9 @@ type storePart struct {
 	clockErr  error // the sensor time did not start, so the writer did not run
 	guardErr  bool  // the disk guard is set and did not open
 
-	// lock holds the lock file of the state directory. The part keeps it open
-	// until Stop, so the garbage collector does not close it.
-	lock    *os.File
+	// lock holds the state directory and the lock file. The part keeps them
+	// open until Stop, so the garbage collector does not close them.
+	lock    *storeLock
 	lockErr error // the lock did not start: the error of lockStore
 
 	retiredLine string     // the retired directory refused: its fixed line
