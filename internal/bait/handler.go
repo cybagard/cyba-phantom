@@ -118,7 +118,8 @@ type Handler struct {
 	// dk is the day key holder. The writer can share it. It is never nil.
 	dk *session.DayKey
 	// now gives the time of a request. The handler reads it one time for each
-	// request and calls dk.At with that time at once. A test sets it.
+	// request and calls dk.At with that time at once. SetClock sets it: S in
+	// production (ADR-043). A test sets it too.
 	now func() time.Time
 	// cookieOff is true when the session cookie is off (SEC-35). The handler
 	// then sets no cookie and ignores each cookie. A request reads it one time.
@@ -152,8 +153,21 @@ func (h *Handler) DisableBeacon() { h.beaconOff.Store(true) }
 // keeps the value that it read, so one request uses one value.
 func (h *Handler) DisableSessionCookie() { h.cookieOff.Store(true) }
 
+// SetClock sets the clock of the request time: S in production (ADR-043).
+// The handler reads it one time for each request. The request event, the
+// beacon event, the callback event, the mint and the day key all use that
+// one read. Call it before the first request. A nil clock keeps time.Now.
+// The clock is nil only when the store did not open or the writer saw a
+// stop marker. With no store, the drain drops each event. With a stop
+// marker, the stopped writer drops each event. So no row gets a wall time.
+func (h *Handler) SetClock(now event.Clock) {
+	if now != nil {
+		h.now = now
+	}
+}
+
 // capStart gives the start of the clock of the callback cap. A test replaces
-// it.
+// it. It gives elapsed time only and stores no time.
 var capStart = time.Now
 
 // New returns a handler for the bundle of src. With no running bundle, fallback
@@ -176,6 +190,7 @@ func NewWithDayKey(src Source, fallback http.Handler, q *event.Queue, dk *sessio
 	if dk == nil {
 		dk = session.NewDayKey()
 	}
+	// The wall clock is the default until SetClock gives S (see SetClock).
 	return &Handler{src: src, fallback: fallback, q: q, text: token.Text, keys: (*bundle.Bundle).Tokens, dk: dk, now: time.Now,
 		admit: newCallbackCap(), mono: monotonicSince(capStart())}
 }
@@ -284,12 +299,18 @@ func (h *Handler) record(r *http.Request, s *reqSession, code int) {
 	if s.firstCapped.token != "" {
 		in.TrapID, in.TokenID, in.Surface = s.firstCapped.trap, s.firstCapped.token, s.firstCapped.surface
 	}
-	e, err := event.NewEvent(nil, in)
+	e, err := event.NewEvent(s.clock(), in)
 	if err != nil {
 		h.eventErrs.Add(1)
 		return
 	}
 	h.q.Enqueue(e)
+}
+
+// clock gives a clock that returns the one read of the request. So the event
+// ts is the same S as the mint time and the day key date.
+func (s *reqSession) clock() event.Clock {
+	return func() time.Time { return s.at }
 }
 
 // siteOf returns the site of b. The handler keeps a strong pointer to cur only.
