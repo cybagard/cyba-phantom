@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +22,119 @@ import (
 // otherWall is a wall clock that is 40 days after S of a rig at boot clock 0.
 // A writer that takes its times from S never shows it.
 func otherWall() time.Time { return time.UnixMilli(wall0).Add(40 * 24 * time.Hour) }
+
+// evSrc is a source with a wall clock s0 + 2 d. At boot clock 0, S is that
+// wall time.
+func evSrc(boot *atomic.Int64, fail *atomic.Bool) (sensortime.Source, int64) {
+	s0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	return sensortime.Source{
+		Wall: func() time.Time { return time.UnixMilli(s0 + 2*24*3600*1000) },
+		BootClock: func() (time.Duration, error) {
+			if fail.Load() {
+				return 0, errors.New("boot clock")
+			}
+			return time.Duration(boot.Load()), nil
+		},
+		BootID: func() (string, error) { return "11111111-1111-4111-8111-111111111111", nil },
+	}, s0 + 2*24*3600*1000
+}
+
+// evClock starts a clock on evSrc. It gives the clock, the S of the start,
+// the boot clock and the switch that fails the boot clock.
+func evClock(t *testing.T) (*sensortime.Clock, int64, *atomic.Int64, *atomic.Bool) {
+	t.Helper()
+	boot, fail := new(atomic.Int64), new(atomic.Bool)
+	src, _ := evSrc(boot, fail)
+	clk, res, err := sensortime.Start(src, sensortime.StartInput{NextEvent: 1, NextSession: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return clk, res.State.S, boot, fail
+}
+
+// T-U-30: the event clock gives S, and S follows the boot clock. The wall
+// clock of the source only sets the start.
+func TestTU30EventClockGivesS(t *testing.T) {
+	clk, s, boot, _ := evClock(t)
+	now := EventClock(clk, s)
+	if got := now().UnixMilli(); got != s {
+		t.Fatalf("event time %d, want S %d", got, s)
+	}
+	boot.Store(int64(time.Minute))
+	if got := now().UnixMilli(); got != s+time.Minute.Milliseconds() {
+		t.Fatalf("event time %d after 1 min, want %d", got, s+time.Minute.Milliseconds())
+	}
+}
+
+// T-U-30: after a boot clock error, the event clock gives the last S that it
+// gave. It does not give the wall clock, and the time does not move back. It
+// gives S again when the error ends.
+func TestTU30EventClockKeepsTheLastSOnAnError(t *testing.T) {
+	clk, s, boot, fail := evClock(t)
+	now := EventClock(clk, s)
+	boot.Store(int64(time.Minute))
+	last := s + time.Minute.Milliseconds()
+	if got := now().UnixMilli(); got != last {
+		t.Fatalf("event time %d, want %d", got, last)
+	}
+	fail.Store(true)
+	for range 3 {
+		if got := now().UnixMilli(); got != last {
+			t.Fatalf("event time %d in the error, want the last S %d", got, last)
+		}
+	}
+	fail.Store(false)
+	boot.Store(int64(2 * time.Minute))
+	if got := now().UnixMilli(); got != s+2*time.Minute.Milliseconds() {
+		t.Fatalf("event time %d after the error, want %d", got, s+2*time.Minute.Milliseconds())
+	}
+}
+
+// T-U-30: a boot clock error at once gives the seed, the S of the start. It
+// does not give 0 or the wall clock.
+func TestTU30EventClockErrorAtOnceGivesTheSeed(t *testing.T) {
+	clk, s, _, fail := evClock(t)
+	fail.Store(true)
+	if got := EventClock(clk, s)().UnixMilli(); got != s {
+		t.Fatalf("event time %d after an error at once, want the seed %d", got, s)
+	}
+}
+
+// T-U-30: a writer with a start key gives the S of the start when the boot
+// clock fails at once.
+func TestTU30WriterEventClockStartsAtTheStartKey(t *testing.T) {
+	var boot atomic.Int64
+	var fail atomic.Bool
+	src, s := evSrc(&boot, &fail)
+	w := newRig(t, 8).w
+	if err := w.StartClock(src); err != nil {
+		t.Fatal(err)
+	}
+	fail.Store(true)
+	if got := w.EventClock()().UnixMilli(); got != s {
+		t.Fatalf("event time %d after an error at once, want the S of the start %d", got, s)
+	}
+}
+
+// T-U-30: many goroutines read the event clock. Under the race detector this
+// checks the shared state, and no value is below the first S.
+func TestTU30EventClockManyGoroutines(t *testing.T) {
+	clk, s, boot, _ := evClock(t)
+	now := EventClock(clk, s)
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for i := range 200 {
+				boot.Store(int64(g*200+i) * int64(time.Millisecond))
+				if now().UnixMilli() < s {
+					t.Error("event time below the first S")
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
 
 // T-U-30: the batch date, the day key and the checkpoint time are of S. The
 // test hook of the wall clock gives another date.
@@ -42,6 +156,22 @@ func TestTU30StoredTimesAreOfS(t *testing.T) {
 	}
 	if got := count(t, r.db, fmt.Sprintf("SELECT count(*) FROM checkpoint WHERE created_at = %d", wall0)); got != 1 {
 		t.Errorf("%d checkpoint rows with the time of S, want 1", got)
+	}
+}
+
+// T-U-30: a checkpoint row that the writer stores with the wall clock 2 d after
+// S has created_at = S.
+func TestTU30CheckpointCreatedAtIsSWithWallTwoDaysAhead(t *testing.T) {
+	r, _ := clockRig(t)
+	r.w.clock = func() time.Time { return time.UnixMilli(wall0).Add(48 * time.Hour) }
+	if err := r.w.storeRow(rowRequest{size: 1, msg: []byte("note")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := count(t, r.db, fmt.Sprintf("SELECT count(*) FROM checkpoint WHERE created_at = %d", wall0)); got != 1 {
+		t.Errorf("%d checkpoint rows with the time of S, want 1", got)
+	}
+	if got := count(t, r.db, "SELECT count(*) FROM checkpoint WHERE created_at <> "+fmt.Sprint(wall0)); got != 0 {
+		t.Errorf("%d checkpoint rows with another time, want 0", got)
 	}
 }
 

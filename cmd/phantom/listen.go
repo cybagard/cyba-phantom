@@ -193,6 +193,7 @@ func serveWith(ctx context.Context, a serveArgs) int {
 	var acme *listener.ACME         // nil when the client does not exist
 	var source *listener.CertSource // set before the serve calls
 	// The handshake runs only after Serve, which starts after source is set.
+	clk := s.EventClock()
 	srv, err := sm.newServer(listener.Config{
 		TLS: &tls.Config{GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			if acme == nil {
@@ -208,7 +209,8 @@ func serveWith(ctx context.Context, a serveArgs) int {
 		HeaderBytes: int(headerBytes.Int),
 		Queue:       q,
 		Counters:    counters,
-	}, decoyHandler(cfg, b, s, q, decoys))
+		Clock:       clk,
+	}, decoyHandler(cfg, b, s, q, decoys, clk))
 	if err != nil {
 		fmt.Fprintln(stderr, "phantom: decoy listener does not start")
 		abortStart(sm, httpsLn, httpLn, nil, nil, s)
@@ -272,8 +274,9 @@ func serveWith(ctx context.Context, a serveArgs) int {
 // handler gets the token ring of the loader, so callback routes verify tokens
 // (SEC-37). decoyHandler sets each switch and the ring before any Serve call,
 // so the first request reads the value.
-func decoyHandler(cfg *config.Config, b *bundlePart, s *storePart, q *event.Queue, decoys []string) http.Handler {
+func decoyHandler(cfg *config.Config, b *bundlePart, s *storePart, q *event.Queue, decoys []string, clk event.Clock) http.Handler {
 	hello := listener.NewHelloHandler(decoys, q)
+	hello.SetClock(clk)
 	if b.l == nil {
 		return hello
 	}

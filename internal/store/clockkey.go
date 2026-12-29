@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"sync/atomic"
 	"time"
 
+	"github.com/cybagard/cyba-phantom/internal/event"
 	"github.com/cybagard/cyba-phantom/internal/sensortime"
 )
 
@@ -112,7 +114,47 @@ func (w *Writer) StartClock(src sensortime.Source) error {
 		return err
 	}
 	w.lastCheck = res.State.BootClock
+	w.startS = res.State.S
 	return nil
+}
+
+// EventClock returns the clock for the time of an event: S (ADR-043). Call it
+// after StartClock. It gives nil when the writer has no clock. A stop marker
+// stopped it, or StartClock failed and the start refuses. NewEvent then reads
+// the wall clock.
+func (w *Writer) EventClock() event.Clock {
+	if w.clk == nil {
+		return nil
+	}
+	return EventClock(w.clk, w.startS)
+}
+
+// EventClock returns the function that gives the time of an event: S as a
+// time. Many goroutines can call it. A call starts no goroutine. It never reads
+// the wall clock.
+//
+// When Now returns an error, the function gives the last S that it gave. If
+// it gave none, it gives the seed. The seed is the S of the start key. So the
+// time never moves back and is never a wall time. On an error, the S can lag
+// by the time since the last good read, or since the start.
+func EventClock(c *sensortime.Clock, seed int64) event.Clock {
+	var last atomic.Int64
+	last.Store(seed)
+	return func() time.Time {
+		ms, err := c.Now()
+		if err != nil {
+			return time.UnixMilli(last.Load())
+		}
+		for {
+			old := last.Load()
+			if ms <= old {
+				return time.UnixMilli(old)
+			}
+			if last.CompareAndSwap(old, ms) {
+				return time.UnixMilli(ms)
+			}
+		}
+	}
 }
 
 // StartCheck runs the start check of the writer one time and returns its error.

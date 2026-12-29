@@ -656,6 +656,9 @@ func text(s string, max int, path bool) *string {
 // the record is broken.
 func NewEvent(now Clock, in Input) (*Event, error) {
 	if now == nil {
+		// Wall default for a caller that has no S. The listener passes S. The
+		// bait handler, beacon and callback still pass nil, so the store keeps
+		// the wall time of their events.
 		now = time.Now
 	}
 	if in.Session != "" && in.Kind.isSystem() {

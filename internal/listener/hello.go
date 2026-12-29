@@ -114,6 +114,10 @@ func NewHelloHandler(list []string, q *event.Queue) *HelloHandler {
 	return &HelloHandler{names: newNames(list), rec: recorder{q: q}}
 }
 
+// SetClock sets the clock of the event time: S in production (ADR-043). Call it
+// before the first request. Nil is the wall clock.
+func (h *HelloHandler) SetClock(now event.Clock) { h.rec.now = now }
+
 // EventErrors is the number of requests for which NewEvent returned an error.
 func (h *HelloHandler) EventErrors() uint64 { return h.rec.errs.Load() }
 

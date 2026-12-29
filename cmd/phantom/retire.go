@@ -42,7 +42,9 @@ var retireRoot = stateDir
 // retireEUID gives the effective user id. Only tests change it.
 var retireEUID = os.Geteuid
 
-// retireNow gives the time of the run. Only tests change it.
+// retireNow gives the time of the run. Only tests change it. time.Now is a
+// wall use: the command runs with no store and no S. It dates the retire
+// record, the retired directory and the printed delete date.
 var retireNow = time.Now
 
 // stateFileRule is the rule of checkpoint.state: one regular file. It has the

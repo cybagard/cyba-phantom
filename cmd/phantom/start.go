@@ -265,6 +265,17 @@ func (s *storePart) GuardClosed() bool { return s.guardErr }
 // same session id (SEC-35).
 func (s *storePart) DayKey() *session.DayKey { return s.dk }
 
+// EventClock gives the clock of the event time of the listener: S (ADR-043).
+// Call it after start. It gives nil when the store did not open or the writer
+// saw a stop marker. In both cases no row stores the wall time: the drain or
+// the stopped writer drops the event.
+func (s *storePart) EventClock() event.Clock {
+	if s.writer == nil {
+		return nil
+	}
+	return s.writer.EventClock()
+}
+
 // Healthy tells if the store part works: false with no writer, else the health of the writer.
 // It is also false while the writer pauses for a full disk (SEC-40).
 func (s *storePart) Healthy() bool {
