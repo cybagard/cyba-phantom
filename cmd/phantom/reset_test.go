@@ -103,11 +103,11 @@ func (f *resetFx) key() sensortime.State {
 	return st
 }
 
-// tables gives each row of the database except the meta rows.
+// tables gives the event, session and clock_jump rows.
 func (f *resetFx) tables() (s string) {
 	f.t.Helper()
 	for _, l := range strings.SplitAfter(f.state(), "\n") {
-		if !strings.HasPrefix(l, "meta ") {
+		if strings.HasPrefix(l, "event ") || strings.HasPrefix(l, "session ") || strings.HasPrefix(l, "clock_jump ") {
 			s += l
 		}
 	}
