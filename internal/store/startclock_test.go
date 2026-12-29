@@ -159,6 +159,41 @@ func TestTU30StoredTimesAreOfS(t *testing.T) {
 	}
 }
 
+// T-U-24: the day key is new at each start and at a new UTC date of S. A
+// step back of the wall clock across a UTC date gives no new key. S stays on
+// one date. The test hook of the wall clock is the wall. S comes from the
+// clock rig. The same address keeps its session id while the key stays.
+func TestTU24_DayKeyFollowsSNotTheWall(t *testing.T) {
+	const ip = "198.51.100.23"
+	r, f := clockRig(t)
+	id := func() string { return r.refusedIDs(r.w, "", ip)[0] }
+	day := 24 * time.Hour
+	r.w.clock = func() time.Time { return time.UnixMilli(wall0).Add(40 * day) }
+	first := id()
+	if want := *r.w.dk.At(time.UnixMilli(wall0)).SessionID(ip, ""); first != want {
+		t.Fatalf("session id %q, want the id of the key of S %q", first, want)
+	}
+	// The wall clock steps to 39 d and 41 d after S, then to 3 d before S.
+	// Each step crosses a UTC date. Two steps go back and one goes forward.
+	// S stays on its date.
+	for _, back := range []time.Duration{39 * day, 41 * day, -3 * day} {
+		r.w.clock = func() time.Time { return time.UnixMilli(wall0).Add(back) }
+		if got := id(); got != first {
+			t.Errorf("wall at %v from S: session id %q, want %q (no new key)", back, got, first)
+		}
+	}
+	// S moves to the next UTC date: a new key.
+	f.at(day)
+	if got := id(); got == first {
+		t.Error("S on a new UTC date gave the same session id")
+	}
+	// A new start makes a new holder: the same address gets another id.
+	r2, _ := clockRig(t)
+	if got := r2.refusedIDs(r2.w, "", ip)[0]; got == first {
+		t.Error("a new start gave the same session id")
+	}
+}
+
 // T-U-30: a checkpoint row that the writer stores with the wall clock 2 d after
 // S has created_at = S.
 func TestTU30CheckpointCreatedAtIsSWithWallTwoDaysAhead(t *testing.T) {
