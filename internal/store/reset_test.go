@@ -19,20 +19,18 @@ import (
 const (
 	// Only the parent test sets the two variables. The helper process runs only
 	// if the role variable has the fixed value.
-	resetRoleEnv   = "STORE_RESET_TEST_ROLE"
-	resetRoleHelp  = "helper-process-of-the-reset-kill-test"
-	resetStateEnv  = "STORE_RESET_TEST_STATE"
-	ownerRuleText  = "store: state directory must be owned by the user that runs the sensor"
-	fullPragma     = "PRAGMA synchronous=FULL"
-	normalPragma   = "PRAGMA synchronous=NORMAL"
-	resetNewS      = 2000
-	resetOldKeyS   = 1000
-	resetJumpLimit = lastJumpID
+	resetRoleEnv  = "STORE_RESET_TEST_ROLE"
+	resetRoleHelp = "helper-process-of-the-reset-kill-test"
+	resetStateEnv = "STORE_RESET_TEST_STATE"
+	ownerRuleText = "store: state directory must be owned by the user that runs the sensor"
+	fullPragma    = "PRAGMA synchronous=FULL"
+	normalPragma  = "PRAGMA synchronous=NORMAL"
+	resetNewS     = 2000
 )
 
-// keyAt is a state with S = resetOldKeyS and the next rowids ev and ses.
+// keyAt is a state with S = 1000 and the next rowids ev and ses.
 func keyAt(ev, ses int64) sensortime.State {
-	return sensortime.State{S: resetOldKeyS, BootID: testBootID, BootClock: time.Minute,
+	return sensortime.State{S: 1000, BootID: testBootID, BootClock: time.Minute,
 		FirstEvent: 1, FirstSession: 1, NextEvent: ev, NextSession: ses}
 }
 
@@ -115,17 +113,15 @@ func TestTU30_ResetClockView(t *testing.T) {
 	if got.State != st || got.MaxEvent != 2 || got.MaxSession != 1 || got.MaxJump != 9 || got.JumpEvents != 1 || got.JumpSessions != 1 {
 		t.Fatalf("view %+v", got)
 	}
-	bad := func(mut func(*sensortime.State)) func(ClockView) (sensortime.State, error) {
-		return func(v ClockView) (sensortime.State, error) {
+	for name, mut := range map[string]func(*sensortime.State){
+		"jump id at the limit": func(s *sensortime.State) { s.Jump.ID = lastJumpID },
+		"state not valid":      func(s *sensortime.State) { s.GraceSum = -1 },
+	} {
+		step := func(v ClockView) (sensortime.State, error) {
 			s, _ := moved(v)
 			mut(&s)
 			return s, nil
 		}
-	}
-	for name, step := range map[string]func(ClockView) (sensortime.State, error){
-		"jump id at the limit": bad(func(s *sensortime.State) { s.Jump.ID = resetJumpLimit }),
-		"state not valid":      bad(func(s *sensortime.State) { s.GraceSum = -1 }),
-	} {
 		if err := ResetClock(context.Background(), r.db, step); err == nil || dbText(t, r.db) != before {
 			t.Fatalf("%s: error %v, database changed %v", name, err, dbText(t, r.db) != before)
 		}

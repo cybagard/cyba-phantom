@@ -63,7 +63,8 @@ type ClockView struct {
 // readView reads the view in tx. The database must have the newest schema
 // version and a stored sensor time that decodes. It runs no migration.
 func readView(ctx context.Context, tx *sql.Tx) (v ClockView, err error) {
-	scripts, err := readScripts(migrationSet())
+	set, _ := fs.Sub(migrationFiles, "migrations") // fails only for an invalid name
+	scripts, err := readScripts(set)
 	if err != nil {
 		return v, err
 	}
@@ -98,31 +99,21 @@ func readView(ctx context.Context, tx *sql.Tx) (v ClockView, err error) {
 		return v, nil
 	}
 	j := v.State.Jump
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM event WHERE id >= ?", j.FirstEvent).Scan(&v.JumpEvents); err != nil {
-		return v, dbFail(err)
-	}
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM session WHERE rowid >= ?", j.FirstSession).Scan(&v.JumpSessions); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM event WHERE id >= ?), (SELECT count(*) FROM session WHERE rowid >= ?)",
+		j.FirstEvent, j.FirstSession).Scan(&v.JumpEvents, &v.JumpSessions); err != nil {
 		return v, dbFail(err)
 	}
 	return v, nil
 }
 
-// migrationSet returns the embedded migrations. The sub tree name is fixed.
-func migrationSet() fs.FS {
-	set, _ := fs.Sub(migrationFiles, "migrations")
-	return set
-}
-
 // ResetClock writes a new sensor time key in one transaction, for the offline
 // reset. The caller holds the store lock. It sets synchronous=FULL on the
-// connection before BEGIN, and NORMAL after the transaction. A failed FULL
-// pragma changes nothing. The pool takes the write lock at BEGIN, so the read
-// and the write see the same rows. It reads the view, calls step with it, and
-// writes the state that step returns. An error of step is returned as it is,
-// and nothing is written. A state with a jump id of lastJumpID or more, or that
-// does not encode, is refused. The write changes the meta key only: no
-// clock_jump row and no row time. A COMMIT that worked and a NORMAL pragma that
-// failed give an error, and the database keeps the key.
+// connection before BEGIN, and NORMAL after it. The pool takes the write lock
+// at BEGIN, so the read and the write see the same rows. It calls step with the
+// view and writes the state that step returns. An error of step is returned as
+// it is. A state with a jump id of lastJumpID or more, or that does not encode,
+// is refused. The write changes the meta key only. A COMMIT that worked and a
+// failed NORMAL pragma give an error, and the database keeps the key.
 func ResetClock(ctx context.Context, db *sql.DB, step func(ClockView) (sensortime.State, error)) (err error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {

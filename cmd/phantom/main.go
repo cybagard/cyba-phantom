@@ -57,11 +57,8 @@ func main() {
 //   - With key retire, the store lock cannot be taken.
 //   - With key retire, a key part or the signer state names another origin.
 //   - With key retire, a key part or the signer state cannot be read.
-//   - With clock reset, the config does not load, the user does not own the
-//     store files, the database is absent, a sensor runs, or the store or
-//     its stored time is not valid or not the newest schema.
-//   - With clock reset, the stored time is not before the wall clock, or N is
-//     missing or differs from the gap by more than 1 hour.
+//   - With clock reset, a check or the store refuses, or N is missing or
+//     wrong for the gap.
 //
 // Exit code 0 means one of these causes:
 //   - With --check, the config is valid.

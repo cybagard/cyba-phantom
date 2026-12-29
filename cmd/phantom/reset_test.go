@@ -35,11 +35,10 @@ type resetFx struct {
 	out, err strings.Builder
 }
 
-// newResetFx makes a state directory of mode 0700 with a store.lock, and a
-// database with 3 events, 2 sessions, one clock_jump row (id 7) and the stored
-// key. The key has S = wall - gap, the boot id resetBootA, the boot clock 10 min
-// and the last jump id 3. mut changes the key before it is stored. The fixture
-// sets the clock seams: the same boot, 12 min of boot clock.
+// newResetFx makes a state directory with a store.lock and a database with 3
+// events, 2 sessions, a clock_jump row (id 7) and a key: S = wall - gap, boot
+// resetBootA at 10 min, last jump id 3. mut changes the key. The seams give the
+// same boot at 12 min.
 func newResetFx(t *testing.T, gap int64, mut func(*sensortime.State)) *resetFx {
 	t.Helper()
 	f := &resetFx{t: t, p: testParams(t, "events.db"), cfg: writeFile(t, validBody(t)), boot: 12 * time.Minute, id: resetBootA}
@@ -104,20 +103,14 @@ func (f *resetFx) key() sensortime.State {
 	return st
 }
 
-// tables gives the event, session and clock_jump rows as text.
+// tables gives each row of the database except the meta rows.
 func (f *resetFx) tables() (s string) {
 	f.t.Helper()
-	withState(f.t, f.p, "events.db", func(db *sql.DB) {
-		for _, q := range []string{
-			"SELECT group_concat(id||','||ts||','||kind, ' ') FROM event",
-			"SELECT group_concat(id||','||first_seen||','||last_seen, ' ') FROM session",
-			"SELECT group_concat(id||','||event_from||','||event_to||','||session_from||','||session_to||','||j||','||at, ' ') FROM clock_jump",
-		} {
-			var v sql.NullString
-			mustOK(f.t, db.QueryRow(q).Scan(&v))
-			s += v.String + "#"
+	for _, l := range strings.SplitAfter(f.state(), "\n") {
+		if !strings.HasPrefix(l, "meta ") {
+			s += l
 		}
-	})
+	}
 	return s
 }
 
@@ -313,20 +306,14 @@ func TestTU30_ResetOtherOwnerRoot(t *testing.T) {
 	}
 }
 
-// T-U-30: an absent database, a database with no key and a key that does not
-// decode refuse and change nothing. The absent database makes no file. The
-// store tests cover the older schema.
+// T-U-30: a database with no key refuses and changes nothing. An absent
+// database refuses and makes no file. The store tests cover the other stored
+// values.
 func TestTU30_ResetStoreRefusals(t *testing.T) {
-	for _, c := range []struct{ name, sql, line string }{
-		{"no key", "DELETE FROM meta WHERE key = 'sensor_time'", "store: sensor time has no stored value"},
-		{"key does not decode", "UPDATE meta SET value = 'x' WHERE key = 'sensor_time'", "store: sensor time stored value is not valid"},
-	} {
-		f := newResetFx(t, 2*resetHour, nil)
-		withState(t, f.p, "events.db", func(db *sql.DB) { mustExec(t, db, c.sql) })
-		before := f.state()
-		f.refused(f.run(2), c.line, before)
-	}
 	f := newResetFx(t, 2*resetHour, nil)
+	withState(t, f.p, "events.db", func(db *sql.DB) { mustExec(t, db, "DELETE FROM meta WHERE key = 'sensor_time'") })
+	before := f.state()
+	f.refused(f.run(2), "store: sensor time has no stored value", before)
 	p := testParams(t, "events.db")
 	resetRoot = p.Root
 	f.p = p
@@ -346,10 +333,9 @@ func TestTU30_ResetUsage(t *testing.T) {
 		{"clock", "reset", "a.yaml", "b.yaml"}, {"clock", "reset", "f.yaml", "--forward-hours", "1"},
 		{"clock", "reset", "--forward-hours", "1"}, {"clock", "reset", "--forward-hours", "1", ""},
 		{"clock", "reset", "--forward-hours", "1", "-x"}, {"clock", "reset", "--forward-hours=1", "f.yaml"},
-		{"clock", "reset", "--forward-hours", "", "f.yaml"}, {"clock", "reset", "--forward-hours", "-1", "f.yaml"},
-		{"clock", "reset", "--forward-hours", "+1", "f.yaml"}, {"clock", "reset", "--forward-hours", " 1", "f.yaml"},
-		{"clock", "reset", "--forward-hours", "1.5", "f.yaml"}, {"clock", "reset", "--forward-hours", "12345678", "f.yaml"},
-		{"clock", "reset", "--forward-hours", "2562048", "f.yaml"}, {"clock", "reset", "--forward-hours", "x", "f.yaml"},
+	}
+	for _, n := range []string{"", "-1", "+1", " 1", "1.5", "x", "12345678", "2562048"} {
+		rows = append(rows, []string{"clock", "reset", "--forward-hours", n, "f.yaml"})
 	}
 	for _, args := range rows {
 		var so, se strings.Builder
