@@ -435,4 +435,12 @@ func TestTS39_RetireNextStart(t *testing.T) {
 	if st := strings.Split(f.read("checkpoint.state"), "\n"); st[0] != next || st[1] != "0" {
 		t.Errorf("checkpoint.state starts with %q; want the new origin and tree size 0", st[:2])
 	}
+	// The note must verify with the new public key.
+	v, err := note.NewVerifier(vkey.VKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := note.Open([]byte(f.read("checkpoint.state")), note.VerifierList(v)); err != nil {
+		t.Errorf("checkpoint.state does not verify with the new public key: %v", err)
+	}
 }
