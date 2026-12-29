@@ -860,11 +860,10 @@ func TestTS34MintStatementsUsePrimaryKey(t *testing.T) {
 	}
 }
 
-// T-U-11, T-S-34: the run of the writer takes the three steps, and each step
-// gets the one time S. Each step in the run gets S. A raw row 1 min before
-// the cutoff of 30 d is gone. A raw row 1 min after it stays with its fields.
-// A callback row 1 min before it keeps its row and loses its fields. The
-// roll-up step counts the request row before the cutoff and keeps the one
+// T-U-11, T-S-34: each step of the run gets the one time S. A raw row 1 min
+// before the cutoff of 30 d is gone. A raw row 1 min after it stays with its
+// fields. A callback row 1 min before it keeps its row and loses its fields.
+// The roll-up step counts the request row before the cutoff and keeps the one
 // after it. The day step counts the callback of the done day 2027-01-10, and
 // not those of 2027-01-11. A session row 1 min before the 7 d cutoff loses its
 // address. The mint step keeps the units up to unit(S) + 6. A unit after that

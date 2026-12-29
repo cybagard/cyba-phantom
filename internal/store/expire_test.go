@@ -605,8 +605,8 @@ func (q *boundSeq) s() time.Time {
 
 // boundSteps are the steps that the sequences measure, with their days. Raw
 // fields clear at 30 d and the address clears at 7 d. Evidence goes at 45 d,
-// not 90: with 90, no evidence row reaches its deadline in the 70 d tail. For
-// any events days above the raw days, eventTime gives the same time.
+// not 90: with 90, no evidence row reaches its deadline in the 70 d tail. With
+// events days above the raw days, eventTime gives S.
 var boundSteps = []struct {
 	name string
 	days int
@@ -782,9 +782,10 @@ func (b *boundRun) reboot(d time.Duration) {
 	b.boot(startBound(b.t, from+d.Milliseconds(), 0, &st))
 }
 
-// restart makes a process restart on the same host boot. The new clock starts
-// from the snapshot of the old one. The boot clock and the wall clock go on.
-// The schedule, the rows and the clock_jump bounds of the host boot stay.
+// restart starts the sensor clock again on the same host boot. The new clock
+// starts from the snapshot of the old one. The writer and the schedule do not
+// start again. The boot clock and the wall clock go on. The rows and the
+// clock_jump bounds of the host boot stay.
 func (b *boundRun) restart() {
 	b.flush()
 	st, err := b.q.c.Snapshot()
@@ -809,7 +810,7 @@ var skip = cellRange{}
 func exactly(d time.Duration) cellRange { return cellRange{d, d + 1} }
 
 // aboutDays is the cell of a value of f days with one decimal. The measure
-// can differ from f by less than 0.05 d (72 min) on each side.
+// is at least f less 0.05 d (72 min), and less than f plus 0.05 d.
 func aboutDays(f float64) cellRange {
 	return cellRange{days(f) - 72*time.Minute, days(f) + 72*time.Minute}
 }
@@ -839,7 +840,7 @@ func TestTU27ClockFaultBounds(t *testing.T) {
 			b.q.wallOff(40 * boundDay)
 			b.hold(70 * boundDay)
 		}, nightly, same(23*time.Hour + 45*time.Minute)},
-		{"wall step forward of 40 d, then a restart on the same host boot", func(b *boundRun) {
+		{"wall step forward of 40 d, then a clock restart on the same host boot", func(b *boundRun) {
 			b.hold(420 * time.Minute)
 			b.q.wallOff(40 * boundDay)
 			b.hold(10 * time.Minute)
