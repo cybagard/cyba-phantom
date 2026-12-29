@@ -10,6 +10,7 @@ import (
 	"github.com/cybagard/cyba-phantom/internal/config"
 	"github.com/cybagard/cyba-phantom/internal/safefile"
 	"github.com/cybagard/cyba-phantom/internal/safefile/move"
+	"github.com/cybagard/cyba-phantom/internal/tlog"
 )
 
 // The fixed lines of the moves. Each leaves retired/pending in place.
@@ -27,6 +28,10 @@ const (
 		" removed; retired/pending stays"
 	retireKeysSyncLine = "phantom: key retire: keys/ cannot be synced;" +
 		" retired/pending stays"
+	retireSyncLine = "phantom: key retire: a directory of a done move cannot be" +
+		" synced; retired/pending stays"
+	retirePubLine = "phantom: key retire: the public key cannot be written to" +
+		" retired/pending; the key and retired/pending stay"
 )
 
 // entryKind is the type rule of an entry.
@@ -73,10 +78,16 @@ func retireList(p config.Paths) []retireEntry {
 // moveEntries does the moves of the list from the state directory root into
 // the open retired/pending, and the key removal. It returns one line for each
 // entry: "moved: <name>", "absent: <name>" or "removed: <name>". A refusal
-// gives its fixed line instead. It leaves the earlier moves done.
-func moveEntries(root, pd *os.Root, list []retireEntry) ([]string, string) {
+// gives its fixed line instead. It leaves the earlier moves done. Before the
+// key removal, it keeps the public key of the key in retired/pending (pub).
+func moveEntries(root, pd *os.Root, list []retireEntry, pub tlog.KeyPart) ([]string, string) {
 	var out []string
 	for _, e := range list {
+		if e.kind == entryKey {
+			if line := savePublicKey(root, pd, e, pub); line != "" {
+				return nil, line
+			}
+		}
 		verb, line := moveEntry(root, pd, e)
 		if line != "" {
 			return nil, line
@@ -95,10 +106,65 @@ func typeOK(e retireEntry, fi fs.FileInfo) bool {
 	return fi.Mode().IsRegular()
 }
 
+// savePublicKey writes the public key text of the key to
+// retired/pending/keys/checkpoint.vkey before the key is removed. It writes
+// only when the key is a regular file and the target is absent. A file that an
+// earlier move put there stays as it is. The file keeps the name of the key,
+// so a resume after the removal can check the origin. A failure gives a fixed
+// line, and the key stays.
+func savePublicKey(root, pd *os.Root, e retireEntry, pub tlog.KeyPart) string {
+	fi, err := root.Lstat(e.src)
+	if err != nil || !typeOK(e, fi) || !pub.Present {
+		return "" // moveEntry gives the line of an absent key or a wrong type
+	}
+	const name = "keys/checkpoint.vkey"
+	_, err = pd.Lstat(name)
+	if err == nil {
+		return ""
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return retirePubLine
+	}
+	keys, err := openOrMake(pd, "keys", retiredDirRule)
+	if err != nil {
+		return retirePubLine
+	}
+	defer keys.Close()
+	err = safefile.CreateNew(keys, "checkpoint.vkey", []byte(pub.VKey+"\n"), retireWrite)
+	if err != nil && !errors.Is(err, safefile.ErrExist) {
+		return retirePubLine
+	}
+	return ""
+}
+
+// syncDone syncs the two parents of a done move. They are the target parent
+// below retired/pending and the source parent below the state directory. It
+// syncs each one only when it exists. An earlier run can have failed at the
+// sync after the rename. Nothing else syncs these parents later. The state
+// directory has the rule of its own sync, as in openOrMake.
+func syncDone(root *os.Root, e retireEntry) string {
+	for _, d := range []string{path.Join("retired/pending", path.Dir(e.dst)), path.Dir(e.src)} {
+		if _, err := root.Lstat(d); errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return retireMoveLine
+		}
+		rule := retiredDirRule
+		if d == "." {
+			rule = stateSyncRule
+		}
+		if safefile.SyncDir(root, d, rule) != nil {
+			return retireSyncLine
+		}
+	}
+	return ""
+}
+
 // moveEntry does one entry. The source is checked with Lstat first, so a link
 // or a wrong type is refused and never followed. An absent source with a
-// target of the right type is a move that is done already. An absent key
-// syncs keys/, so a resume after a failed sync makes the removal durable.
+// target of the right type is a move that is done already. It syncs the two
+// parents again. An absent key syncs keys/, so a resume after a failed sync
+// makes the removal durable.
 func moveEntry(root, pd *os.Root, e retireEntry) (verb, line string) {
 	fi, err := root.Lstat(e.src)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -108,6 +174,9 @@ func moveEntry(root, pd *os.Root, e retireEntry) (verb, line string) {
 		ti, err := pd.Lstat(e.dst)
 		switch {
 		case err == nil && typeOK(e, ti):
+			if line := syncDone(root, e); line != "" {
+				return "", line
+			}
 			return "moved", ""
 		case err == nil:
 			return "", retireTypeLine

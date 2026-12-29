@@ -119,13 +119,14 @@ func TestTS39_RetireMoves(t *testing.T) {
 
 // TestTS39_RetireKeySync checks that keys/ is synced after the key is removed.
 // A failed sync refuses the run. The run that resumes with the key absent
-// syncs keys/ again before it prints "absent".
+// syncs keys/ again before it prints "absent". That run syncs keys/ two times.
+// One sync is for the done move of the public key file. One is for the key.
 func TestTS39_RetireKeySync(t *testing.T) {
 	f := newRetireFx(t)
 	f.fill()
 	var syncs int
 	safefiletest.Set(t, safefiletest.Hooks{Step: func(step, name string) error {
-		if step == "dirsync" && strings.HasSuffix(name, "keys") && !f.exists("keys/checkpoint.key") {
+		if step == "dirsync" && name == "keys" && !f.exists("keys/checkpoint.key") {
 			syncs++
 			if syncs == 1 {
 				return errors.New("sync fails")
@@ -137,7 +138,7 @@ func TestTS39_RetireKeySync(t *testing.T) {
 	if syncs != 1 || f.exists("keys/checkpoint.key") {
 		t.Errorf("%d syncs after the removal, or the key stays", syncs)
 	}
-	if f.run(); f.code != 0 || syncs != 2 || !strings.Contains(f.out.String(), "absent: keys/checkpoint.key\n") {
+	if f.run(); f.code != 0 || syncs != 3 || !strings.Contains(f.out.String(), "absent: keys/checkpoint.key\n") {
 		t.Errorf("exit %d, %d syncs, stdout %q, stderr %q", f.code, syncs, f.out.String(), f.err.String())
 	}
 }
