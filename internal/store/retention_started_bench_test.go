@@ -89,8 +89,9 @@ var (
 // The rules on the longest hold and the longest pass give SKIP(host) when the
 // gate is on. Run it with -benchtime=1x:
 //
+//	PHANTOM_HEAD=$(git rev-parse HEAD) \
 //	PHANTOM_RETENTION_ROWS=30000000 go test -run '^$' \
-//	  -bench '^BenchmarkRetention$' -benchtime=1x ./internal/store
+//	  -bench '^BenchmarkRetention$' -benchtime=1x -timeout 0 ./internal/store
 //
 // PHANTOM_RETENTION_ROWS gives the rows of the event table (default 20 000).
 // The rows cover 120 days that end now. 1 row in 20 is a refused row. 1 row
@@ -138,7 +139,7 @@ func runRetention(b *testing.B, n int) {
 	}
 	state := retentionState(b, n)
 	size := fileSize(filepath.Join(state, "events.db")) + fileSize(filepath.Join(state, "events.db-wal"))
-	cmd := exec.Command(os.Args[0], "-test.run=^$", "-test.bench=^BenchmarkRetentionChild$", "-test.benchtime=1x")
+	cmd := exec.CommandContext(b.Context(), os.Args[0], "-test.run=^$", "-test.bench=^BenchmarkRetentionChild$", "-test.benchtime=1x")
 	cmd.Env = append(os.Environ(), loadChildDir+"="+state, loadChildCap+"="+strconv.FormatInt(max(size/10, mib), 10))
 	out, err := cmd.CombinedOutput()
 	m := map[string]float64{}
@@ -254,6 +255,7 @@ type loadStats struct {
 	maxFill            atomic.Int64 // the most queue bytes, both lanes
 	maxDisk            atomic.Int64 // the most database and WAL bytes
 	passOver250        int          // the passes over 250 ms
+	passOver100        int          // the passes over 100 ms
 }
 
 // childDisk returns the bytes of the database file and of its WAL.
@@ -435,9 +437,9 @@ func BenchmarkRetentionChild(b *testing.B) {
 	verdict(fmt.Sprintf("p99.9 of writer holds %.1f ms <= 250 ms", ms(tr.holds.p999())), tr.holds.p999() <= 250*time.Millisecond)
 	verdict(fmt.Sprintf("p99.9 of passes %.1f ms <= 250 ms", ms(tr.passes.p999())), tr.passes.p999() <= 250*time.Millisecond)
 	if flood {
-		bad := tr.over250[holdStatement] + tr.over250[holdPass]
-		fmt.Println(floodLongestRule(gateOn, "writer hold", hold, bad))
-		fmt.Println(floodLongestRule(gateOn, "pass", tr.longPass, bad))
+		for _, line := range floodLongestRules(gateOn, hold, tr) {
+			fmt.Println(line)
+		}
 	} else {
 		fmt.Println(longestRule(gateOn, "writer hold", hold))
 		fmt.Println(longestRule(gateOn, "pass", tr.longPass))
@@ -794,6 +796,9 @@ func (t *holdTrace) endPass(now time.Time) {
 	t.pages[t.passKind].add(pages)
 	if t.passKind == kindTruncate {
 		t.longTruncate = max(t.longTruncate, took)
+		if took > 250*time.Millisecond {
+			t.over250[holdTruncate]++
+		}
 		return
 	}
 	if t.passPages != nil {
@@ -806,6 +811,7 @@ func (t *holdTrace) endPass(now time.Time) {
 		t.over250[holdPass]++
 	}
 	if took > 100*time.Millisecond {
+		t.st.passOver100++
 		fmt.Printf("ret-pass-long step=%s pages=%d took=%.1fms\n", loadSteps[t.hstep], pages, ms(took))
 	}
 }
@@ -919,7 +925,7 @@ func (t *holdTrace) closeHold(end time.Time, em loadMark) {
 	}
 	if hold > 250*time.Millisecond {
 		moved := walPages(t.commitWAL, t.next) > 0
-		t.over250[classifyHold(false, t.body, t.commit, t.batchCom, hold-t.body-t.commit-t.batchCom, moved, t.batchMoved)]++
+		t.over250[classifyHold(t.body, t.commit, t.batchCom, hold-t.body-t.commit-t.batchCom, moved, t.batchMoved)]++
 	}
 	delta := func(a, b int64) int64 {
 		if a < 0 || b < 0 {

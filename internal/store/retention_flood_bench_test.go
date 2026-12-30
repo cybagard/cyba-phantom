@@ -45,7 +45,7 @@ const bands = "CASE i % 4 WHEN 0 THEN 'human' WHEN 1 THEN 'crawler' WHEN 2 THEN 
 // the last argument.
 var floodSessionSQL = "INSERT INTO session (id, first_seen, last_seen, ip, ip_hmac, ja4, h2_fp, ua, hdr_order_hash, family, band) SELECT " + rollSID("i") +
 	", ? + i*?, ? + i*?, CASE WHEN ? + i*? > ? THEN printf('2001:db8:%x:%x::%x', i/65536 % 65536, i/256 % 256, i % 65536) END, " +
-	"hex(randomblob(32)), 't13d' || printf('%04d', i % 10000) || 'h2_' || lower(hex(randomblob(6))) || '_' || lower(hex(randomblob(6))), " +
+	"lower(hex(randomblob(32))), 't13d' || printf('%04d', i % 10000) || 'h2_' || lower(hex(randomblob(6))) || '_' || lower(hex(randomblob(6))), " +
 	"hex(randomblob(20)), hex(randomblob(60)), hex(randomblob(8)), 'fam', " + bands + " FROM c"
 
 // mintSQL inserts the mint rows of one row for each number.
@@ -105,7 +105,9 @@ func floodEvents(requests int) int {
 	return n
 }
 
-// printHeader prints the limits of the cgroup and the uptime of the host.
+// printHeader prints the limits of the cgroup, the uptime and the load of the
+// container, and the commit that the run tests. The parent passes the commit
+// in the environment variable PHANTOM_HEAD.
 func printHeader() {
 	for _, f := range []string{"/sys/fs/cgroup/cpu.max", "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.swap.max", "/proc/uptime"} {
 		v := "missing"
@@ -114,6 +116,17 @@ func printHeader() {
 		}
 		fmt.Printf("ret-header %s=%s\n", path.Base(f), v)
 	}
+	load := "missing"
+	if d, err := os.ReadFile("/proc/loadavg"); err == nil {
+		f := strings.Fields(string(d))
+		load = strings.Join(f[:min(3, len(f))], " ")
+	}
+	fmt.Printf("ret-header loadavg=%s\n", load)
+	head := os.Getenv("PHANTOM_HEAD")
+	if head == "" {
+		head = "missing"
+	}
+	fmt.Printf("ret-header head=%s\n", head)
 }
 
 // longestHold returns the longest hold of the run and its kind: the name of a
@@ -136,20 +149,19 @@ const (
 	holdStatement = iota
 	holdCommitNoPage
 	holdPass
+	holdTruncate
 	numHoldKinds
 )
 
-var holdKindNames = [numHoldKinds]string{"statement", "commit-no-page", "pass"}
+var holdKindNames = [numHoldKinds]string{"statement", "commit-no-page", "pass", "truncate"}
 
-// classifyHold gives the kind of a hold over 250 ms. A pass is its own kind.
-// Else the hold has four parts: the chunk body, the chunk COMMIT, the COMMITs
-// of the batches, and the rest. The longest part decides. A tie goes to the
-// body, then to the rest. The kind is commit-no-page when the longest part is
-// a COMMIT that moved no page. Every other hold is a statement hold.
-func classifyHold(pass bool, body, commit, batchCommit, rest time.Duration, chunkMoved, batchMoved bool) int {
+// classifyHold gives the kind of a chunk hold over 250 ms. The hold has four
+// parts: the chunk body, the chunk COMMIT, the COMMITs of the batches, and the
+// rest. The longest part decides. A tie goes to the body, then to the rest.
+// The kind is commit-no-page when the longest part is a COMMIT that moved no
+// page. Every other hold is a statement hold.
+func classifyHold(body, commit, batchCommit, rest time.Duration, chunkMoved, batchMoved bool) int {
 	switch longest := max(body, commit, batchCommit, rest); {
-	case pass:
-		return holdPass
 	case longest == body || longest == rest:
 		return holdStatement
 	case longest == commit && !chunkMoved, longest == batchCommit && !batchMoved:
@@ -159,13 +171,41 @@ func classifyHold(pass bool, body, commit, batchCommit, rest time.Duration, chun
 }
 
 // floodLongestRule gives the rule line of a longest time in the flood mix.
-// bad is the count of holds and passes over 250 ms that are not a COMMIT with
-// no page. A gate that is on gives SKIP(host) only when bad is 0.
-func floodLongestRule(gateOn bool, name string, d time.Duration, bad int) string {
-	if gateOn && bad > 0 {
-		return fmt.Sprintf("ret-rule FAIL: longest %s %.1f ms <= 250 ms; %d holds over 250 ms are not a COMMIT with no page", name, ms(d), bad)
+// bad is the count of the holds over 250 ms that the host cannot cause, and
+// what says what they are. A value of 250 ms or less passes. A gate that is
+// on gives SKIP(host) only for a longer value with a bad count of 0.
+func floodLongestRule(gateOn bool, name string, d time.Duration, bad int, what string) string {
+	if d > 250*time.Millisecond && bad > 0 {
+		return fmt.Sprintf("ret-rule FAIL: longest %s %.1f ms <= 250 ms; %d %s", name, ms(d), bad, what)
 	}
-	return longestRule(gateOn, name, d)
+	return longestRule(gateOn && d > 250*time.Millisecond, name, d)
+}
+
+// floodLongestRules gives the two rule lines of the longest values in the flood
+// mix. A TRUNCATE is a writer hold: the gate never excuses it.
+func floodLongestRules(gateOn bool, hold time.Duration, tr *holdTrace) []string {
+	return []string{
+		floodLongestRule(gateOn, "writer hold", max(hold, tr.longTruncate), tr.over250[holdStatement]+tr.over250[holdTruncate],
+			"writer holds over 250 ms are not a COMMIT with no page"),
+		floodLongestRule(gateOn, "pass", tr.longPass, tr.over250[holdPass], "passes over 250 ms"),
+	}
+}
+
+// over250Line gives the count of the holds over 250 ms for each kind.
+func over250Line(tr *holdTrace) string {
+	s := "ret-over250"
+	for k, name := range holdKindNames {
+		s += fmt.Sprintf(" %s=%d", name, tr.over250[k])
+	}
+	return s
+}
+
+// chunkHoldsOver returns the chunk holds over 100 ms and over 250 ms.
+func chunkHoldsOver(st *loadStats) (o100, o250 int) {
+	for i := range loadSteps {
+		o100, o250 = o100+st.over100h[i], o250+st.over250h[i]
+	}
+	return o100, o250
 }
 
 // queueCap returns the byte cap of the two lanes of q. The queue has no
@@ -178,14 +218,14 @@ func queueCap(tb testing.TB, q *event.Queue) int64 {
 	for _, name := range []string{"bulkCap", "evidenceCap"} {
 		f := v.FieldByName(name)
 		if !f.IsValid() || !f.CanInt() {
-			tb.Fatalf("event.Queue field %s: want an integer field, it is missing or has another type", name)
+			tb.Fatalf("event.Queue field %s: want an integer field; the field is missing or has another type", name)
 		}
 		sum += f.Int()
 	}
 	return sum
 }
 
-// floodRun is what the child of the flood mix knows besides the trace.
+// floodRun is what the child of the flood mix knows in addition to the trace.
 type floodRun struct {
 	sessions, events, startDisk int64
 	total                       time.Duration
@@ -203,18 +243,16 @@ func printFlood(st *loadStats, tr *holdTrace, r floodRun) {
 		}
 		return ms(st.bodySum[i]) / float64(st.chunks[i])
 	}
-	var o100, o250 int
 	for i, name := range loadSteps {
 		fmt.Printf("ret-mean %-15s chunks=%d mean=%.2fms\n", name, st.chunks[i], mean(name))
-		o100, o250 = o100+st.over100h[i], o250+st.over250h[i]
 	}
-	fmt.Printf("ret-over250 %s=%d %s=%d %s=%d\n", holdKindNames[holdStatement], tr.over250[holdStatement],
-		holdKindNames[holdCommitNoPage], tr.over250[holdCommitNoPage], holdKindNames[holdPass], tr.over250[holdPass])
+	o100, o250 := chunkHoldsOver(st)
+	fmt.Println(over250Line(tr))
 	fmt.Printf("ret-queue-cap peak=%d cap=%d fill=%.2f%%\n", st.maxFill.Load(), r.queueCap, 100*float64(st.maxFill.Load())/float64(r.queueCap))
 	hold, kind := longestHold(st, tr)
-	fmt.Printf("ret-flood sessions=%d events=%d db-start=%d total=%.1fs hold-max=%.1fms hold-kind=%s hold>100ms=%d hold>250ms=%d "+
-		"mean-session-ms=%.2f mean-cap-ms=%.2f rss=%d wal-max=%d extra=%d dropped=%d\n",
-		r.sessions, r.events, r.startDisk, r.total.Seconds(), ms(hold), kind, o100, o250,
+	fmt.Printf("ret-flood sessions=%d events=%d db-start=%d total=%.1fs hold-max=%.1fms hold-kind=%s chunk-hold>100ms=%d chunk-hold>250ms=%d "+
+		"pass>100ms=%d pass>250ms=%d mean-session-ms=%.2f mean-cap-ms=%.2f rss=%d wal-max=%d extra=%d dropped=%d\n",
+		r.sessions, r.events, r.startDisk, r.total.Seconds(), ms(hold), kind, o100, o250, st.passOver100, st.passOver250,
 		mean("session-expire"), mean("cap"), r.rss, tr.maxWAL, r.extra, r.dropped)
 }
 
@@ -223,6 +261,7 @@ func printFlood(st *loadStats, tr *holdTrace, r floodRun) {
 // row for each request row. The cap is on. The child prints the per-run lines.
 // Run it with -benchtime=1x:
 //
+//	PHANTOM_HEAD=$(git rev-parse HEAD) \
 //	PHANTOM_FLOOD_ROWS=1000000,2000000 go test -run '^$' \
 //	  -bench '^BenchmarkRetentionFlood$' -benchtime=1x -timeout 0 \
 //	  ./internal/store
@@ -260,12 +299,13 @@ func droppedAll(q *event.Queue, w *Writer) int64 {
 
 // BenchmarkRetentionPause measures one pause run (SEC-45, T-P-15). The
 // database is the state at the cap under a flood: session and mint rows, and
-// no request row. The child has a cap and a disk guard on a modelled file
+// no request row. The child has a cap and a disk guard on a modeled file
 // system. The use is 91 % at the start, so the writer pauses. The need to
 // 84 % is PHANTOM_PAUSE_NEED bytes. The check of the schedule starts the run.
 // The writer gets 500 events a second. The child prints one ret-pause row.
 // Run it with -benchtime=1x:
 //
+//	PHANTOM_HEAD=$(git rev-parse HEAD) \
 //	PHANTOM_PAUSE_SESSIONS=23000000 PHANTOM_PAUSE_NEED=1200000000 \
 //	  go test -run '^$' -bench '^BenchmarkRetentionPause$' \
 //	  -benchtime=1x -timeout 0 ./internal/store
@@ -311,7 +351,7 @@ func BenchmarkRetentionPause(b *testing.B) {
 	lg, err := tlog.OpenLog(root, "tlog")
 	check(b, err)
 	check(b, lg.Close())
-	cmd := exec.Command(os.Args[0], "-test.run=^$", "-test.bench=^BenchmarkRetentionPauseChild$", "-test.benchtime=1x")
+	cmd := exec.CommandContext(b.Context(), os.Args[0], "-test.run=^$", "-test.bench=^BenchmarkRetentionPauseChild$", "-test.benchtime=1x")
 	cmd.Env = append(os.Environ(), pauseChildDir+"="+state, pauseChildNeed+"="+strconv.FormatInt(need, 10))
 	out, err := cmd.CombinedOutput()
 	found := false
@@ -429,15 +469,12 @@ func BenchmarkRetentionPauseChild(b *testing.B) {
 	cancel()
 	<-runDone
 	sessions1, mint1 := count()
-	var o100, o250 int
-	for i := range loadSteps {
-		o100, o250 = o100+st.over100h[i], o250+st.over250h[i]
-	}
+	o100, o250 := chunkHoldsOver(&st)
 	hold, kind := longestHold(&st, tr)
 	fmt.Printf("ret-pause run=%.2fs sessions-evicted=%d mint-evicted=%d evict-chunks=%d shrink-chunks=%d hold-max=%.1fms hold-kind=%s "+
-		"hold>100ms=%d hold>250ms=%d dropped=%d paused=%.2fs resumed=%t rss=%d file-before=%d file-after=%d cap=%d need=%d\n",
+		"chunk-hold>100ms=%d chunk-hold>250ms=%d pass>100ms=%d pass>250ms=%d dropped=%d paused=%.2fs resumed=%t rss=%d file-before=%d file-after=%d cap=%d need=%d\n",
 		took.Seconds(), sessions0-sessions1, mint0-mint1, st.chunks[first], st.chunks[first+1], ms(hold), kind,
-		o100, o250, dropped, paused.Seconds(), resumed, procStatus(b, "VmHWM"), fileBefore, fileAfter, capBytes, need)
+		o100, o250, st.passOver100, st.passOver250, dropped, paused.Seconds(), resumed, procStatus(b, "VmHWM"), fileBefore, fileAfter, capBytes, need)
 }
 
 // TestTP15FloodFixtureShape checks the flood mix at a small size (T-P-15). Each
@@ -456,7 +493,7 @@ func TestTP15FloodFixtureShape(t *testing.T) {
 	check(t, Migrate(db, "origin"))
 	const n = 1000
 	now := time.Now()
-	cut := now.Add(-floodAddressDays * 24 * time.Hour).UnixMilli()
+	cut := now.Add(-8 * 24 * time.Hour).UnixMilli()
 	line7 := now.Add(-7 * 24 * time.Hour).UnixMilli()
 	populate(t, db, n, true)
 	count := func(where string) (v int) {
@@ -476,6 +513,17 @@ func TestTP15FloodFixtureShape(t *testing.T) {
 	if old := count(fmt.Sprintf("session WHERE ip IS NOT NULL AND last_seen <= %d", cut)); old != 0 {
 		t.Errorf("%d session rows older than 8 days have an address", old)
 	}
+	if old := count(fmt.Sprintf("session WHERE ip IS NOT NULL AND first_seen <= %d", cut)); old != 0 {
+		t.Errorf("%d session rows with a first_seen older than 8 days have an address", old)
+	}
+	var oldest int64
+	check(t, db.QueryRow("SELECT min(last_seen) FROM session").Scan(&oldest))
+	if age := now.Sub(time.UnixMilli(oldest)); age < 119*24*time.Hour {
+		t.Errorf("the oldest last_seen is %s old, want at least 119 days", age)
+	}
+	if bad := count("session WHERE ip_hmac GLOB '*[^0-9a-f]*'"); bad != 0 {
+		t.Errorf("%d session rows with an ip_hmac that is not lower-case hex", bad)
+	}
 	if step := count(fmt.Sprintf("session WHERE ip IS NOT NULL AND last_seen <= %d AND last_seen > %d", line7, cut)); step == 0 {
 		t.Error("no session row of 7 to 8 days has an address")
 	}
@@ -487,27 +535,64 @@ func TestTP15FloodFixtureShape(t *testing.T) {
 	}
 }
 
+// TestTP15FloodRuleLines checks the rule lines of the longest values in the
+// flood mix (T-P-15). A TRUNCATE of over 250 ms is a writer hold that the host
+// gate does not excuse.
+func TestTP15FloodRuleLines(t *testing.T) {
+	const what = "writer holds over 250 ms are not a COMMIT with no page"
+	const long, short = 300 * time.Millisecond, 40 * time.Millisecond
+	for _, c := range []struct {
+		name   string
+		gateOn bool
+		d      time.Duration
+		bad    int
+		want   string
+	}{
+		{"gate off, long", false, long, 0, "ret-rule FAIL: longest writer hold 300.0 ms <= 250 ms"},
+		{"gate on, long, no bad hold", true, long, 0, "ret-rule SKIP(host): longest writer hold 300.0 ms <= 250 ms"},
+		{"gate on, long, one bad hold", true, long, 1, "ret-rule FAIL: longest writer hold 300.0 ms <= 250 ms; 1 " + what},
+		{"gate on, short", true, short, 0, "ret-rule PASS: longest writer hold 40.0 ms <= 250 ms"},
+	} {
+		if got := floodLongestRule(c.gateOn, "writer hold", c.d, c.bad, what); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+	for _, gateOn := range []bool{false, true} {
+		now := time.Now()
+		tr := &holdTrace{passOpen: true, passKind: kindTruncate, passAt: now.Add(-long), st: &loadStats{}}
+		tr.endPass(now)
+		rules := floodLongestRules(gateOn, 0, tr)
+		if !strings.HasPrefix(rules[0], "ret-rule FAIL: longest writer hold ") || !strings.HasSuffix(rules[0], "; 1 "+what) {
+			t.Errorf("gate %t: TRUNCATE rule line %q, want a FAIL with a count of 1", gateOn, rules[0])
+		}
+		if !strings.HasPrefix(rules[1], "ret-rule PASS: longest pass 0.0 ms") {
+			t.Errorf("gate %t: pass rule line %q, want PASS", gateOn, rules[1])
+		}
+		if got, want := over250Line(tr), "ret-over250 statement=0 commit-no-page=0 pass=0 truncate=1"; got != want {
+			t.Errorf("gate %t: got %q, want %q", gateOn, got, want)
+		}
+	}
+}
+
 // TestTP15HoldKindClassifier checks the kind of a hold over 250 ms (T-P-15).
 // It has one input of each kind, and the ties and the page cases.
 func TestTP15HoldKindClassifier(t *testing.T) {
 	const s = time.Second
 	for _, c := range []struct {
 		name                     string
-		pass                     bool
 		body, commit, bcom, rest time.Duration
 		chunkMoved, batchMoved   bool
 		want                     int
 	}{
-		{"pass", true, 0, 0, 0, 0, false, false, holdPass},
-		{"long body", false, 3 * s, s, 0, s, false, false, holdStatement},
-		{"long rest", false, s, s, 0, 3 * s, false, false, holdStatement},
-		{"chunk commit, no page", false, s, 3 * s, 0, s, false, false, holdCommitNoPage},
-		{"chunk commit, pages", false, s, 3 * s, 0, s, true, false, holdStatement},
-		{"batch commit, no page", false, s, s, 3 * s, s, true, false, holdCommitNoPage},
-		{"batch commit, pages", false, s, s, 3 * s, s, false, true, holdStatement},
-		{"tie of body and commit", false, 3 * s, 3 * s, 0, 0, false, false, holdStatement},
+		{"long body", 3 * s, s, 0, s, false, false, holdStatement},
+		{"long rest", s, s, 0, 3 * s, false, false, holdStatement},
+		{"chunk commit, no page", s, 3 * s, 0, s, false, false, holdCommitNoPage},
+		{"chunk commit, pages", s, 3 * s, 0, s, true, false, holdStatement},
+		{"batch commit, no page", s, s, 3 * s, s, true, false, holdCommitNoPage},
+		{"batch commit, pages", s, s, 3 * s, s, false, true, holdStatement},
+		{"tie of body and commit", 3 * s, 3 * s, 0, 0, false, false, holdStatement},
 	} {
-		if got := classifyHold(c.pass, c.body, c.commit, c.bcom, c.rest, c.chunkMoved, c.batchMoved); got != c.want {
+		if got := classifyHold(c.body, c.commit, c.bcom, c.rest, c.chunkMoved, c.batchMoved); got != c.want {
 			t.Errorf("%s: kind %s, want %s", c.name, holdKindNames[got], holdKindNames[c.want])
 		}
 	}
