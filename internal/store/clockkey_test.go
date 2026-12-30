@@ -520,9 +520,9 @@ func TestTU27BatchKeyOfAPendingJumpAtTheRowCap(t *testing.T) {
 	}
 }
 
-// T-U-27, SEC-40: with 4 095 rows, a batch that writes the key of a pending
-// grace jump adds the row of the jump. The key has no capped flag, and the
-// clock has none. The counter stays 0.
+// T-U-27, SEC-40: with 4 095 rows, a batch writes the key of a pending grace
+// jump. It adds the row of the jump. The key has no capped flag, and the clock
+// has none. The counter stays 0.
 func TestTU27BatchKeyOfAPendingJumpBelowTheRowCap(t *testing.T) {
 	r, f, buf := jumpCapRig(t, rowCap-1, false)
 	res := pendingJump(t, r, f)
@@ -548,9 +548,9 @@ func TestTU27BatchKeyOfAPendingJumpBelowTheRowCap(t *testing.T) {
 	}
 }
 
-// T-U-27, T-U-30: after a capped grace jump has its commit, a batch that moves a
-// range end writes the key through moveKey. That key keeps the capped flag, and
-// the clock keeps it too. The batch holds no jump and does not count it again.
+// T-U-27, T-U-30: a capped grace jump has its commit. Then a batch moves a
+// range end and writes the key through moveKey. That key keeps the capped
+// flag, and the clock keeps it too. The batch does not count the jump again.
 func TestTU27BatchKeyAfterACappedJumpKeepsTheFlag(t *testing.T) {
 	r, f, _ := jumpCapRig(t, rowCap, false)
 	res := pendingJump(t, r, f)
@@ -575,10 +575,10 @@ func TestTU27BatchKeyAfterACappedJumpKeepsTheFlag(t *testing.T) {
 	}
 }
 
-// T-U-27, SEC-40: a key write that commits and then fails its sync pragma is
-// tried again. The retry finds the row of its jump. It adds no second row, it
-// sets no capped flag, and it counts nothing. This holds with 4 095 rows, where
-// the first try fills the table, and with 4 094 rows, where the table has room.
+// T-U-27, SEC-40: a key write commits and then fails its sync pragma. It is
+// tried again. The retry finds the row of its jump. It adds no second row, sets
+// no capped flag, and counts nothing. This holds with 4 095 rows, where the
+// first try fills the table. It also holds with 4 094 rows.
 func TestTU27HeldKeyRetryAfterItsCommitFindsTheRowOfTheJump(t *testing.T) {
 	for _, rows := range []int{rowCap - 1, rowCap - 2} {
 		t.Run(fmt.Sprintf("%d rows", rows), func(t *testing.T) {
@@ -629,10 +629,10 @@ func TestTU27HeldKeyRetryAfterItsCommitFindsTheRowOfTheJump(t *testing.T) {
 	}
 }
 
-// T-U-27, T-U-30: at the cap, a key write commits with the capped flag and then
-// fails its sync pragma. Before the retry, a row of the table is gone. The retry
-// adds the row of the jump and stores no flag. The clock flag follows the stored
-// key, so it is clear. The first try counted the jump, and the retry does not.
+// T-U-27, T-U-30: at the cap, a key write commits with the capped flag. Then
+// its sync pragma fails. Before the retry, a row of the table is gone. The
+// retry adds the row of the jump and stores no flag. The clock flag follows
+// the stored key, so it is clear. The retry does not count the jump again.
 func TestTU27HeldKeyRetryWithRoomClearsTheClockFlag(t *testing.T) {
 	r, f, buf := jumpCapRig(t, rowCap, false)
 	res := pendingJump(t, r, f)
