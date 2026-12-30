@@ -282,6 +282,10 @@ type Loader struct {
 	events *event.Queue
 	log    *slog.Logger
 
+	// eventNow gives the ts of the events. SetEventClock sets it under
+	// loadMu. A nil eventNow means the events use now.
+	eventNow event.Clock
+
 	// expiryKick asks the expiry watch for a check. It has a buffer of 1.
 	expiryKick chan struct{}
 }
@@ -555,6 +559,8 @@ func (l *Loader) loadBytes(dir *os.Root, c chain, archive, sig []byte, start boo
 		return nil, ErrMinEngine
 	}
 	rb := NewRollback(dir)
+	// The wall clock is on purpose here. The expires time of a bundle is an
+	// external time, so it is not sensor time.
 	expired, err := rb.Check(m, sum, class, l.now(), start)
 	if err != nil {
 		return nil, fixed(err)

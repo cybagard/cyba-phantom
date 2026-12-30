@@ -1,6 +1,21 @@
 package bundle
 
-import "time"
+import (
+	"time"
+
+	"github.com/cybagard/cyba-phantom/internal/event"
+)
+
+// SetEventClock sets the clock for the ts of the bundle_load and
+// bundle_rejected events. The sensor gives it the sensor time. A nil clock
+// keeps the loader clock. The expires check, the swap gap and the token ring
+// do not use it. A caller must call it before the first load that is not a
+// start load.
+func (l *Loader) SetEventClock(c event.Clock) {
+	loadMu.Lock()
+	defer loadMu.Unlock()
+	l.eventNow = c
+}
 
 // SetClock sets the clock and the sleep of the loader. A test uses it, so the
 // swap gap needs no real wait. The sensor never calls it. A caller must call

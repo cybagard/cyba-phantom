@@ -182,6 +182,85 @@ func TestTU08EventsAndLogLines(t *testing.T) {
 	}
 }
 
+// T-U-08, T-U-30: with an event clock, the events take their ts from it.
+// This holds for bundle_load and for bundle_rejected. The loader clock is not
+// used. The two clocks are 2 d apart.
+func TestTU30EventsTakeTsFromEventClock(t *testing.T) {
+	loader := testNow
+	events := testNow.Add(-48 * time.Hour)
+	cases := []struct {
+		name string
+		put  string
+		kind event.Kind
+	}{
+		{"accept", mf(ver(3)), event.KindBundleLoad},
+		{"reject", mf(ver(1)), event.KindBundleRejected},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := running(t)
+			e.l.now = func() time.Time { return loader }
+			e.l.SetEventClock(func() time.Time { return events })
+			p := e.observe(e.l)
+			e.install("bundle/current", c.put)
+			_, _ = e.l.LoadFrom(SourceSignal)
+			evs, _ := p.take(t)
+			if len(evs) != 1 || evs[0].Kind() != c.kind {
+				t.Fatalf("%d events; want one of kind %v", len(evs), c.kind)
+			}
+			if got, want := evs[0].Record().TS, events.UnixMilli(); got != want {
+				t.Errorf("ts %d, want the event clock %d (loader clock %d)", got, want, loader.UnixMilli())
+			}
+		})
+	}
+}
+
+// T-U-08, T-U-30: the expires check reads the loader clock. The expires time
+// of the bundle is 1 d before the loader clock and 1 d after the event clock.
+// The load gives expired, and its event carries the event clock.
+func TestTU30ExpiresReadsLoaderClock(t *testing.T) {
+	loader := time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC)
+	events := loader.Add(-48 * time.Hour)
+	e := running(t)
+	e.l.now = func() time.Time { return loader }
+	e.l.SetEventClock(func() time.Time { return events })
+	p := e.observe(e.l)
+	e.install("bundle/current", mf(ver(3), expiredRepl...))
+	b, err := e.l.LoadFrom(SourceSignal)
+	evs, _ := p.take(t)
+	if b != nil || err != ErrExpired || len(evs) != 1 {
+		t.Fatalf("bundle %v, err %v, %d events; want expired and one event", b, err, len(evs))
+	}
+	if evs[0].Kind() != event.KindBundleRejected || detail(t, evs[0])["reason"] != "expired" {
+		t.Errorf("event kind %v, detail %v", evs[0].Kind(), detail(t, evs[0]))
+	}
+	if got, want := evs[0].Record().TS, events.UnixMilli(); got != want {
+		t.Errorf("ts %d, want the event clock %d (loader clock %d)", got, want, loader.UnixMilli())
+	}
+}
+
+// T-U-08, T-U-30: with no event clock, the events take their ts from the
+// loader clock. A nil event clock set again does the same. The loader clock
+// is far from the wall clock.
+func TestTU30NoEventClockKeepsLoaderClock(t *testing.T) {
+	e := running(t)
+	e.l.now = func() time.Time { return testNow }
+	p := e.observe(e.l)
+	e.l.SetEventClock(func() time.Time { return testNow.Add(-48 * time.Hour) })
+	e.l.SetEventClock(nil)
+	e.install("bundle/current", mf(ver(3)))
+	if _, err := e.l.LoadFrom(SourceSignal); err != nil {
+		t.Fatal(err)
+	}
+	evs, _ := p.take(t)
+	if len(evs) != 1 {
+		t.Fatalf("%d events, want one", len(evs))
+	}
+	if got, want := evs[0].Record().TS, testNow.UnixMilli(); got != want {
+		t.Errorf("ts %d, want the loader clock %d", got, want)
+	}
+}
+
 // T-U-08, T-S-20: the text of a manifest member of a rejected bundle is not in
 // the record. It is not in the log or the error.
 func TestTU08ManifestMarkersStayOut(t *testing.T) {
