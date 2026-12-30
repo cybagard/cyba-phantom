@@ -278,11 +278,12 @@ func stepIndex(steps []string, suffix string) int {
 // TestTS39_RetireOriginsBeforeRetireTxt stops the retire at each step. The
 // state has no part that names an origin, and it has one entry to move. The
 // retire adds the origin to retired/origins before it writes retire.txt.
-// After each stop, the test looks at the state. When retire.txt is there or an
-// entry moved, the old origin must be in retired/origins. A resume with a
-// changed origin cannot lose it. A start with the old origin then refuses.
-// A stop before the origins write leaves no line for the old origin, no
-// retire.txt and no moved entry. That is the documented behavior.
+// After each stop, the test looks at the state. When retire.txt is there or
+// retired/pending/store is there, the old origin must be in retired/origins.
+// A resume with a changed origin cannot lose the old origin. A start with the
+// old origin then refuses. A stop before the origins write leaves no line for
+// the old origin, no retire.txt and no moved entry. Then no record names the
+// old origin, so the resume loses nothing.
 func TestTS39_RetireOriginsBeforeRetireTxt(t *testing.T) {
 	build := func(t *testing.T) *retireFx {
 		f := newRetireFx(t)
@@ -315,8 +316,8 @@ func TestTS39_RetireOriginsBeforeRetireTxt(t *testing.T) {
 			}
 			data, _ := os.ReadFile(filepath.Join(f.dir, "retired/origins"))
 			has := slices.Contains(strings.Split(string(data), "\n"), retireOrigin)
-			// A record names it: retire.txt is there, an entry moved, or
-			// retired/<date> is there.
+			// A record names the old origin: retire.txt,
+			// retired/pending/store or retired/<date> is there.
 			named := f.exists("retired/pending/retire.txt") || f.exists("retired/pending/store") ||
 				f.exists("retired/"+retireDay)
 			if named && !has {
