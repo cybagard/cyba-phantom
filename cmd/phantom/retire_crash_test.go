@@ -265,6 +265,100 @@ func TestTS39_RetireCrashMatrix(t *testing.T) {
 	}
 }
 
+// stepIndex gives the number of the first step that ends with suffix, or 0.
+func stepIndex(steps []string, suffix string) int {
+	for i, s := range steps {
+		if strings.HasSuffix(s, suffix) {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+// TestTS39_RetireOriginsBeforeRetireTxt stops the retire at each step. The
+// state has no part that names an origin, and it has one entry to move. The
+// retire adds the origin to retired/origins before it writes retire.txt.
+// After each stop, the test looks at the state. When retire.txt is there or
+// retired/pending/store is there, the old origin must be in retired/origins.
+// A resume with a changed origin cannot lose the old origin. A start with the
+// old origin then refuses. A stop before the origins write leaves no line for
+// the old origin, no retire.txt and no moved entry. Then no record names the
+// old origin, so the resume loses nothing.
+func TestTS39_RetireOriginsBeforeRetireTxt(t *testing.T) {
+	build := func(t *testing.T) *retireFx {
+		f := newRetireFx(t)
+		db, _ := f.rels()
+		f.put(db, []byte("db"), 0o600)
+		return f
+	}
+	var steps []string
+	t.Run("no stop", func(t *testing.T) {
+		f := build(t)
+		base := newStepper(t, f, 0)
+		if f.run(); f.code != 0 {
+			t.Fatalf("run with no stop: exit %d, stderr %q", f.code, f.err.String())
+		}
+		steps = base.steps
+	})
+	origins := stepIndex(steps, "rename origins.tmp")
+	txt := stepIndex(steps, " retire.txt.tmp")
+	if origins == 0 || txt == 0 || origins > txt {
+		t.Errorf("origins write at step %d, retire.txt at step %d; want origins first", origins, txt)
+	}
+	for k := 1; k <= len(steps); k++ {
+		t.Run(fmt.Sprintf("%03d %s", k, steps[k-1]), func(t *testing.T) {
+			f := build(t)
+			st := newStepper(t, f, k)
+			f.run()
+			st.off = true
+			if f.code != 1 || f.out.Len() != 0 {
+				t.Fatalf("stopped run: exit %d, stdout %q, stderr %q", f.code, f.out.String(), f.err.String())
+			}
+			data, _ := os.ReadFile(filepath.Join(f.dir, "retired/origins"))
+			has := slices.Contains(strings.Split(string(data), "\n"), retireOrigin)
+			// A record names the old origin: retire.txt,
+			// retired/pending/store or retired/<date> is there.
+			named := f.exists("retired/pending/retire.txt") || f.exists("retired/pending/store") ||
+				f.exists("retired/"+retireDay)
+			if named && !has {
+				t.Fatalf("a record names the origin, but retired/origins is %q", data)
+			}
+			if k <= origins && has {
+				t.Fatalf("stop before the origins write, but retired/origins is %q", data)
+			}
+			if !f.exists("retired/pending") {
+				if has {
+					// The last rename is done.
+					if !f.exists("retired/" + retireDay) {
+						t.Fatalf("origins has the old origin, but there is no retired/pending and no retired/%s", retireDay)
+					}
+					f.refusesStart(retireOrigin, wantRetiredStart)
+				}
+				return
+			}
+			f.refusesStart(retireOrigin, wantPendingStart)
+			f.cfg = writeFile(t, strings.Replace(validBody(t), "origin: test/origin", "origin: second/origin", 1))
+			if f.run(); f.code != 0 || f.err.Len() != 0 {
+				t.Fatalf("resume: exit %d, stderr %q", f.code, f.err.String())
+			}
+			got := f.read("retired/origins")
+			if !slices.Contains(strings.Split(got, "\n"), "second/origin") {
+				t.Errorf("retired/origins after the resume has no second/origin: %q", got)
+			}
+			if has {
+				if !strings.HasPrefix(got, retireOrigin+"\n") {
+					t.Errorf("retired/origins after the resume: %q", got)
+				}
+				f.refusesStart(retireOrigin, wantRetiredStart)
+			} else if got != "second/origin\n" {
+				// The accepted case: before the origins write, no record
+				// names the old origin, so the resume loses nothing.
+				t.Errorf("retired/origins after the resume: %q, want only second/origin", got)
+			}
+		})
+	}
+}
+
 // TestTS39_RetireSyncAfterRename checks a failed sync after the last rename. It
 // is no crash: the run gives exit 1 with the directory line, and retired/<date>
 // is there. The next run gives the line of a done retire. A start with the old
