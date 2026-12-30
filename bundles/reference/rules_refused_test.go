@@ -1847,7 +1847,8 @@ func placeRows() []row {
 			"grammar-doctype grammar-round-trip-off grammar-round-trip-on"),
 		gramRow("page with the frame and the doctype", put(pagePath, start+end+"</html>\n"), pagePath, ""),
 		gramRow("fragment with no doctype", put(pagePath, "<p>"+useT1+"</p>"), pagePath, ""),
-		// The parser drops the text. The head has no text outside an element.
+		// The parser ends the head at the text and starts the body. The head
+		// has no text outside an element.
 		frameRow("text after a void element in the head", strings.Replace(start, "<title>", "shop <title>", 1)+hide+
 			"</head>\n<body class=\"hidden\">\n"+basePage+"\n</body>\n</html>\n",
 			"grammar-prose(text) grammar-round-trip-off grammar-round-trip-on marker"),
