@@ -489,7 +489,7 @@ func (s *Schedule) runKind(stop context.Context, st time.Time, capOnly bool) {
 		if s.w.clk != nil {
 			known = &s.w.knownJump
 		}
-		steps = runStepsKnown(st, st, st, s.ip, s.raw, s.events, known, s.w.stored)
+		steps = runStepsKnown(st, s.ip, s.raw, s.events, known, s.w.stored)
 		steps = withCap(steps, run, s.w, s.maxBytes, s.dbRel, st, s.capUnmet, s.tune)
 	}
 	_ = s.exec(stop, run, steps)
@@ -516,7 +516,7 @@ func (s *Schedule) exec(stop context.Context, run *retentionRun, steps []retenti
 	return err
 }
 
-// eventTime returns the time that the event step takes in place of tDel. The
+// eventTime returns the time that the event step takes in place of S. The
 // day step counts the callbacks of a UTC day only when the day is done. With
 // events equal to raw, the event cutoff is the raw cutoff. Then the event step
 // can delete the callbacks of that UTC day before the cutoff. The day step has
@@ -528,18 +528,18 @@ func (s *Schedule) exec(stop context.Context, run *retentionRun, steps []retenti
 // Such a row that comes after the roll-up step and before the day step ends
 // stops the day step. The event step then caps its cutoff in each chunk: see
 // newEventExpireStep. The event step can delete such a row that comes after
-// the day step, with no roll-up. With bad raw days or a zero tDel, the time is
-// tDel. The event step itself refuses bad events days, for any time.
-func eventTime(tDel time.Time, raw, events int) time.Time {
-	cut, ok := rollupCutoff(tDel, raw)
+// the day step, with no roll-up. With bad raw days or a zero S, the time is
+// S. The event step itself refuses bad events days, for any time.
+func eventTime(s time.Time, raw, events int) time.Time {
+	cut, ok := rollupCutoff(s, raw)
 	if !ok {
-		return tDel
+		return s
 	}
 	capped := time.UnixMilli(rollupDayStart(cut) + int64(events)*rollupDayMs)
-	if capped.Before(tDel) {
+	if capped.Before(s) {
 		return capped
 	}
-	return tDel
+	return s
 }
 
 // runSteps returns the steps of one run in order. The roll-up step and the day
@@ -554,38 +554,39 @@ func eventTime(tDel time.Time, raw, events int) time.Time {
 // day. The event step keeps each row with a stored ts at or after that day.
 // These three deletes come before the field clear. The reason is the same as
 // for the raw delete.
-// The clear does not write rows that the event delete removes. The clear takes
-// its cutoff from tPriv.
+// The clear does not write rows that the event delete removes.
 // The clock_jump delete comes after the event and session deletes, so it sees
 // their result. The mark step is last, so a run that ends early writes no
 // retention_last.
 //
-// The time of the run is `st`. The mark step takes it. This form is for tests
-// that need no clock_jump bound. The mint step reads tDel as its S. See
-// runStepsKnown.
-func runSteps(st, tDel, tPriv time.Time, ip, raw, events int) []retentionStep {
-	return runStepsKnown(st, tDel, tPriv, ip, raw, events, nil, func() (time.Time, error) { return tDel, nil })
+// The time of the run is `s`. Each cutoff comes from it. The event step takes
+// eventTime(s, ...), which can be earlier. The clock_jump step takes no time.
+// The mark step takes `s`. The mint step reads `stored`, which is `s` here.
+// This form is for tests that need no clock_jump bound. See runStepsKnown.
+func runSteps(s time.Time, ip, raw, events int) []retentionStep {
+	return runStepsKnown(s, ip, raw, events, nil, func() (time.Time, error) { return s, nil })
 }
 
 // runStepsKnown is runSteps with a bound for the clock_jump delete and a read
-// of S. The mark step takes `st`, the S at the start of the run. The clock_jump
-// delete reads *known when it runs: the largest clock_jump id at StartClock
-// (see newJumpExpireStep). A nil known gives no protected row. The mint step
-// calls `stored` at each call (see newMintStep).
-func runStepsKnown(st, tDel, tPriv time.Time, ip, raw, events int, known *int64, stored func() (time.Time, error)) []retentionStep {
+// of the stored time. The mark step takes `s`, the S at the start of the run.
+// The clock_jump delete reads *known when it runs: the largest clock_jump id at
+// StartClock (see newJumpExpireStep). A nil known gives no protected row. The
+// mint step calls `stored` at each call (see newMintStep). In production,
+// `stored` gives the stored time of the writer.
+func runStepsKnown(s time.Time, ip, raw, events int, known *int64, stored func() (time.Time, error)) []retentionStep {
 	return []retentionStep{
-		newRollupStep(tDel, raw),
-		newRollupDayStep(tDel, raw),
-		newIPStep(tPriv, ip),
-		newJumpRawDeleteStep(tDel, raw),
-		newCounterDeleteStep(tDel, raw),
-		newEventExpireStep(eventTime(tDel, raw, events), events),
-		newTokenExpireStep(tDel, events),
-		newJumpSessionExpireStep(tDel, events),
+		newRollupStep(s, raw),
+		newRollupDayStep(s, raw),
+		newIPStep(s, ip),
+		newJumpRawDeleteStep(s, raw),
+		newCounterDeleteStep(s, raw),
+		newEventExpireStep(eventTime(s, raw, events), events),
+		newTokenExpireStep(s, events),
+		newJumpSessionExpireStep(s, events),
 		newJumpExpireStep(known),
-		newFieldClearStep(tPriv, raw),
-		newMintStep(tDel, raw, stored),
-		markStep(st),
+		newFieldClearStep(s, raw),
+		newMintStep(s, raw, stored),
+		markStep(s),
 	}
 }
 

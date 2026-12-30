@@ -190,7 +190,7 @@ func TestTU11NoRetentionEventWithoutRun(t *testing.T) {
 		t.Fatalf("%d retention rows, %d rows, want 0 and 3", n, r.events())
 	}
 	ctx := context.Background()
-	rq := retentionRequest{reply: make(chan error, 1), gone: ctx.Done(), steps: runSteps(rollTDel, rollTDel, rollTDel, 7, 30, 90)}
+	rq := retentionRequest{reply: make(chan error, 1), gone: ctx.Done(), steps: runSteps(rollTDel, 7, 30, 90)}
 	r.w.serveRetention(ctx, r.tick, nil, rq)
 	if err := <-rq.reply; err != nil || r.events() != 0 || retentionRows(t, r) != 0 {
 		t.Fatalf("no run record: error %v, %d rows", err, r.events())
