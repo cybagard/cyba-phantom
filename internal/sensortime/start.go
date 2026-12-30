@@ -227,13 +227,14 @@ func (c *Clock) record(at, size int64, kind string) *JumpResult {
 	return &JumpResult{ID: c.lastID, Size: size, Kind: kind}
 }
 
-// SetCapped keeps the capped flag in the last forward jump, when its id is id.
-// The writer calls it only after the COMMIT of the key that has the flag. Each
-// later Snapshot then has the flag, until a new jump clears it. It is for the
-// check goroutine only.
-func (c *Clock) SetCapped(id int64) {
+// SetCapped sets the capped flag of the last forward jump to capped, when its
+// id is id. An id of 0 or another id changes nothing. The writer calls it only
+// after the COMMIT of a key, with the flag of that key. Each later Snapshot then
+// has the stored value, until a new jump clears it. It is for the check
+// goroutine only.
+func (c *Clock) SetCapped(id int64, capped bool) {
 	if id != 0 && c.st.Jump.ID == id {
-		c.st.Jump.Capped = true
+		c.st.Jump.Capped = capped
 	}
 }
 

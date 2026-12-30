@@ -39,6 +39,7 @@ const (
 	maxSessionSQL  = "SELECT coalesce(max(rowid), 0) FROM session"
 	maxJumpSQL     = "SELECT coalesce(max(id), 0) FROM clock_jump"
 	countJumpSQL   = "SELECT count(*) FROM clock_jump"
+	hasJumpSQL     = "SELECT EXISTS (SELECT 1 FROM clock_jump WHERE id = ?)"
 	insertJumpSQL  = "INSERT INTO clock_jump (id, event_from, event_to, session_from, session_to, j, at) VALUES (?, ?, ?, ?, ?, ?, ?)"
 	readSensorTime = "SELECT value FROM meta WHERE key = '" + sensorTimeKey + "'"
 )
@@ -276,11 +277,20 @@ func isGrace(j *sensortime.JumpResult) bool {
 
 // insertGrace inserts the clock_jump row of jump in tx. It reads the jump from
 // st. A nil jump and a jump of another kind add no row. The row ends are the
-// rowids before the floor of st. The function leaves the row out when
-// clock_jump has maxJumpRows rows or more. Then it returns capped = true. In
-// all other cases, it returns capped = false (ADR-043).
+// rowids before the floor of st. The function adds no row when clock_jump has a
+// row with the id of the jump. A key write that is tried again after a COMMIT
+// finds that row. The function leaves the row out when clock_jump has
+// maxJumpRows rows or more. Then it returns capped = true. In all other cases,
+// it returns capped = false (ADR-043).
 func insertGrace(ctx context.Context, tx *sql.Tx, st sensortime.State, jump *sensortime.JumpResult) (capped bool, err error) {
 	if !isGrace(jump) {
+		return false, nil
+	}
+	var has bool
+	if err := tx.QueryRowContext(ctx, hasJumpSQL, st.Jump.ID).Scan(&has); err != nil {
+		return false, dbFail(err)
+	}
+	if has {
 		return false, nil
 	}
 	var rows int64
@@ -310,15 +320,15 @@ func (w *Writer) cappedJump() {
 // no clock_jump row (SEC-40). The table was at its row cap for each of them.
 // Each of these jumps still moved S, and the stored key holds it. In a disk
 // pause, writeKey can commit and then fail its sync pragma with a full disk.
-// The key is then written again, and its jump counts again. 04 §2 names this
-// count phantom_clock_jump_capped_total.
+// The key is then written again. The jump counts again only when the first try
+// added no row. 04 §2 names this count phantom_clock_jump_capped_total.
 func (w *Writer) CappedJumps() uint64 { return w.cappedJumps.Load() }
 
 // keyStored sets the state in memory. Call it only after a COMMIT that stored
 // the key of st. The floor is not below the values in memory. After a grace
 // jump, a new row must not get a rowid in the range of the jump. It ends the
 // due state and forgets the kept jump (see keyDue). Then it calls Committed.
-// When the stored key has the capped flag, the clock keeps it for its later
+// The clock flag follows the stored key, set or clear, for its later
 // Snapshots. The clock never gets a flag from a try that did not commit.
 func (w *Writer) keyStored(st sensortime.State) {
 	w.floorEvent, w.floorSession = st.NextEvent, st.NextSession
@@ -326,9 +336,7 @@ func (w *Writer) keyStored(st sensortime.State) {
 	w.lastKey = st.BootClock
 	w.keyDue, w.keyJump = false, nil
 	w.clk.Committed()
-	if st.Jump.Capped {
-		w.clk.SetCapped(st.Jump.ID)
-	}
+	w.clk.SetCapped(st.Jump.ID, st.Jump.Capped)
 }
 
 // moveKey writes the key in the transaction of a batch that moves a range end

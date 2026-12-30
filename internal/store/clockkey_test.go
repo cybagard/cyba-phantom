@@ -477,7 +477,7 @@ func TestTU27CappedJumpCountsOnlyAfterItsCommit(t *testing.T) {
 		t.Fatalf("after the retry: counter %d and %d cap lines, want 1 and 1", n, lines)
 	}
 	if st := r.key(); st.Jump.ID != 1 || !st.Jump.Capped || count(t, r.db, "SELECT count(*) FROM clock_jump") != rowCap {
-		t.Fatalf("key jump %+v, want the id 1, and %d rows", st.Jump, rowCap)
+		t.Fatalf("key jump %+v, want the id 1 with the capped flag, and %d rows", st.Jump, rowCap)
 	}
 }
 
@@ -517,6 +517,158 @@ func TestTU27BatchKeyOfAPendingJumpAtTheRowCap(t *testing.T) {
 	}
 	if st, err := r.w.clk.Snapshot(); err != nil || !st.Jump.Capped {
 		t.Fatalf("snapshot %+v %v, want the capped flag", st, err)
+	}
+}
+
+// T-U-27, SEC-40: with 4 095 rows, a batch that writes the key of a pending
+// grace jump adds the row of the jump. The key has no capped flag, and the
+// clock has none. The counter stays 0.
+func TestTU27BatchKeyOfAPendingJumpBelowTheRowCap(t *testing.T) {
+	r, f, buf := jumpCapRig(t, rowCap-1, false)
+	res := pendingJump(t, r, f)
+	r.w.keyDue, r.w.keyJump, r.w.graceAt = true, res.Jump, res.State.Jump.At
+	batch := []*event.Event{evAt(t, event.KindRequest, res.State.Jump.At-1)}
+	if err := r.w.write(batch); err != nil {
+		t.Fatal(err)
+	}
+	if st := r.key(); st.Jump.ID != 1 || st.Jump.Capped || r.w.keyDue {
+		t.Fatalf("key jump %+v, due %v, want the id 1, no flag and no due state", st.Jump, r.w.keyDue)
+	}
+	if st, err := r.w.clk.Snapshot(); err != nil || st.Jump.Capped {
+		t.Fatalf("snapshot %+v %v, want no capped flag", st.Jump, err)
+	}
+	if n := count(t, r.db, "SELECT count(*) FROM clock_jump"); n != rowCap {
+		t.Fatalf("%d rows, want %d", n, rowCap)
+	}
+	if n := count(t, r.db, "SELECT count(*) FROM clock_jump WHERE id = 1"); n != 1 {
+		t.Fatalf("%d rows of the new jump, want 1", n)
+	}
+	if n, lines := r.w.CappedJumps(), capLines(buf); n != 0 || lines != 0 {
+		t.Fatalf("counter %d and %d cap lines, want 0 and 0", n, lines)
+	}
+}
+
+// T-U-27, T-U-30: after a capped grace jump has its commit, a batch that moves a
+// range end writes the key through moveKey. That key keeps the capped flag, and
+// the clock keeps it too. The batch holds no jump and does not count it again.
+func TestTU27BatchKeyAfterACappedJumpKeepsTheFlag(t *testing.T) {
+	r, f, _ := jumpCapRig(t, rowCap, false)
+	res := pendingJump(t, r, f)
+	if err := r.w.writeKey(res.State, res.Jump); err != nil {
+		t.Fatal(err)
+	}
+	if st := r.key(); st.Jump.ID != 1 || !st.Jump.Capped || r.w.keyJump != nil {
+		t.Fatalf("key jump %+v, held jump %v, want the id 1 with the flag and no held jump", st.Jump, r.w.keyJump)
+	}
+	batch := []*event.Event{evAt(t, event.KindRequest, res.State.Jump.At-1)}
+	if err := r.w.write(batch); err != nil {
+		t.Fatal(err)
+	}
+	if st := r.key(); st.Jump.ID != 1 || !st.Jump.Capped {
+		t.Fatalf("key jump %+v after the batch, want the id 1 with the flag", st.Jump)
+	}
+	if st, err := r.w.clk.Snapshot(); err != nil || !st.Jump.Capped {
+		t.Fatalf("snapshot %+v %v, want the capped flag", st.Jump, err)
+	}
+	if n := r.w.CappedJumps(); n != 1 {
+		t.Fatalf("counter %d, want 1", n)
+	}
+}
+
+// T-U-27, SEC-40: a key write that commits and then fails its sync pragma is
+// tried again. The retry finds the row of its jump. It adds no second row, it
+// sets no capped flag, and it counts nothing. This holds with 4 095 rows, where
+// the first try fills the table, and with 4 094 rows, where the table has room.
+func TestTU27HeldKeyRetryAfterItsCommitFindsTheRowOfTheJump(t *testing.T) {
+	for _, rows := range []int{rowCap - 1, rowCap - 2} {
+		t.Run(fmt.Sprintf("%d rows", rows), func(t *testing.T) {
+			r, f, buf := jumpCapRig(t, rows, false)
+			res := pendingJump(t, r, f)
+			fullErr := realFull(t)
+			var once atomic.Bool
+			r.w.beforePragma = func(stmt string) error {
+				if stmt == "PRAGMA synchronous=NORMAL" && once.CompareAndSwap(false, true) {
+					return fullErr
+				}
+				return nil
+			}
+			r.w.paused.Store(true)
+			err := r.w.writeKey(res.State, res.Jump)
+			if err == nil || !once.Load() {
+				t.Fatalf("first try: error %v, pragma failed %v, want a full-disk error", err, once.Load())
+			}
+			r.w.holdKey(err, res.State.BootClock, res.Jump)
+			if !r.w.Healthy() || !r.w.keyDue || r.w.keyJump != res.Jump {
+				t.Fatalf("after the first try: healthy %v, due %v, want a healthy writer with the jump held",
+					r.w.Healthy(), r.w.keyDue)
+			}
+			f.at(2*time.Minute + checkEvery)
+			if err := r.w.writeSnapshot(); err != nil {
+				t.Fatalf("retry: %v", err)
+			}
+			if !r.w.Healthy() || r.w.keyDue {
+				t.Fatalf("after the retry: healthy %v, due %v, want a healthy writer and no due state",
+					r.w.Healthy(), r.w.keyDue)
+			}
+			if n := count(t, r.db, "SELECT count(*) FROM clock_jump WHERE id = 1"); n != 1 {
+				t.Fatalf("%d rows of the jump, want 1", n)
+			}
+			if n := count(t, r.db, "SELECT count(*) FROM clock_jump"); n != rows+1 {
+				t.Fatalf("%d rows, want %d", n, rows+1)
+			}
+			if st := r.key(); st.Jump.ID != 1 || st.Jump.Capped {
+				t.Fatalf("key jump %+v, want the id 1 with no flag", st.Jump)
+			}
+			if n, lines := r.w.CappedJumps(), capLines(buf); n != 0 || lines != 0 {
+				t.Fatalf("counter %d and %d cap lines, want 0 and 0", n, lines)
+			}
+			if st, err := r.w.clk.Snapshot(); err != nil || st.Jump.Capped {
+				t.Fatalf("snapshot %+v %v, want no capped flag", st.Jump, err)
+			}
+		})
+	}
+}
+
+// T-U-27, T-U-30: at the cap, a key write commits with the capped flag and then
+// fails its sync pragma. Before the retry, a row of the table is gone. The retry
+// adds the row of the jump and stores no flag. The clock flag follows the stored
+// key, so it is clear. The first try counted the jump, and the retry does not.
+func TestTU27HeldKeyRetryWithRoomClearsTheClockFlag(t *testing.T) {
+	r, f, buf := jumpCapRig(t, rowCap, false)
+	res := pendingJump(t, r, f)
+	fullErr := realFull(t)
+	var once atomic.Bool
+	r.w.beforePragma = func(stmt string) error {
+		if stmt == "PRAGMA synchronous=NORMAL" && once.CompareAndSwap(false, true) {
+			return fullErr
+		}
+		return nil
+	}
+	r.w.paused.Store(true)
+	err := r.w.writeKey(res.State, res.Jump)
+	if err == nil || !once.Load() {
+		t.Fatalf("first try: error %v, pragma failed %v, want a full-disk error", err, once.Load())
+	}
+	r.w.holdKey(err, res.State.BootClock, res.Jump)
+	if st, err := r.w.clk.Snapshot(); err != nil || !st.Jump.Capped {
+		t.Fatalf("snapshot %+v %v after the first try, want the capped flag", st.Jump, err)
+	}
+	mustExec(t, r.db, "DELETE FROM clock_jump WHERE id = 100000")
+	f.at(2*time.Minute + checkEvery)
+	if err := r.w.writeSnapshot(); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if n := count(t, r.db, "SELECT count(*) FROM clock_jump WHERE id = 1"); n != 1 {
+		t.Fatalf("%d rows of the jump, want 1", n)
+	}
+	if st := r.key(); st.Jump.ID != 1 || st.Jump.Capped {
+		t.Fatalf("key jump %+v, want the id 1 with no flag", st.Jump)
+	}
+	if st, err := r.w.clk.Snapshot(); err != nil || st.Jump.Capped {
+		t.Fatalf("snapshot %+v %v after the retry, want no capped flag", st.Jump, err)
+	}
+	if n, lines := r.w.CappedJumps(), capLines(buf); n != 1 || lines != 1 {
+		t.Fatalf("counter %d and %d cap lines, want 1 and 1", n, lines)
 	}
 }
 
@@ -962,10 +1114,11 @@ func TestTU30StoredLastHighestIdRefusesTheStart(t *testing.T) {
 		w := NewWriter(r.db, r.q, false, nil, r.w.rec)
 		err = w.StartClock(f.source())
 		if c.refuse && (ruleOf(err) != ruleStoredClock || w.clk != nil || dbText(t, r.db) != before) {
-			t.Errorf("highest id %d: error %v", c.hi, err)
+			t.Errorf("highest id %d: error %v, clock %v, rows changed %v; want the stored clock rule, no clock and no change",
+				c.hi, err, w.clk, dbText(t, r.db) != before)
 		}
 		if !c.refuse && (err != nil || w.clk == nil) {
-			t.Errorf("highest id %d: error %v", c.hi, err)
+			t.Errorf("highest id %d: error %v, clock %v; want no error and a clock", c.hi, err, w.clk)
 		}
 	}
 }

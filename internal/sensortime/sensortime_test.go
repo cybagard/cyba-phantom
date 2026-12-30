@@ -835,7 +835,8 @@ func TestTU30_NextJumpAboveHighestID(t *testing.T) {
 }
 
 // The flag stays in the state of the clock after SetCapped, until a new jump
-// clears it. SetCapped for another id changes nothing.
+// clears it. SetCapped with false clears it. SetCapped for another id, or
+// for id 0, changes nothing.
 func TestTU30_CappedFlagKeptUntilNextJump(t *testing.T) {
 	f := newFake(s0, time.Hour, goodID)
 	clk, _ := mustStart(t, f, StartInput{Stored: stored(s0, goodID, time.Hour)})
@@ -847,11 +848,11 @@ func TestTU30_CappedFlagKeptUntilNextJump(t *testing.T) {
 		}
 		return st
 	}
-	clk.SetCapped(4)
+	clk.SetCapped(4, true)
 	if snap().Jump.Capped {
 		t.Fatal("flag set for an id that is not the last jump")
 	}
-	clk.SetCapped(3)
+	clk.SetCapped(3, true)
 	if st := snap(); !st.Jump.Capped || st.Jump.ID != 3 {
 		t.Fatalf("flag not kept: %+v", st)
 	}
@@ -859,6 +860,18 @@ func TestTU30_CappedFlagKeptUntilNextJump(t *testing.T) {
 	if st := snap(); !st.Jump.Capped {
 		t.Fatalf("flag lost at a later snapshot: %+v", st)
 	}
+	// A clear for another id or for id 0 changes nothing. A clear for the
+	// id of the last jump removes the flag.
+	clk.SetCapped(4, false)
+	clk.SetCapped(0, false)
+	if st := snap(); !st.Jump.Capped || st.Jump.ID != 3 {
+		t.Fatalf("flag changed by a clear for another id or id 0: %+v", st)
+	}
+	clk.SetCapped(3, false)
+	if st := snap(); st.Jump.Capped || st.Jump.ID != 3 {
+		t.Fatalf("flag not cleared for the id of the last jump: %+v", st)
+	}
+	clk.SetCapped(3, true)
 	f.wall.Store(s0 + 3*hourMS)
 	r, err := clk.Check()
 	if err != nil || r.Jump == nil || r.State.Jump.Capped ||
@@ -872,7 +885,7 @@ func TestTU30_CappedFlagKeptUntilNextJump(t *testing.T) {
 	st := stored(s0, goodID, time.Hour)
 	st.Jump, st.MaxJumpID = Jump{}, 6
 	clk, _ = mustStart(t, newFake(s0, time.Hour, goodID), StartInput{Stored: st})
-	clk.SetCapped(0)
+	clk.SetCapped(0, true)
 	if snap().Jump.Capped {
 		t.Fatal("flag set with no jump")
 	}

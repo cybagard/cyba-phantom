@@ -270,7 +270,8 @@ func TestTU30_ResetBootFields(t *testing.T) {
 			}
 			if st.NextSession != c.ses || st.Jump.FirstSession != c.ses || st.Jump.ID != c.jumpID ||
 				st.MaxJumpID != c.jumpID || st.Jump.Capped {
-				t.Errorf("key %+v; want session floor %d and jump id %d", st, c.ses, c.jumpID)
+				t.Errorf("key %+v; want session floor %d, jump id %d, highest id %d and no capped flag",
+					st, c.ses, c.jumpID, c.jumpID)
 			}
 			if st.BootID != c.id || st.BootClock != c.boot || st.GraceSum != 0 {
 				t.Errorf("key %+v; want the boot id and clock of the source and U = 0", st)
