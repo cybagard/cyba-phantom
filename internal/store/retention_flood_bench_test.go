@@ -41,8 +41,8 @@ const (
 const bands = "CASE i % 4 WHEN 0 THEN 'human' WHEN 1 THEN 'crawler' WHEN 2 THEN 'agent-likely' ELSE 'agent-confirmed' END"
 
 // floodSessionSQL inserts a session row of production shape: a random id, a
-// JA4 text and an ip_hmac. The address is only on a row that is younger than
-// the last argument.
+// JA4 text and an ip_hmac. The id has the length of a production id, but it is
+// hex. The address is only on a row that is younger than the last argument.
 var floodSessionSQL = "INSERT INTO session (id, first_seen, last_seen, ip, ip_hmac, ja4, h2_fp, ua, hdr_order_hash, family, band) SELECT " + rollSID("i") +
 	", ? + i*?, ? + i*?, CASE WHEN ? + i*? > ? THEN printf('2001:db8:%x:%x::%x', i/65536 % 65536, i/256 % 256, i % 65536) END, " +
 	"lower(hex(randomblob(32))), 't13d' || printf('%04d', i % 10000) || 'h2_' || lower(hex(randomblob(6))) || '_' || lower(hex(randomblob(6))), " +
@@ -106,8 +106,9 @@ func floodEvents(requests int) int {
 }
 
 // printHeader prints the limits of the cgroup, and the uptime and the load of
-// the container. It also prints the commit under test. The parent passes the
-// commit in the environment variable PHANTOM_HEAD.
+// the host. It also prints the commit under test. The caller sets the commit
+// in the environment variable PHANTOM_HEAD. If it is not set, the line says
+// "missing".
 func printHeader() {
 	for _, f := range []string{"/sys/fs/cgroup/cpu.max", "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.swap.max", "/proc/uptime"} {
 		v := "missing"
