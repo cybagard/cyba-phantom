@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -113,6 +114,14 @@ func (f *resetFx) run(n int) int {
 	return run(args, nil, &f.out, &f.err)
 }
 
+// undo runs "phantom clock reset --undo-jump id".
+func (f *resetFx) undo(id int64) int {
+	f.t.Helper()
+	f.out.Reset()
+	f.err.Reset()
+	return run([]string{"clock", "reset", "--undo-jump", strconv.FormatInt(id, 10), f.cfg}, nil, &f.out, &f.err)
+}
+
 // state gives the file listing and each row of the database, the key too.
 func (f *resetFx) state() (s string) {
 	f.t.Helper()
@@ -151,17 +160,22 @@ func (f *resetFx) refused(code int, line string, before string) {
 	}
 }
 
-// T-U-30: a stored S after the wall refuses, with or without the flag. It
-// changes nothing. Three days with no recorded jump and no clock_jump row is
-// one case. The command prints the jump line, or the line for no jump.
+// T-U-30: a start time equal to the wall clock refuses, with or without a
+// flag. A start time after the wall clock needs --undo-jump (AC3): with no
+// flag, or with --forward-hours, it refuses. Each refusal changes nothing.
+// Three days with no recorded jump and no clock_jump row is one case. The
+// command prints the jump line, or the line for no jump.
 func TestTU30_ResetStoredAfterWall(t *testing.T) {
 	for _, c := range []struct {
 		gap    int64
 		n      int
 		noJump bool
+		line   string
 	}{
-		{-72 * resetHour, -1, false}, {-72 * resetHour, 0, false}, {-72 * resetHour, 72, false},
-		{-resetHour / 2, 0, false}, {0, 0, false}, {-72 * resetHour, 72, true},
+		{-72 * resetHour, -1, false, resetNeedUndo}, {-72 * resetHour, 0, false, resetNeedUndo},
+		{-72 * resetHour, 72, false, resetNeedUndo}, {-1, 0, false, resetNeedUndo},
+		{0, -1, false, resetNotBehind}, {0, 0, false, resetNotBehind}, {0, 72, false, resetNotBehind},
+		{-72 * resetHour, 72, true, resetNeedUndo}, {0, 0, true, resetNotBehind},
 	} {
 		var mut func(*sensortime.State)
 		if c.noJump {
@@ -172,7 +186,7 @@ func TestTU30_ResetStoredAfterWall(t *testing.T) {
 			withState(t, f.p, "events.db", func(db *sql.DB) { mustExec(t, db, "DELETE FROM clock_jump") })
 		}
 		before := f.state()
-		f.refused(f.run(c.n), resetNotBehind, before)
+		f.refused(f.run(c.n), c.line, before)
 		if got := strings.Contains(f.out.String(), resetNoJump); got != c.noJump ||
 			strings.Contains(f.out.String(), "last forward jump: id 3,") == c.noJump {
 			t.Errorf("gap %d, no jump %v: stdout %q", c.gap, c.noJump, f.out.String())
@@ -322,14 +336,15 @@ func TestTU30_ResetThenStart(t *testing.T) {
 
 // T-U-30: on the same host boot, the gap is the wall clock minus the S of a
 // start now. That S is the stored S plus the boot clock time since then. If it
-// is after the wall clock, the reset refuses and changes nothing. Else the
+// is after the wall clock, a reset with no --undo-jump refuses and changes
+// nothing. Else the
 // move and the jump size are the gap. A start after the reset is not below
 // the S of a start with no reset.
 func TestTU30_ResetSameBoot(t *testing.T) {
 	f := newResetFx(t, 72*resetHour, nil)
 	f.boot = 10*time.Minute + 240*time.Hour
 	before := f.state()
-	f.refused(f.run(72), resetNotBehind, before)
+	f.refused(f.run(72), resetNeedUndo, before)
 
 	f = newResetFx(t, 10*resetHour, nil)
 	f.boot = 10*time.Minute + 4*time.Hour
@@ -346,6 +361,162 @@ func TestTU30_ResetSameBoot(t *testing.T) {
 	noReset := wall - 10*resetHour + 4*resetHour + 90000
 	if got := f.startS(90 * time.Second); got != wall+90000 || got < noReset {
 		t.Errorf("S after the start %d, want %d, and not below %d", got, wall+90000, noReset)
+	}
+}
+
+// jumpOf sets the last jump of the key to size j and the capped flag. The time
+// of the jump is its size, so the key stays valid. Its ids stay.
+func jumpOf(j int64, capped bool) func(*sensortime.State) {
+	return func(s *sensortime.State) { s.Jump.Size, s.Jump.At, s.Jump.Capped = j, j, capped }
+}
+
+// T-U-30 (AC1, AC2): reset (a) moves S back to the wall clock by d. It adds a
+// row with j = -d over the rows of the jump, and clears the jump record. The
+// highest id is the id of the row. On another host boot the key has the boot
+// fields of the reboot rule. The rows of event and session stay. The size of
+// the move is -d. A jump of size d or more is accepted.
+func TestTU30_ResetUndoJump(t *testing.T) {
+	const d = 40 * 24 * resetHour
+	wall := resetWall.UnixMilli()
+	for _, c := range []struct {
+		name           string
+		id             string
+		j              int64
+		first, catchUp int64
+	}{
+		{"same boot", resetBootA, d, 1, 500},
+		{"other boot", resetBootB, d, 4, 0},
+		{"jump larger than d", resetBootA, d + 1, 1, 500},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newResetFx(t, -d, jumpOf(c.j, false))
+			f.id = c.id
+			rows := f.tables()
+			if code := f.undo(3); code != 0 || f.err.Len() != 0 {
+				t.Fatalf("exit %d, stderr %q", code, f.err.String())
+			}
+			if want := fmt.Sprintf("phantom: clock reset: moved %d ms, kind reset\n", -d); !strings.HasSuffix(f.out.String(), want) {
+				t.Errorf("stdout %q; want the last line %q", f.out.String(), want)
+			}
+			wantKey := sensortime.State{
+				S: wall, BootID: c.id, BootClock: 10 * time.Minute, FirstEvent: c.first, FirstSession: 1, CatchUp: c.catchUp,
+				NextEvent: 4, NextSession: 3, MaxJumpID: 8,
+			}
+			if c.first == 4 {
+				wantKey.FirstSession = 3
+			}
+			if got := f.key(); got != wantKey {
+				t.Errorf("key %+v, want %+v", got, wantKey)
+			}
+			old := "clock_jump [7 1 2 1 1 5 5]\n"
+			want := strings.Replace(rows, old, old+fmt.Sprintf("clock_jump [8 2 3 1 2 %d %d]\n", -d, int64(math.MaxInt64)), 1)
+			if after := f.tables(); after != want {
+				t.Errorf("rows %q; want the old rows and the reset row: %q", after, want)
+			}
+		})
+	}
+}
+
+// T-U-30 (AC7): on the same host boot, after a stop of 10 days, d comes from
+// the start S. It does not come from the stored S. The row and the move are -d.
+// A jump of size d is accepted. A jump of size d - 1 refuses. It also refuses
+// when the size is above the stored S minus the wall clock.
+func TestTU30_ResetUndoJumpAfterStop(t *testing.T) {
+	d := 10*24*resetHour - 2*resetHour
+	f := newResetFx(t, 2*resetHour, jumpOf(d-1, false))
+	f.boot = 10*time.Minute + 240*time.Hour
+	before := f.state()
+	f.refused(f.undo(3), resetSmall, before)
+	f = newResetFx(t, 2*resetHour, jumpOf(d, false))
+	f.boot = 10*time.Minute + 240*time.Hour
+	if code := f.undo(3); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, f.err.String())
+	}
+	want := fmt.Sprintf("clock_jump [8 2 3 1 2 %d %d]\n", -d, int64(math.MaxInt64))
+	if !strings.Contains(f.tables(), want) || !strings.HasSuffix(f.out.String(), fmt.Sprintf("moved %d ms, kind reset\n", -d)) {
+		t.Errorf("rows %q, stdout %q; want j and move %d", f.tables(), f.out.String(), -d)
+	}
+}
+
+// T-U-30 (AC3, AC5): reset (a) refuses and changes nothing. The cases: a wrong
+// id, no jump, a capped jump, and a jump smaller than d. The refusals come in
+// a fixed order. The nearest accepted case of each follows it.
+func TestTU30_ResetUndoJumpRefusals(t *testing.T) {
+	const d = 5 * resetHour
+	noJump := func(s *sensortime.State) { s.Jump = sensortime.Jump{} }
+	for _, c := range []struct {
+		name string
+		mut  func(*sensortime.State)
+		id   int64
+		line string // "" when the reset runs
+	}{
+		{"jump id", jumpOf(d, false), 3, ""},
+		{"id above the jump id", jumpOf(d, false), 4, resetNotLast},
+		{"id below the jump id", jumpOf(d, false), 2, resetNotLast},
+		{"id of the largest row id", jumpOf(d, false), 7, resetNotLast},
+		{"no jump", noJump, 3, resetNotLast},
+		{"no jump, id of the highest id", func(s *sensortime.State) { noJump(s); s.MaxJumpID = 9 }, 9, resetNotLast},
+		{"capped jump", jumpOf(d, true), 3, resetCapped},
+		{"capped jump, wrong id", jumpOf(d, true), 4, resetNotLast},
+		{"capped jump smaller than d", jumpOf(d-1, true), 3, resetCapped},
+		{"jump of size d - 1", jumpOf(d-1, false), 3, resetSmall},
+		{"jump of size 1", jumpOf(1, false), 3, resetSmall},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newResetFx(t, -d, c.mut)
+			before := f.state()
+			code := f.undo(c.id)
+			if c.line == "" {
+				if code != 0 {
+					t.Fatalf("exit %d, stderr %q", code, f.err.String())
+				}
+				return
+			}
+			f.refused(code, c.line, before)
+		})
+	}
+	// The flag on a start time before the wall clock or at it.
+	f := newResetFx(t, d, nil)
+	before := f.state()
+	f.refused(f.undo(3), resetNeedHours, before)
+	f = newResetFx(t, 0, nil)
+	before = f.state()
+	f.refused(f.undo(3), resetNotBehind, before)
+}
+
+// T-U-30 (AC8): with 4096 clock_jump rows, reset (a) adds its row. The row and
+// the key are one transaction at synchronous=FULL: a failed FULL pragma gives
+// exit 1 and no row.
+func TestTU30_ResetUndoJumpAtTheCap(t *testing.T) {
+	const d = 5 * resetHour
+	fill := func(f *resetFx) {
+		withState(t, f.p, "events.db", func(db *sql.DB) {
+			mustExec(t, db, "WITH RECURSIVE c(n) AS (SELECT 100 UNION ALL SELECT n+1 FROM c WHERE n < 4194) "+
+				"INSERT INTO clock_jump SELECT n, 5, 4, 5, 4, 1, 1 FROM c")
+		})
+	}
+	count := func(f *resetFx) (n int) {
+		withState(t, f.p, "events.db", func(db *sql.DB) {
+			mustOK(t, db.QueryRow("SELECT count(*) FROM clock_jump").Scan(&n))
+		})
+		return n
+	}
+	f := newResetFx(t, -d, jumpOf(d, false))
+	fill(f)
+	if n := count(f); n != 4096 {
+		t.Fatalf("%d clock_jump rows before the reset, want 4096", n)
+	}
+	before := f.state()
+	old := store.SetResetPragmaHook(func(stmt string) error {
+		if stmt == "PRAGMA synchronous=FULL" {
+			return errors.New("refused")
+		}
+		return nil
+	})
+	f.refused(f.undo(3), "store: writer database write failed", before)
+	store.SetResetPragmaHook(old)
+	if code := f.undo(3); code != 0 || count(f) != 4097 || f.key().MaxJumpID != 4195 {
+		t.Fatalf("exit %d, stderr %q, %d rows, key %+v; want 4097 rows and highest id 4195", code, f.err.String(), count(f), f.key())
 	}
 }
 
@@ -464,7 +635,7 @@ func TestTU30_ResetStoreRefusals(t *testing.T) {
 
 // T-U-30: each form of "clock" other than the reset form is a usage error.
 func TestTU30_ResetUsage(t *testing.T) {
-	const usage = "usage: phantom clock reset [--forward-hours N] <config-path>\n"
+	const usage = "usage: phantom clock reset [--forward-hours N | --undo-jump ID] <config-path>\n"
 	rows := [][]string{
 		{"clock"}, {"clock", "reset"}, {"clock", "other", "f.yaml"}, {"clock", "reset", "-x"}, {"clock", "reset", ""},
 		{"clock", "reset", "a.yaml", "b.yaml"}, {"clock", "reset", "f.yaml", "--forward-hours", "1"},
@@ -473,6 +644,19 @@ func TestTU30_ResetUsage(t *testing.T) {
 	}
 	for _, n := range []string{"", "-1", "+1", " 1", "1.5", "x", "12345678", "2562048"} {
 		rows = append(rows, []string{"clock", "reset", "--forward-hours", n, "f.yaml"})
+	}
+	// Both flags, a flag twice, a flag with no value or no path. Also an ID
+	// that is not 1 to 19 digits, is 0, or is above the largest int64.
+	rows = append(rows,
+		[]string{"clock", "reset", "--forward-hours", "1", "--undo-jump", "2", "f.yaml"},
+		[]string{"clock", "reset", "--undo-jump", "2", "--forward-hours", "1", "f.yaml"},
+		[]string{"clock", "reset", "--undo-jump", "2", "--undo-jump", "2", "f.yaml"},
+		[]string{"clock", "reset", "--forward-hours", "1", "--forward-hours", "1", "f.yaml"},
+		[]string{"clock", "reset", "--undo-jump", "2"}, []string{"clock", "reset", "--undo-jump", "2", ""},
+		[]string{"clock", "reset", "--undo-jump", "2", "-x"}, []string{"clock", "reset", "--undo-jump=2", "f.yaml"},
+		[]string{"clock", "reset", "f.yaml", "--undo-jump", "2"})
+	for _, n := range []string{"", "0", "00", "-1", "+1", " 1", "1.5", "x", "9223372036854775808", "10000000000000000000"} {
+		rows = append(rows, []string{"clock", "reset", "--undo-jump", n, "f.yaml"})
 	}
 	for _, args := range rows {
 		var so, se strings.Builder
@@ -483,6 +667,11 @@ func TestTU30_ResetUsage(t *testing.T) {
 	for s, want := range map[string]int64{"0": 0, "9": 9, "19": 19, "0007": 7, "2562047": 2562047} {
 		if n, ok := parseHours(s); !ok || n != want {
 			t.Errorf("parseHours(%q) = %d, %v", s, n, ok)
+		}
+	}
+	for s, want := range map[string]int64{"1": 1, "0007": 7, "9223372036854775807": math.MaxInt64} {
+		if n, ok := parseJumpID(s); !ok || n != want {
+			t.Errorf("parseJumpID(%q) = %d, %v", s, n, ok)
 		}
 	}
 }

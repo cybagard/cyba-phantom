@@ -19,7 +19,7 @@ import (
 // The fixed lines of phantom clock reset. A line has no path, no file byte and
 // no driver text. A refusal of the store has the fixed text of *store.Error.
 const (
-	resetUsage     = "usage: phantom clock reset [--forward-hours N] <config-path>"
+	resetUsage     = "usage: phantom clock reset [--forward-hours N | --undo-jump ID] <config-path>"
 	resetStateErr  = "phantom: clock reset: the state directory cannot be opened"
 	resetNoDB      = "phantom: clock reset: the store database does not exist"
 	resetRunsErr   = "phantom: clock reset: a sensor runs on this state directory"
@@ -31,6 +31,14 @@ const (
 	resetNeedHours = "phantom: clock reset: give --forward-hours N, the whole hours that" +
 		" the wall clock is ahead of the start time"
 	resetBadHours = "phantom: clock reset: --forward-hours differs from the gap by more than 1 hour"
+	resetNeedUndo = "phantom: clock reset: the start time is after the wall clock;" +
+		" give --undo-jump ID, the id of the last forward jump"
+	resetNotLast = "phantom: clock reset: --undo-jump does not name the last forward jump;" +
+		" the command changes nothing"
+	resetCapped = "phantom: clock reset: the last forward jump has no clock_jump row (capped);" +
+		" the command changes nothing"
+	resetSmall = "phantom: clock reset: the last forward jump is smaller than the start time" +
+		" minus the wall clock; the command changes nothing"
 )
 
 // maxResetS is the largest S in ms. maxResetHours is the largest N: that S in
@@ -58,25 +66,58 @@ var resetSource = sensortime.DefaultSource
 var errRefused = errors.New("refused")
 
 // clockCommand runs the clock commands. The caller gives the arguments after
-// "clock". Each form other than "reset [--forward-hours N] <config-path>" is a
-// usage error (exit 2). So is an N that is not 1 to 7 decimal digits, or is
-// above maxResetHours. A valid N that is wrong for the gap is a refusal
-// (exit 1).
+// "clock". Each form other than "reset [--forward-hours N | --undo-jump ID]
+// <config-path>" is a usage error (exit 2). So is an N that is not 1 to 7
+// decimal digits, or is above maxResetHours. So is an ID that is not 1 to 19
+// decimal digits. So is an ID of 0, or above the largest int64. So are both
+// flags, and a flag twice. A valid flag that is wrong for the state is a
+// refusal (exit 1).
 func clockCommand(args, env []string, stdout, stderr io.Writer) int {
-	hours := int64(-1) // -1: no flag
-	if len(args) == 4 && args[0] == "reset" && args[1] == "--forward-hours" {
-		n, ok := parseHours(args[2])
-		if !ok {
-			fmt.Fprintln(stderr, resetUsage)
-			return 2
-		}
-		hours, args = n, append(args[:1:1], args[3])
-	}
-	if len(args) != 2 || args[0] != "reset" || args[1] == "" || strings.HasPrefix(args[1], "-") {
+	usage := func() int {
 		fmt.Fprintln(stderr, resetUsage)
 		return 2
 	}
-	return clockReset(resetRoot, args[1], hours, env, stdout, stderr)
+	if len(args) == 0 || args[0] != "reset" {
+		return usage()
+	}
+	hours, undo := int64(-1), int64(0) // -1 and 0: no flag
+	rest := args[1:]
+	if len(rest) == 3 {
+		var ok bool
+		switch rest[0] {
+		case "--forward-hours":
+			hours, ok = parseHours(rest[1])
+		case "--undo-jump":
+			undo, ok = parseJumpID(rest[1])
+		}
+		if !ok {
+			return usage()
+		}
+		rest = rest[2:]
+	}
+	if len(rest) != 1 || rest[0] == "" || strings.HasPrefix(rest[0], "-") {
+		return usage()
+	}
+	return clockReset(resetRoot, rest[0], resetFlags{hours, undo}, env, stdout, stderr)
+}
+
+// resetFlags are the flags of the reset. hours is N, or -1 for no flag. undo is
+// the jump id, or 0 for no flag.
+type resetFlags struct{ hours, undo int64 }
+
+// parseJumpID reads ID: 1 to 19 decimal digits, no sign, from 1 to the largest
+// int64.
+func parseJumpID(s string) (int64, bool) {
+	if s == "" || len(s) > 19 {
+		return 0, false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	return n, err == nil && n >= 1
 }
 
 // parseHours reads N: 1 to 7 decimal digits, no sign and no space.
@@ -93,9 +134,9 @@ func parseHours(s string) (int64, bool) {
 	return n, n <= maxResetHours
 }
 
-// clockReset runs phantom clock reset for the state directory dir. hours is N,
-// or -1 for no flag. It returns the exit code: 0, or 1 for each refusal.
-func clockReset(dir, cfgPath string, hours int64, env []string, stdout, stderr io.Writer) int {
+// clockReset runs phantom clock reset for the state directory dir. It returns
+// the exit code: 0, or 1 for each refusal.
+func clockReset(dir, cfgPath string, fl resetFlags, env []string, stdout, stderr io.Writer) int {
 	paths, err := config.LoadPaths(cfgPath, env, netFor(true))
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -142,10 +183,10 @@ func clockReset(dir, cfgPath string, hours int64, env []string, stdout, stderr i
 	}
 	defer db.Close()
 	var moved int64
-	err = store.ResetClock(context.Background(), db, func(v store.ClockView) (sensortime.State, error) {
-		st, size, err := resetStep(v, hours, stdout, stderr)
+	err = store.ResetClock(context.Background(), db, func(v store.ClockView) (sensortime.State, *store.ResetRow, error) {
+		st, row, size, err := resetStep(v, fl, stdout, stderr)
 		moved = size
-		return st, err
+		return st, row, err
 	})
 	if err != nil {
 		if !errors.Is(err, errRefused) {
@@ -165,15 +206,16 @@ func relState(p string) string {
 }
 
 // resetStep prints the stored time and chooses the case. It returns the new
-// state and the size of the move, or errRefused after one fixed line.
-func resetStep(v store.ClockView, hours int64, stdout, stderr io.Writer) (sensortime.State, int64, error) {
+// state, the reset row and the size of the move. Only case (a) has a row. A
+// refusal returns errRefused after one fixed line.
+func resetStep(v store.ClockView, fl resetFlags, stdout, stderr io.Writer) (sensortime.State, *store.ResetRow, int64, error) {
 	src := resetSource()
 	wall := src.Wall().UnixMilli()
 	id, idErr := src.BootID()
 	bc, bcErr := src.BootClock()
 	if idErr != nil || bcErr != nil {
 		fmt.Fprintln(stderr, resetSrcErr)
-		return sensortime.State{}, 0, errRefused
+		return sensortime.State{}, nil, 0, errRefused
 	}
 	st := v.State
 	if j := st.Jump; j.ID == 0 {
@@ -197,17 +239,28 @@ func resetStep(v store.ClockView, hours int64, stdout, stderr io.Writer) (sensor
 	gap := wall - base
 	fmt.Fprintf(stdout, "phantom: clock reset: stored time %d ms, start time %d ms, wall clock %d ms,"+
 		" wall clock minus start time %d ms (%d hours)\n", st.S, base, wall, gap, gap/hourMS)
-	refuse := func(line string) (sensortime.State, int64, error) {
+	refuse := func(line string) (sensortime.State, *store.ResetRow, int64, error) {
 		fmt.Fprintln(stderr, line)
-		return sensortime.State{}, 0, errRefused
+		return sensortime.State{}, nil, 0, errRefused
 	}
+	// In case (a) the start time is after the wall clock by d.
+	d := base - wall
+	j := st.Jump
 	switch {
-	case gap <= 0:
+	case gap == 0:
 		return refuse(resetNotBehind)
-	case hours < 0:
+	case gap > 0 && fl.hours < 0:
 		return refuse(resetNeedHours)
-	case abs(hours*hourMS-gap) > hourMS:
+	case gap > 0 && abs(fl.hours*hourMS-gap) > hourMS:
 		return refuse(resetBadHours)
+	case gap < 0 && fl.undo == 0:
+		return refuse(resetNeedUndo)
+	case gap < 0 && (j.ID == 0 || j.ID != fl.undo):
+		return refuse(resetNotLast)
+	case gap < 0 && j.Capped:
+		return refuse(resetCapped)
+	case gap < 0 && j.Size < d:
+		return refuse(resetSmall)
 	}
 	floorEv, floorSes := max(st.NextEvent, v.MaxEvent+1), max(st.NextSession, v.MaxSession+1)
 	n := st
@@ -221,12 +274,22 @@ func resetStep(v store.ClockView, hours int64, stdout, stderr io.Writer) (sensor
 	// The new jump id is above the highest id and above each clock_jump id.
 	// It is the new highest id, and the new jump has no capped flag.
 	id1 := 1 + max(st.Jump.ID, st.MaxJumpID, v.MaxJump)
+	n.MaxJumpID = id1
+	if gap < 0 {
+		// Case (a) clears the jump record. The row moves the rows of the
+		// jump back. The highest id keeps the id of the row.
+		n.Jump = sensortime.Jump{}
+		row := &store.ResetRow{
+			ID: id1, EventFrom: j.FirstEvent, EventTo: floorEv - 1,
+			SessionFrom: j.FirstSession, SessionTo: floorSes - 1, J: -d,
+		}
+		return n, row, -d, nil
+	}
 	n.Jump = sensortime.Jump{
 		ID: id1, Size: gap, At: wall,
 		FirstEvent: floorEv, FirstSession: floorSes,
 	}
-	n.MaxJumpID = id1
-	return n, gap, nil
+	return n, nil, gap, nil
 }
 
 func abs(v int64) int64 {

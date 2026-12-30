@@ -38,9 +38,13 @@ func main() {
 // Exit code 2 means a usage error: the flags do not parse, or there is not
 // exactly one config path. A first argument "key" with any form other than
 // "key retire <config-path>" also gives code 2. So does a first argument
-// "clock" with any form other than "clock reset [--forward-hours N]
-// <config-path>". An N that is not 1 to 7 decimal digits, or is above 2562047,
-// also gives code 2. An unrecovered panic or a fatal runtime error also ends
+// "clock" with any form other than the reset form. The reset form is
+// "clock reset [--forward-hours N | --undo-jump ID] <config-path>" and no
+// other. An N that is not 1 to 7 decimal digits also gives code 2. So does
+// an N above 2562047. So does an ID that is not 1 to 19 decimal digits. So
+// does an ID of 0, or above the largest int64. So do both flags, and a flag
+// twice.
+// An unrecovered panic or a fatal runtime error also ends
 // the process with code 2. The decoy HTTP servers recover a panic in a TLS
 // handshake or a request.
 //
@@ -59,6 +63,11 @@ func main() {
 //   - With key retire, a key part or the signer state cannot be read.
 //   - With clock reset, a check or the store refuses, or N is missing or
 //     wrong for the gap.
+//   - With clock reset, the start time is after the wall clock. The ID is
+//     missing, or does not name the last forward jump. Or that jump has the
+//     capped flag, or is smaller than the start time minus the wall clock.
+//   - With clock reset and --undo-jump, the start time is not after the
+//     wall clock.
 //
 // Exit code 0 means one of these causes:
 //   - With --check, the config is valid.

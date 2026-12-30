@@ -115,16 +115,30 @@ func readView(ctx context.Context, tx *sql.Tx) (v ClockView, err error) {
 	return v, nil
 }
 
+// ResetRow is the clock_jump row of a reset. Its `at` is the fixed reset value.
+type ResetRow struct {
+	ID                     int64
+	EventFrom, EventTo     int64
+	SessionFrom, SessionTo int64
+	J                      int64
+}
+
 // ResetClock writes a new sensor time key in one transaction, for the offline
 // reset. The caller holds the store lock. It sets synchronous=FULL on the
 // connection before BEGIN, and NORMAL after the COMMIT or the rollback. The
 // pool takes the write lock at BEGIN, so the read and the write see the same
 // rows. It calls step with the view and writes the state that step returns. An
-// error of step is returned as it is. A state with a jump id of lastJumpID or
-// more, or that does not encode, is refused. The write changes the meta key
-// only. A COMMIT that worked and a failed NORMAL pragma give an error, and the
-// database keeps the key.
-func ResetClock(ctx context.Context, db *sql.DB, step func(ClockView) (sensortime.State, error)) (err error) {
+// error of step is returned as it is. A state that does not encode is refused.
+// So is a state with a jump id of lastJumpID or more. So is a highest id of
+// lastJumpID or more.
+//
+// Step may also return a reset row. The row goes in before the key, with no
+// row cap. Its id must be above the largest clock_jump id. It must be above
+// the jump id and the highest id of the old state. It must be below
+// lastJumpID, and equal to the highest id of the new state. Else the call is
+// refused. A refused state or row changes nothing. A COMMIT that worked and a
+// failed NORMAL pragma give an error. The database keeps the key and the row.
+func ResetClock(ctx context.Context, db *sql.DB, step func(ClockView) (sensortime.State, *ResetRow, error)) (err error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return dbFail(err)
@@ -150,13 +164,26 @@ func ResetClock(ctx context.Context, db *sql.DB, step func(ClockView) (sensortim
 	if err != nil {
 		return err
 	}
-	st, err := step(v)
+	st, row, err := step(v)
 	if err != nil {
 		return err
 	}
 	text, encErr := st.Encode()
-	if encErr != nil || st.Jump.ID >= lastJumpID {
+	if encErr != nil || st.Jump.ID >= lastJumpID || st.MaxJumpID >= lastJumpID {
 		return fail(clockName, ruleClock)
+	}
+	if row != nil {
+		old := v.State
+		if row.ID <= max(v.MaxJump, old.Jump.ID, old.MaxJumpID) || row.ID >= lastJumpID || st.MaxJumpID != row.ID {
+			return fail(clockName, ruleClock)
+		}
+		// The reset runs offline under the store lock. Its row id is above
+		// each id. So the row check of the grace insert of the writer never
+		// finds a reset row.
+		if _, err := tx.ExecContext(ctx, insertJumpSQL, row.ID, row.EventFrom, row.EventTo,
+			row.SessionFrom, row.SessionTo, row.J, int64(resetAt)); err != nil {
+			return dbFail(err)
+		}
 	}
 	if _, err := tx.ExecContext(ctx, metaSetSQL, sensorTimeKey, text); err != nil {
 		return dbFail(err)
