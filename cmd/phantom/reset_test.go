@@ -48,7 +48,8 @@ func newResetFx(t *testing.T, gap int64, mut func(*sensortime.State)) *resetFx {
 	st := sensortime.State{
 		S: resetWall.UnixMilli() - gap, BootID: resetBootA, BootClock: 10 * time.Minute,
 		FirstEvent: 1, FirstSession: 1, CatchUp: 500, NextEvent: 2, NextSession: 1,
-		Jump: sensortime.Jump{ID: 3, Size: 50, At: 100, FirstEvent: 2, FirstSession: 1},
+		Jump:      sensortime.Jump{ID: 3, Size: 50, At: 100, FirstEvent: 2, FirstSession: 1},
+		MaxJumpID: 3,
 	}
 	if mut != nil {
 		mut(&st)
@@ -190,7 +191,7 @@ func TestTU30_ResetForward(t *testing.T) {
 	if code := f.run(5); code != 0 || f.err.Len() != 0 {
 		t.Fatalf("exit %d, stderr %q", code, f.err.String())
 	}
-	want := "phantom: clock reset: last forward jump: id 3, size 50 ms, at 100 ms, event rows 2, session rows 2\n" +
+	want := "phantom: clock reset: last forward jump: id 3, size 50 ms, at 100 ms, event rows 2, session rows 2, capped 0\n" +
 		fmt.Sprintf("phantom: clock reset: stored time %d ms, start time %d ms, wall clock %d ms,"+
 			" wall clock minus start time %d ms (5 hours)\n", wall-gap, wall-gap, wall, gap) +
 		fmt.Sprintf("phantom: clock reset: moved %d ms, kind reset\n", gap)
@@ -200,13 +201,29 @@ func TestTU30_ResetForward(t *testing.T) {
 	wantKey := sensortime.State{
 		S: wall, BootID: resetBootA, BootClock: 10 * time.Minute, FirstEvent: 1, FirstSession: 1, CatchUp: 500,
 		NextEvent: 4, NextSession: 3,
-		Jump: sensortime.Jump{ID: 8, Size: gap, At: wall, FirstEvent: 4, FirstSession: 3},
+		Jump:      sensortime.Jump{ID: 8, Size: gap, At: wall, FirstEvent: 4, FirstSession: 3},
+		MaxJumpID: 8,
 	}
 	if got := f.key(); got != wantKey {
 		t.Errorf("key %+v, want %+v", got, wantKey)
 	}
 	if got := f.tables(); got != rows {
 		t.Errorf("rows %q, want %q", got, rows)
+	}
+}
+
+// T-U-30: the printout of the last forward jump shows the capped flag. The new
+// jump of the reset has no flag.
+func TestTU30_ResetShowsCappedFlag(t *testing.T) {
+	f := newResetFx(t, 2*resetHour, func(s *sensortime.State) { s.Jump.Capped = true })
+	if code := f.run(2); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, f.err.String())
+	}
+	if want := "event rows 2, session rows 2, capped 1\n"; !strings.Contains(f.out.String(), want) {
+		t.Errorf("stdout %q, want a line with %q", f.out.String(), want)
+	}
+	if st := f.key(); st.Jump.Capped || st.Jump.ID != 8 || st.MaxJumpID != 8 {
+		t.Errorf("key %+v; want jump 8 with no flag", st)
 	}
 }
 
@@ -231,7 +248,15 @@ func TestTU30_ResetBootFields(t *testing.T) {
 		{"no stored boot id", resetBootA, 12 * time.Minute, func(s *sensortime.State) { s.BootID = "" }, 4, 4, 0, 3, 8},
 		{"stored floors above the rows", resetBootB, 12 * time.Minute, floors, 50, 50, 0, 40, 8},
 		{"stored jump id above the rows", resetBootA, 12 * time.Minute,
-			func(s *sensortime.State) { s.Jump.ID = 20 }, 1, 4, 500, 3, 21},
+			func(s *sensortime.State) { s.Jump.ID, s.MaxJumpID = 20, 20 }, 1, 4, 500, 3, 21},
+		// The id is above the highest id. This holds when the last jump has
+		// a lower id. It holds when a reset left no jump.
+		{"highest id above the rows", resetBootA, 12 * time.Minute,
+			func(s *sensortime.State) { s.MaxJumpID = 30 }, 1, 4, 500, 3, 31},
+		{"highest id equal to the rows", resetBootA, 12 * time.Minute,
+			func(s *sensortime.State) { s.MaxJumpID = 7 }, 1, 4, 500, 3, 8},
+		{"highest id with no jump", resetBootA, 12 * time.Minute,
+			func(s *sensortime.State) { s.Jump, s.MaxJumpID = sensortime.Jump{}, 15 }, 1, 4, 500, 3, 16},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newResetFx(t, 2*resetHour, c.mut)
@@ -243,8 +268,10 @@ func TestTU30_ResetBootFields(t *testing.T) {
 			if st.FirstEvent != c.first || st.NextEvent != c.floor || st.CatchUp != c.catchUp || st.Jump.FirstEvent != c.floor {
 				t.Errorf("key %+v; want first %d, floor %d, catch-up %d", st, c.first, c.floor, c.catchUp)
 			}
-			if st.NextSession != c.ses || st.Jump.FirstSession != c.ses || st.Jump.ID != c.jumpID {
-				t.Errorf("key %+v; want session floor %d and jump id %d", st, c.ses, c.jumpID)
+			if st.NextSession != c.ses || st.Jump.FirstSession != c.ses || st.Jump.ID != c.jumpID ||
+				st.MaxJumpID != c.jumpID || st.Jump.Capped {
+				t.Errorf("key %+v; want session floor %d, jump id %d, highest id %d and no capped flag",
+					st, c.ses, c.jumpID, c.jumpID)
 			}
 			if st.BootID != c.id || st.BootClock != c.boot || st.GraceSum != 0 {
 				t.Errorf("key %+v; want the boot id and clock of the source and U = 0", st)

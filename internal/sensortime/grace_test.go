@@ -678,7 +678,7 @@ func TestTU30_NoRoomForJumpID(t *testing.T) {
 		if known {
 			in.KnownJumpID = boundMS
 		} else {
-			st.Jump.ID = boundMS
+			st.Jump.ID, st.MaxJumpID = boundMS, boundMS
 		}
 		rec := &recorder{}
 		in.Log = slog.New(rec)
@@ -715,7 +715,7 @@ func TestTU30_NoRoomForJumpID(t *testing.T) {
 		if known {
 			in5.KnownJumpID = boundMS
 		} else {
-			st5.Jump.ID = boundMS
+			st5.Jump.ID, st5.MaxJumpID = boundMS, boundMS
 		}
 		f5 := newFake(s0, 5*time.Hour+50*minute, goodID)
 		c5, _ := mustStart(t, f5, in5)

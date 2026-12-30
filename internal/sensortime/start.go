@@ -176,7 +176,7 @@ func Start(src Source, in StartInput) (*Clock, Result, error) {
 	n.BootID, n.BootClock = id, bc
 	n.NextEvent = max(in.NextEvent, n.NextEvent)
 	n.NextSession = max(in.NextSession, n.NextSession)
-	c := &Clock{src: src, lastID: max(in.KnownJumpID, n.Jump.ID),
+	c := &Clock{src: src, lastID: max(in.KnownJumpID, n.Jump.ID, n.MaxJumpID),
 		log: in.Log, lastBoot: bc}
 	if c.log == nil {
 		c.log = slog.New(slog.DiscardHandler)
@@ -215,14 +215,27 @@ func (c *Clock) logJump(j *JumpResult) {
 
 // record makes the last forward jump of size ms that ends at S = at. Its
 // id is above every id that this clock gave or knew. Start sets lastID to
-// at least the stored jump id.
+// at least the stored jump id and the stored highest id. The new jump has no
+// capped flag, and its id is the new highest id.
 func (c *Clock) record(at, size int64, kind string) *JumpResult {
 	c.lastID++
 	c.st.Jump = Jump{
 		ID: c.lastID, Size: size, At: at,
 		FirstEvent: c.st.FirstEvent, FirstSession: c.st.FirstSession,
 	}
+	c.st.MaxJumpID = c.lastID
 	return &JumpResult{ID: c.lastID, Size: size, Kind: kind}
+}
+
+// SetCapped sets the capped flag of the last forward jump to capped, when its
+// id is id. An id of 0 or another id changes nothing. The writer calls it only
+// after the COMMIT of a key, with the flag of that key. Each later Snapshot
+// then has the stored value, until a new jump clears it. It is for the check
+// goroutine only.
+func (c *Clock) SetCapped(id int64, capped bool) {
+	if id != 0 && c.st.Jump.ID == id {
+		c.st.Jump.Capped = capped
+	}
 }
 
 // Now gives S. It adds 1 to active, marks a read, reads the boot clock, and
