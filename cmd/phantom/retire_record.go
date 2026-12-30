@@ -59,8 +59,8 @@ func parseOrigins(data []byte) ([]string, bool) {
 }
 
 // recordRetire makes retired/pending, adds the origin to retired/origins and
-// writes retire.txt. The origin goes first, so a resume with a changed origin
-// still has the old origin in the record. Then it does the moves of the list
+// writes retire.txt. The origin goes first. After that write, a resume with a
+// changed origin keeps the old origin. Then it does the moves of the list
 // into retired/pending and renames retired/pending to retired/<date>. It
 // returns the name of the new directory and the line of each entry. A refusal
 // gives its fixed line instead. A failure after a change leaves

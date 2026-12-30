@@ -315,7 +315,8 @@ func TestTS39_RetireOriginsBeforeRetireTxt(t *testing.T) {
 			}
 			data, _ := os.ReadFile(filepath.Join(f.dir, "retired/origins"))
 			has := slices.Contains(strings.Split(string(data), "\n"), retireOrigin)
-			// A record names it: retire.txt is there, or an entry moved.
+			// A record names it: retire.txt is there, an entry moved, or
+			// retired/<date> is there.
 			named := f.exists("retired/pending/retire.txt") || f.exists("retired/pending/store") ||
 				f.exists("retired/"+retireDay)
 			if named && !has {
@@ -327,22 +328,31 @@ func TestTS39_RetireOriginsBeforeRetireTxt(t *testing.T) {
 			if !f.exists("retired/pending") {
 				if has {
 					// The last rename is done.
+					if !f.exists("retired/" + retireDay) {
+						t.Fatalf("origins has the old origin, but there is no retired/pending and no retired/%s", retireDay)
+					}
 					f.refusesStart(retireOrigin, wantRetiredStart)
 				}
 				return
 			}
-			if has {
-				f.refusesStart(retireOrigin, wantPendingStart)
-			}
+			f.refusesStart(retireOrigin, wantPendingStart)
 			f.cfg = writeFile(t, strings.Replace(validBody(t), "origin: test/origin", "origin: second/origin", 1))
 			if f.run(); f.code != 0 || f.err.Len() != 0 {
 				t.Fatalf("resume: exit %d, stderr %q", f.code, f.err.String())
 			}
-			if got := f.read("retired/origins"); named && !strings.HasPrefix(got, retireOrigin+"\n") {
-				t.Errorf("retired/origins after the resume: %q", got)
+			got := f.read("retired/origins")
+			if !slices.Contains(strings.Split(got, "\n"), "second/origin") {
+				t.Errorf("retired/origins after the resume has no second/origin: %q", got)
 			}
-			if named {
+			if has {
+				if !strings.HasPrefix(got, retireOrigin+"\n") {
+					t.Errorf("retired/origins after the resume: %q", got)
+				}
 				f.refusesStart(retireOrigin, wantRetiredStart)
+			} else if got != "second/origin\n" {
+				// The accepted case: before the origins write, no record
+				// names the old origin, so the resume loses nothing.
+				t.Errorf("retired/origins after the resume: %q, want only second/origin", got)
 			}
 		})
 	}
