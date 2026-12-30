@@ -382,19 +382,15 @@ func TestTS15BeginTakesWriteLockAtOnce(t *testing.T) {
 }
 
 // T-S-15, T-U-18: each pragma of 03 reads back its value on each new connection.
-// The journal mode is wal. The writer pool has one connection. The soft heap
-// limit of the process is 16 MiB. A file that Open made has auto_vacuum 2.
-// This shows that the driver applies the pragmas in order.
+// The journal mode is wal. The writer pool has one connection. A file that Open
+// made has auto_vacuum 2. This shows that the driver applies the pragmas in
+// order.
 func TestTS15PragmasReadBackOnNewConnections(t *testing.T) {
 	root, state, _ := newState(t)
 	db := mustOpen(t, root, "events.db")
 	defer db.Close()
 	if n := db.Stats().MaxOpenConnections; n != 1 {
 		t.Fatalf("pool has %d connections", n)
-	}
-	var heap string
-	if err := db.QueryRow("PRAGMA soft_heap_limit").Scan(&heap); err != nil || heap != "16777216" {
-		t.Fatalf("soft_heap_limit %q: %v", heap, err)
 	}
 
 	// A second pool with the same string, and two connections that are open at
@@ -450,6 +446,48 @@ func TestTS15SQLiteVersion(t *testing.T) {
 	var v string
 	if err := db.QueryRow("SELECT sqlite_version()").Scan(&v); err != nil || v != "3.54.1" {
 		t.Fatalf("version %q: %v", v, err)
+	}
+}
+
+// T-U-18: the driver has SQLite memory statistics off. With statistics off,
+// SQLite enforces no heap limit, so the store sets none. When a driver
+// version turns statistics on, review the memory budget of the store.
+func TestTU18MemoryStatisticsOff(t *testing.T) {
+	root, _, _ := newState(t)
+	db := mustOpen(t, root, "events.db")
+	defer db.Close()
+	rows, err := db.Query("PRAGMA compile_options")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var all []string
+	for rows.Next() {
+		var o string
+		if err := rows.Scan(&o); err != nil {
+			t.Fatal(err)
+		}
+		if o == "DEFAULT_MEMSTATUS=0" {
+			return
+		}
+		all = append(all, o)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	t.Fatalf("DEFAULT_MEMSTATUS=0 is not in the compile options: %q", all)
+}
+
+// T-U-18: Open sets no heap limit. Both limits read 0 after Open.
+func TestTU18OpenSetsNoHeapLimit(t *testing.T) {
+	root, _, _ := newState(t)
+	db := mustOpen(t, root, "events.db")
+	defer db.Close()
+	for _, name := range []string{"soft_heap_limit", "hard_heap_limit"} {
+		var got int64
+		if err := db.QueryRow("PRAGMA " + name).Scan(&got); err != nil || got != 0 {
+			t.Errorf("%s is %d, want 0 (%v)", name, got, err)
+		}
 	}
 }
 
