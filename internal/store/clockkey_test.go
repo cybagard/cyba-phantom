@@ -672,6 +672,99 @@ func TestTU27HeldKeyRetryWithRoomClearsTheClockFlag(t *testing.T) {
 	}
 }
 
+// holdAfterCommit writes the key of res in a pause. The COMMIT works and the
+// first NORMAL pragma fails with a full disk. Then it holds the key write.
+func holdAfterCommit(t *testing.T, r *rig, res sensortime.Result) {
+	t.Helper()
+	fullErr := realFull(t)
+	var once atomic.Bool
+	r.w.beforePragma = func(stmt string) error {
+		if stmt == "PRAGMA synchronous=NORMAL" && once.CompareAndSwap(false, true) {
+			return fullErr
+		}
+		return nil
+	}
+	r.w.paused.Store(true)
+	err := r.w.writeKey(res.State, res.Jump)
+	if err == nil || !once.Load() {
+		t.Fatalf("first try: error %v, pragma failed %v, want a full-disk error", err, once.Load())
+	}
+	r.w.holdKey(err, res.State.BootClock, res.Jump)
+	if !r.w.keyDue || r.w.keyJump != res.Jump {
+		t.Fatalf("after the first try: due %v, want the jump held", r.w.keyDue)
+	}
+	r.w.paused.Store(false)
+}
+
+// T-U-27, T-U-30: at the cap, a key write commits with the capped flag. Then
+// its sync pragma fails. A row of the table is gone. A batch writes the key of
+// the held jump through moveKey. It adds the row and stores no flag. The clock
+// flag is clear. Only the first try counts the jump.
+func TestTU27BatchKeyOfAHeldJumpWithRoomClearsTheFlag(t *testing.T) {
+	r, f, buf := jumpCapRig(t, rowCap, false)
+	res := pendingJump(t, r, f)
+	holdAfterCommit(t, r, res)
+	if st, err := r.w.clk.Snapshot(); err != nil || !st.Jump.Capped {
+		t.Fatalf("snapshot %+v %v after the first try, want the capped flag", st.Jump, err)
+	}
+	mustExec(t, r.db, "DELETE FROM clock_jump WHERE id = 100000")
+	batch := []*event.Event{evAt(t, event.KindRequest, res.State.Jump.At-1)}
+	if err := r.w.write(batch); err != nil {
+		t.Fatal(err)
+	}
+	if r.w.keyDue {
+		t.Fatal("the key write is still due after the batch, want no due state")
+	}
+	if n := count(t, r.db, "SELECT count(*) FROM clock_jump WHERE id = 1"); n != 1 {
+		t.Fatalf("%d rows of the jump, want 1", n)
+	}
+	if st := r.key(); st.Jump.ID != 1 || st.Jump.Capped {
+		t.Fatalf("key jump %+v, want the id 1 with no flag", st.Jump)
+	}
+	if st, err := r.w.clk.Snapshot(); err != nil || st.Jump.Capped {
+		t.Fatalf("snapshot %+v %v after the batch, want no capped flag", st.Jump, err)
+	}
+	if n, lines := r.w.CappedJumps(), capLines(buf); n != 1 || lines != 1 {
+		t.Fatalf("counter %d and %d cap lines, want 1 and 1", n, lines)
+	}
+}
+
+// T-U-27, SEC-40: a key write commits and then fails its sync pragma. A batch
+// writes the key of the held jump through moveKey. It finds the row of the
+// jump, adds no second row, and sets no flag. The counter stays 0. This holds
+// with 4 095 rows and with 4 094 rows.
+func TestTU27BatchKeyOfAHeldJumpAfterItsCommitFindsTheRow(t *testing.T) {
+	for _, rows := range []int{rowCap - 1, rowCap - 2} {
+		t.Run(fmt.Sprintf("%d rows", rows), func(t *testing.T) {
+			r, f, buf := jumpCapRig(t, rows, false)
+			res := pendingJump(t, r, f)
+			holdAfterCommit(t, r, res)
+			batch := []*event.Event{evAt(t, event.KindRequest, res.State.Jump.At-1)}
+			if err := r.w.write(batch); err != nil {
+				t.Fatal(err)
+			}
+			if r.w.keyDue {
+				t.Fatal("the key write is still due after the batch, want no due state")
+			}
+			if n := count(t, r.db, "SELECT count(*) FROM clock_jump WHERE id = 1"); n != 1 {
+				t.Fatalf("%d rows of the jump, want 1", n)
+			}
+			if n := count(t, r.db, "SELECT count(*) FROM clock_jump"); n != rows+1 {
+				t.Fatalf("%d rows, want %d", n, rows+1)
+			}
+			if st := r.key(); st.Jump.ID != 1 || st.Jump.Capped {
+				t.Fatalf("key jump %+v, want the id 1 with no flag", st.Jump)
+			}
+			if st, err := r.w.clk.Snapshot(); err != nil || st.Jump.Capped {
+				t.Fatalf("snapshot %+v %v after the batch, want no capped flag", st.Jump, err)
+			}
+			if n, lines := r.w.CappedJumps(), capLines(buf); n != 0 || lines != 0 {
+				t.Fatalf("counter %d and %d cap lines, want 0 and 0", n, lines)
+			}
+		})
+	}
+}
+
 // clearJumpRows removes the clock_jump rows that jumpCapRig adds.
 func clearJumpRows(t *testing.T, r *rig) {
 	t.Helper()
@@ -688,15 +781,17 @@ func TestTU30CappedFlagSurvivesHourlyWriteStopAndStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	if st := r.key(); st.Jump.ID != 1 || !st.Jump.Capped || st.MaxJumpID != 1 {
-		t.Fatalf("key %+v after the jump, want jump 1 with the flag", st)
+		t.Fatalf("key %+v after the jump, want jump 1 with the flag, highest id 1", st)
 	}
-	// The hourly write takes the state from the clock, which made no flag.
+	// The hourly write takes the state from the clock. The clock has the flag
+	// since the COMMIT.
 	f.at(time.Hour + 5*time.Minute)
 	if err := r.w.writeSnapshot(); err != nil {
 		t.Fatal(err)
 	}
 	if st := r.key(); st.Jump.ID != 1 || !st.Jump.Capped || st.BootClock != time.Hour+5*time.Minute {
-		t.Fatalf("key %+v after the hourly write, want jump 1 with the flag", st)
+		t.Fatalf("key %+v after the hourly write, want jump 1 with the flag, boot clock %v",
+			st, time.Hour+5*time.Minute)
 	}
 	// A clean stop writes the key again. A new writer then starts on the
 	// same host boot.
@@ -710,7 +805,8 @@ func TestTU30CappedFlagSurvivesHourlyWriteStopAndStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	if st := r.key(); st.Jump.ID != 1 || !st.Jump.Capped || st.BootClock != time.Hour+15*time.Minute {
-		t.Fatalf("key %+v after the start, want jump 1 with the flag", st)
+		t.Fatalf("key %+v after the start, want jump 1 with the flag, boot clock %v",
+			st, time.Hour+15*time.Minute)
 	}
 	r.w = w
 	// The next jump has a row and no flag. It is the new last jump.
@@ -727,7 +823,8 @@ func TestTU30CappedFlagSurvivesHourlyWriteStopAndStart(t *testing.T) {
 	// The start knew the largest clock_jump id. The next id is above it.
 	const nextID = 100000 + rowCap
 	if st := r.key(); st.Jump.ID != nextID || st.Jump.Capped || st.MaxJumpID != nextID {
-		t.Fatalf("key %+v after the next jump, want jump %d with no flag", st, nextID)
+		t.Fatalf("key %+v after the next jump, want jump %d with no flag, highest id %d",
+			st, nextID, nextID)
 	}
 	f.at(2 * time.Hour)
 	if err := w.writeSnapshot(); err != nil {
@@ -1163,10 +1260,11 @@ func TestTU30StoredKeyFormsAtTheStart(t *testing.T) {
 		w := NewWriter(r.db, r.q, false, nil, r.w.rec)
 		err := w.StartClock(f.source())
 		if c.ok && err != nil {
-			t.Errorf("%s: error %v", c.name, err)
+			t.Errorf("%s: error %v, want no error", c.name, err)
 		}
-		if !c.ok && (ruleOf(err) != ruleStoredClock || w.clk != nil || dbText(t, r.db) != before) {
-			t.Errorf("%s: error %v", c.name, err)
+		if changed := dbText(t, r.db) != before; !c.ok && (ruleOf(err) != ruleStoredClock || w.clk != nil || changed) {
+			t.Errorf("%s: error %v, clock %v, rows changed %v; want the stored clock rule, no clock and no change",
+				c.name, err, w.clk != nil, changed)
 		}
 	}
 }
