@@ -551,8 +551,8 @@ func refPageSpots(t *testing.T, where, body string) []refSpot {
 		return refVisible
 	}
 	var out []refSpot
-	// put adds the spot s of the node n. The spot is not known when an
-	// element above n is not in refElements.
+	// put adds the spot s of the node n. The spot is not known when n or an
+	// element above it is not in refElements.
 	put := func(n *html.Node, s refSpot) {
 		if !refListed(n) {
 			s.state, s.known = "", false
