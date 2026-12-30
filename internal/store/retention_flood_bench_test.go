@@ -105,9 +105,9 @@ func floodEvents(requests int) int {
 	return n
 }
 
-// printHeader prints the limits of the cgroup, the uptime and the load of the
-// container, and the commit that the run tests. The parent passes the commit
-// in the environment variable PHANTOM_HEAD.
+// printHeader prints the limits of the cgroup, and the uptime and the load of
+// the container. It also prints the commit under test. The parent passes the
+// commit in the environment variable PHANTOM_HEAD.
 func printHeader() {
 	for _, f := range []string{"/sys/fs/cgroup/cpu.max", "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.swap.max", "/proc/uptime"} {
 		v := "missing"
@@ -171,9 +171,9 @@ func classifyHold(body, commit, batchCommit, rest time.Duration, chunkMoved, bat
 }
 
 // floodLongestRule gives the rule line of a longest time in the flood mix.
-// bad is the count of the holds over 250 ms that the host cannot cause, and
-// what says what they are. A value of 250 ms or less passes. A gate that is
-// on gives SKIP(host) only for a longer value with a bad count of 0.
+// bad is the count of the holds over 250 ms that the host cannot cause. what
+// says what they are. A value of 250 ms or less passes. A gate that is on
+// gives SKIP(host) only for a longer value with a bad count of 0.
 func floodLongestRule(gateOn bool, name string, d time.Duration, bad int, what string) string {
 	if d > 250*time.Millisecond && bad > 0 {
 		return fmt.Sprintf("ret-rule FAIL: longest %s %.1f ms <= 250 ms; %d %s", name, ms(d), bad, what)
