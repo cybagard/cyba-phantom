@@ -312,7 +312,8 @@ func (v *vhost) readRoutes(r *result, name string, b []byte) {
 		if rt.Asset != "" {
 			v.names[path.Base(rt.Asset)] = true
 		}
-		if rt.Template != "" || rt.Asset != "" {
+		// A callback route with an asset is not a page path.
+		if (rt.Template != "" || rt.Asset != "") && rt.Callback == nil {
 			v.pages[rt.Path] = true
 		}
 		if c := rt.Callback; c != nil {
@@ -2108,20 +2109,22 @@ func tagKey(t xhtml.Token) string {
 }
 
 // frameOK checks the frame of an HTML output. An output with no html, head or
-// body tag is a fragment. Any other output has the six tags of frame in order.
-// A doctype can come first, but it is not necessary. Only white space is
-// between the tags. The head holds only elements of headElems, the text in
-// them, comments and white space.
+// body tag is a fragment, and it needs no doctype. Any other output has a
+// doctype and then the six tags of frame in order. The doctype must come
+// before the html start tag. Only white space is between the tags. The head
+// holds only elements of headElems, the text in them, comments and white space.
 func frameOK(toks []xhtml.Token) bool {
 	if !slices.ContainsFunc(toks, func(t xhtml.Token) bool { return slices.Contains(frame, tagKey(t)) }) {
 		return true
 	}
-	// The next tag of frame, and the open element of the head.
-	next, open := 0, ""
+	// The next tag of frame, the open element of the head, and the doctype.
+	next, open, typed := 0, "", false
 	for _, t := range toks {
 		key := tagKey(t)
 		space := t.Type == xhtml.TextToken && strings.TrimSpace(t.Data) == ""
 		switch {
+		case next == 0 && key == frame[0] && !typed:
+			return false
 		case next < len(frame) && key == frame[next]:
 			next++
 		case slices.Contains(frame, key):
@@ -2139,7 +2142,9 @@ func frameOK(toks []xhtml.Token) bool {
 			default:
 				return false
 			}
-		case !space && !(t.Type == xhtml.DoctypeToken && next == 0):
+		case t.Type == xhtml.DoctypeToken && next == 0 && !typed:
+			typed = true
+		case !space:
 			return false
 		}
 	}
