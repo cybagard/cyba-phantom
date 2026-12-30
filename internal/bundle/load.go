@@ -559,8 +559,8 @@ func (l *Loader) loadBytes(dir *os.Root, c chain, archive, sig []byte, start boo
 		return nil, ErrMinEngine
 	}
 	rb := NewRollback(dir)
-	// The wall clock is on purpose here. The expires time of a bundle is an
-	// external time, so it is not sensor time.
+	// The wall clock is on purpose here (ADR-043 decision 1). The expires time
+	// of a bundle is an external time, so it is not sensor time.
 	expired, err := rb.Check(m, sum, class, l.now(), start)
 	if err != nil {
 		return nil, fixed(err)
