@@ -441,8 +441,9 @@ func refAttr(n *html.Node, key string) (string, bool) {
 // does not draw a hidden element. An element is hidden when it has the
 // attribute hidden. It is hidden when it is a head, title, style or script
 // element. The class hidden hides an element only when hiddenClass is true.
-// The caller sets it when the page holds the CSS rule. The parse has scripting
-// off. So this function reads the elements in a noscript element.
+// The caller sets it when the page holds the CSS rule. The test parses the
+// page with scripting off. So this function reads the elements in a noscript
+// element.
 func refHidden(n *html.Node, hiddenClass bool) bool {
 	for ; n != nil; n = n.Parent {
 		if n.Type != html.ElementNode {
@@ -485,8 +486,9 @@ func refLinkText(n *html.Node, hiddenClass bool) bool {
 // refPageCSS checks the CSS of the page doc. It tells if the page has a rule.
 // An element with a style attribute fails the test with unknown CSS. So does
 // each link element. So does a style element that has an attribute or that has
-// other text than the rule .hidden{display:none}. Only a style element in the
-// head element gives the rule to the page.
+// other text than the rule .hidden{display:none}. A style element that is not
+// in the head element fails the test. So the rule comes only from a style
+// element in the head element.
 func refPageCSS(t *testing.T, where string, doc *html.Node) bool {
 	t.Helper()
 	hasRule := false
@@ -509,7 +511,9 @@ func refPageCSS(t *testing.T, where string, doc *html.Node) bool {
 					t.Errorf("%s: unknown CSS: the style element has an attribute", where)
 				case text.String() != refRule:
 					t.Errorf("%s: unknown CSS: style text %q; want %q", where, text.String(), refRule)
-				case n.Parent != nil && n.Parent.Type == html.ElementNode && n.Parent.Data == "head":
+				case n.Parent == nil || n.Parent.Type != html.ElementNode || n.Parent.Data != "head":
+					t.Errorf("%s: unknown CSS: the style element is not in the head", where)
+				default:
 					hasRule = true
 				}
 			}
@@ -533,7 +537,8 @@ func refPageCSS(t *testing.T, where string, doc *html.Node) bool {
 //
 // A human-visible place is human-invisible when refHidden is true for it.
 // A place with an element above it that is not in refElements is not known.
-// The parse has scripting off, so a noscript element holds nodes.
+// The test parses the page with scripting off.
+// So a noscript element holds nodes.
 func refPageSpots(t *testing.T, where, body string) []refSpot {
 	t.Helper()
 	doc, err := html.ParseWithOptions(strings.NewReader(body), html.ParseOptionEnableScripting(false))
@@ -546,7 +551,8 @@ func refPageSpots(t *testing.T, where, body string) []refSpot {
 		return refVisible
 	}
 	var out []refSpot
-	// put adds the spot s of the node n. It is not known when n is not listed.
+	// put adds the spot s of the node n. The spot is not known when an
+	// element above n is not in refElements.
 	put := func(n *html.Node, s refSpot) {
 		if !refListed(n) {
 			s.state, s.known = "", false
