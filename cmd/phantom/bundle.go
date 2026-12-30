@@ -124,6 +124,8 @@ func startBundle(p startParams, s *storePart, q *event.Queue, lg *slog.Logger) *
 	}
 	l := newLoader(s.root, p.BundlePath, trust, install)
 	l.SetEvents(q, lg)
+	// The events of the loader carry S. With no S, they keep the loader clock.
+	l.SetEventClock(s.EventClock())
 	// The token window reads S, and the 25 h end of the replaced key set
 	// reads the boot clock. With no S, the window keeps the loader clock.
 	// The first Swap is in the start load, so this comes before it.

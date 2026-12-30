@@ -860,41 +860,69 @@ func TestTS34MintStatementsUsePrimaryKey(t *testing.T) {
 	}
 }
 
-// T-U-11, T-S-34: the run of the writer takes the three steps, and each step
-// gets its own time. The delete and the mint step get tDel. The field clear
-// gets tPriv, 2 d later. Rows of 31 d by tDel are gone. A row of 29 d by tDel
-// is kept, and its fields are cleared, as tPriv makes it 31 d. The mint step
-// keeps the units up to unit(tDel) + 6. A unit after that goes.
+// T-U-11, T-S-34: each step of the run gets the one time S. A raw row 1 min
+// before the cutoff of 30 d is gone. A raw row 1 min after it stays with its
+// fields. A callback row 1 min before it keeps its row and loses its fields.
+// The roll-up step counts the request row before the cutoff and keeps the one
+// after it. The day step counts the callback of the done day 2027-01-10, and
+// not those of 2027-01-11. A session row 1 min before the 7 d cutoff loses its
+// address. The mint step keeps the units up to unit(S) + 6. A unit after that
+// goes. The mint rows are 12 h from their cutoff. So a step with S 24 h off
+// gives another result.
 func TestTU11RunStepsRunsTheRawSteps(t *testing.T) {
-	r := newRig(t, 4000)
-	tDel, tPriv := rollTDel, rollTDel.Add(48*time.Hour)
-	cut := rollCutoff(30)
-	oldUnit, youngUnit := int64(token.Unit(time.UnixMilli(cut-3_600_000))), int64(token.Unit(time.UnixMilli(cut+rawDay)))
+	s := rollTDel
+	cut, half, near := rollCutoff(30), rawDay/2, int64(time.Minute/time.Millisecond)
+	// The three callback rows have a leaf in a real log, so the writer starts.
+	r := evidenceRig(t, []string{"callback", "callback", "callback"}, []int64{cut - near, cut + near, cut - rawDay})
+	mustExec(t, r.db, "UPDATE event SET body_prefix = x'62', detail = '{}'")
+	oldUnit, youngUnit := int64(token.Unit(time.UnixMilli(cut-half))), int64(token.Unit(time.UnixMilli(cut+half)))
 	for _, k := range []string{"refused", "beacon"} {
-		addFull(t, r.db, k, 1, cut-1, 0)
-		addFull(t, r.db, k, 1, cut+rawDay, 0)
+		addFull(t, r.db, k, 1, cut-near, 0)
+		addFull(t, r.db, k, 1, cut+near, 0)
+	}
+	addEvents(t, r.db, "request", 1, cut-near, 0, nil, "v")
+	addEvents(t, r.db, "request", 1, cut+near, 0, nil, "v")
+	cutIP := rollCutoff(7)
+	for i, at := range []int64{cutIP - near, cutIP + near} {
+		mustExec(t, r.db, "INSERT INTO session (id, first_seen, last_seen, ip, ip_hmac, band) VALUES (?, ?, ?, 'a', 'h', 'human')",
+			fmt.Sprint("ip", i), at, s.UnixMilli())
 	}
 	addMintRow(t, r.db, 1, oldUnit, 1, 0)
 	addMintRow(t, r.db, 1, youngUnit, 2, 0)
-	nowUnit := int64(token.Unit(tDel))
+	nowUnit := int64(token.Unit(s))
 	addMintRow(t, r.db, 1, nowUnit+6, 3, 0)
 	addMintRow(t, r.db, 1, nowUnit+7, 4, 0)
 	// The trigger notes each row that an UPDATE changes. The delete runs before
-	// the clear, so the clear never writes the two old rows.
+	// the clear, so the clear never writes the two old rows of the raw kinds.
 	mustExec(t, r.db, "CREATE TABLE touched (id INTEGER)")
 	mustExec(t, r.db, "CREATE TRIGGER note AFTER UPDATE ON event BEGIN INSERT INTO touched VALUES (old.id); END")
-	if err := runWith(t, r, runSteps(tDel, tDel, tPriv, 7, 30, 90)); err != nil {
+	if err := runWith(t, r, runSteps(s, 7, 30, 90)); err != nil {
 		t.Fatal(err)
 	}
-	q := "SELECT group_concat(kind || ':' || (ts - " + strconv.FormatInt(cut, 10) + ") || ':' || (" + rawCleared + "), ' ') FROM (SELECT * FROM event ORDER BY kind)"
-	if got, want := rawText(t, r.db, q), fmt.Sprintf("beacon:%d:1 refused:%d:1", rawDay, rawDay); got != want {
+	q := "SELECT group_concat(kind || ':' || (ts - " + strconv.FormatInt(cut, 10) + ") || ':' || (" + rawCleared + "), ' ') FROM (SELECT * FROM event WHERE kind <> 'request' ORDER BY kind, ts)"
+	if got, want := rawText(t, r.db, q), fmt.Sprintf("beacon:%d:0 callback:%d:1 callback:%d:1 callback:%d:0 refused:%d:0", near, -rawDay, -near, near, near); got != want {
 		t.Fatalf("rows left %q, want %q", got, want)
+	}
+	if got, want := rawText(t, r.db, "SELECT count(*) || ' ' || min(ts - "+strconv.FormatInt(cut, 10)+") FROM event WHERE kind = 'request'"), fmt.Sprint("1 ", near); got != want {
+		t.Fatalf("request rows left %q, want %q", got, want)
+	}
+	if got, want := aggregates(t, r.db), "2027-01-10||human||0|0|1 ; 2027-01-11|v|human||0|1|0"; got != want {
+		t.Fatalf("aggregate_day rows %q, want %q", got, want)
+	}
+	if got, want := metaValue(t, r.db, rollupDoneKey), "2027-01-10"; got != want {
+		t.Fatalf("%s %s, want %s", rollupDoneKey, got, want)
+	}
+	if got, want := rawText(t, r.db, "SELECT group_concat(id, ' ') FROM session WHERE ip IS NOT NULL"), "ip1"; got != want {
+		t.Fatalf("sessions with an address %q, want %q", got, want)
+	}
+	if got, want := metaValue(t, r.db, retentionLastKey), fmt.Sprint(s.UnixMilli()); got != want {
+		t.Fatalf("retention_last %s, want %s", got, want)
 	}
 	if got, want := mintLeft(t, r.db), fmt.Sprintf("01/%d/2 01/%d/3", youngUnit, nowUnit+6); got != want {
 		t.Fatalf("mint rows left %q, want %q", got, want)
 	}
 	if n := count(t, r.db, "SELECT count(*) FROM touched"); n != 2 {
-		t.Fatalf("the clear wrote %d rows, want the 2 young rows", n)
+		t.Fatalf("the clear wrote %d rows, want the 2 old callback rows", n)
 	}
 }
 

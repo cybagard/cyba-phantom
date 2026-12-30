@@ -10,16 +10,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/cybagard/cyba-phantom/internal/safefile"
 	_ "modernc.org/sqlite" // the CGO-free driver
 )
-
-// softHeapLimit is the SQLite heap limit for the process: 16 MiB (C2, ADR-022).
-const softHeapLimit = 16777216
 
 // The fixed error classes. An Error holds one of them and never the text of the
 // driver, a row value, or the connection string.
@@ -154,12 +149,6 @@ func statCreated(f *os.File) (fs.FileInfo, error) {
 		return nil, err
 	}
 	return fi, nil
-}
-
-// heap guards soft_heap_limit, which is a setting of the process.
-var heap struct {
-	sync.Mutex
-	set bool
 }
 
 // Open opens the database at rel below root, the state directory that the
@@ -611,9 +600,9 @@ func dsn(path string, created bool) string {
 	return b.String()
 }
 
-// verify reads back the journal mode and secure_delete of the first connection
-// and sets the process settings. The connector checks the location. It returns
-// the *Error of the connector as it is, or a fixed error for rel.
+// verify reads back the journal mode and secure_delete of the first connection.
+// The connector checks the location. It returns the *Error of the connector as
+// it is, or a fixed error for rel.
 func verify(db *sql.DB, rel string) error {
 	ctx := context.Background()
 	var mode string
@@ -635,14 +624,6 @@ func verify(db *sql.DB, rel string) error {
 	}
 	if secure != 1 {
 		return fail(rel, ruleSetting)
-	}
-	heap.Lock()
-	defer heap.Unlock()
-	if !heap.set {
-		if _, err := db.ExecContext(ctx, "PRAGMA soft_heap_limit="+strconv.Itoa(softHeapLimit)); err != nil {
-			return fail(rel, ruleSetting)
-		}
-		heap.set = true
 	}
 	return nil
 }

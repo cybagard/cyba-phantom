@@ -27,6 +27,7 @@ import (
 	"github.com/cybagard/cyba-phantom/internal/event"
 	"github.com/cybagard/cyba-phantom/internal/sensortime"
 	"github.com/cybagard/cyba-phantom/internal/store"
+	"github.com/cybagard/cyba-phantom/internal/testutil"
 )
 
 const bundleVersion = "2026.11.01-1"
@@ -383,6 +384,67 @@ func TestTU30_StartBundleRingReadsSAndBootClock(t *testing.T) {
 	if got := bp.l.Ring().Verify(tok); !got.OK || got.Stale || got.Future {
 		t.Errorf("token of S: Verify = %+v, want fresh", got)
 	}
+}
+
+// T-U-30, T-U-08: the start gives the loader S as the event clock before the
+// start load. S here is 2 d behind the wall clock. The stored bundle_load row
+// of the start load has S as its ts, not the wall time.
+func TestTU30_StartBundleEventCarriesS(t *testing.T) {
+	const ahead = 48 * time.Hour
+	oldTrust := bundleTrust
+	t.Cleanup(func() { bundleTrust = oldTrust })
+	bundleTrust = testTrust
+	httpsLn, plainLn, ca := openListeners(t)
+	cfg := serveCfg(t, httpsLn.Addr().String(), plainLn.Addr().String(), ca, "PHANTOM_BUNDLE_PATH="+filepath.Join(stateDir, bundleFile))
+	p := tempState(t, cfg)
+	putBundle(t, p.Root, p.BundlePath, archiveOf(t, callbackFiles()...), seedKey(goodSeed))
+	q, err := event.NewQueue(16, event.NewCounters())
+	mustOK(t, err)
+	lg := slog.New(slog.NewTextHandler(io.Discard, nil))
+	d := realDeps
+	d.startClock = func(w *store.Writer) error {
+		src := sensortime.DefaultSource()
+		src.Wall = func() time.Time { return time.Now().Add(-ahead) }
+		return w.StartClock(src)
+	}
+	lo := time.Now().Add(-ahead).UnixMilli()
+	s := start(p, q, d, lg)
+	bp := startBundle(p, s, q, lg)
+	if bp.l == nil || bp.l.Current() == nil {
+		t.Fatal("the start load did not accept the bundle")
+	}
+	// The writer stores the row after a short delay. Wait for it, then stop.
+	testutil.WaitFor(t, func() bool { return len(loadTimes(t, p)) > 0 }, 10*time.Second)
+	hi := time.Now().Add(-ahead).UnixMilli()
+	s.Stop()
+	got := loadTimes(t, p)
+	if len(got) != 1 {
+		t.Fatalf("%d bundle_load rows, want 1", len(got))
+	}
+	if got[0] < lo || got[0] > hi {
+		t.Errorf("bundle_load ts %d, want S in [%d, %d]; the wall time is %d", got[0], lo, hi, time.Now().UnixMilli())
+	}
+}
+
+// loadTimes gives the ts of the stored bundle_load rows of the store of p. It
+// reads on its own connection.
+func loadTimes(t *testing.T, p startParams) (out []int64) {
+	t.Helper()
+	root, err := os.OpenRoot(p.Root)
+	mustOK(t, err)
+	defer root.Close()
+	db, err := store.Open(root, p.StorePath, store.Options{Reserved: p.Reserved})
+	mustOK(t, err)
+	defer db.Close()
+	rows, err := db.Query("SELECT ts FROM event WHERE kind = 'bundle_load'")
+	mustOK(t, err)
+	defer rows.Close()
+	for rows.Next() {
+		var ts int64
+		mustOK(t, rows.Scan(&ts))
+		out = append(out, ts)
+	}
+	return out
 }
 
 // TestTU08_HealthFollowsLoaderState checks that the bundle part is healthy

@@ -37,7 +37,7 @@ func capRig(t *testing.T, capBytes int64, lg *slog.Logger) (*rig, *Schedule, *fa
 }
 
 // fullSteps is the step count of a scheduled run with the cap steps.
-var fullSteps = len(runSteps(rollTDel, rollTDel, rollTDel, 7, 30, 90)) + 2
+var fullSteps = len(runSteps(rollTDel, 7, 30, 90)) + 2
 
 // T-U-31: the files are above the cap at a check. The check starts one cap run
 // of the two cap steps. The rows of the oldest day go, and a later day stays.
