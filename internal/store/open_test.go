@@ -450,8 +450,8 @@ func TestTS15SQLiteVersion(t *testing.T) {
 }
 
 // T-U-18: the driver has SQLite memory statistics off. With statistics off,
-// SQLite enforces no heap limit, so the store sets none. A driver version that
-// turns statistics on must come back to the memory budget of the store.
+// SQLite enforces no heap limit, so the store sets none. When a driver
+// version turns statistics on, review the memory budget of the store.
 func TestTU18MemoryStatisticsOff(t *testing.T) {
 	root, _, _ := newState(t)
 	db := mustOpen(t, root, "events.db")
