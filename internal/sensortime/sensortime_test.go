@@ -194,7 +194,7 @@ func typical() State {
 		FirstEvent: 120, FirstSession: 40, CatchUp: 600000, GraceSum: 1800000,
 		Jump: Jump{ID: 3, Size: 7200000, At: 1793990000000,
 			FirstEvent: 100, FirstSession: 30},
-		NextEvent: 5000, NextSession: 900,
+		NextEvent: 5000, NextSession: 900, MaxJumpID: 3,
 	}
 }
 
@@ -222,7 +222,11 @@ var fieldCases = []struct {
 	{"grace sum max", func(s *State) { s.GraceSum = 3600000 }},
 	{"no jump", func(s *State) { s.Jump = Jump{} }},
 	{"jump id min", func(s *State) { s.Jump.ID = 1 }},
-	{"jump id max", func(s *State) { s.Jump.ID = boundMS }},
+	{"jump id max", func(s *State) { s.Jump.ID, s.MaxJumpID = boundMS, boundMS }},
+	{"highest id above the jump id", func(s *State) { s.MaxJumpID = 4 }},
+	{"highest id max", func(s *State) { s.MaxJumpID = boundMS }},
+	{"jump capped", func(s *State) { s.Jump.Capped = true }},
+	{"no jump, highest id", func(s *State) { s.Jump, s.MaxJumpID = Jump{}, 9 }},
 	{"jump size min", func(s *State) { s.Jump.Size = 1 }},
 	{"jump size max", func(s *State) {
 		s.S, s.Jump.At, s.Jump.Size = boundMS, boundMS, boundMS
@@ -272,28 +276,36 @@ func TestTU30_StateRoundTrip(t *testing.T) {
 // and no two fields swap.
 func TestTU30_StateFieldPlaces(t *testing.T) {
 	base, _ := typical().Encode()
-	if base != "1;1794000000000;"+goodID+";129600000000000;120;40;600000;"+
-		"1800000;3;7200000;1793990000000;100;30;5000;900" {
+	if base != "2;1794000000000;"+goodID+";129600000000000;120;40;600000;"+
+		"1800000;3;7200000;1793990000000;100;30;5000;900;0;3" {
 		t.Fatalf("form changed: %q", base)
 	}
 }
 
 func TestTU30_StateBadValue(t *testing.T) {
 	good, _ := typical().Encode()
+	oldForm := typical().formatOld(stateVersionOld)
 	parts := strings.Split(good, ";")
 	bad := map[string]string{
 		"empty": "", "only version": "1", "junk": "x",
 		"extra field": good + ";0", "extra empty field": good + ";",
-		"version 2": "2" + good[1:], "no version": good[2:],
-		"plus sign":     strings.Replace(good, "1794000000000", "+1794000000000", 1),
-		"leading zero":  strings.Replace(good, ";120;", ";0120;", 1),
-		"minus zero":    strings.Replace(good, ";600000;", ";-0;", 1),
-		"upper boot id": strings.Replace(good, goodID, upperID, 1),
-		"short boot id": strings.Replace(good, goodID, goodID[1:], 1),
-		"long boot id":  strings.Replace(good, goodID, goodID+"0", 1),
-		"space":         strings.Replace(good, ";40;", "; 40;", 1),
-		"overflow":      strings.Replace(good, ";120;", ";9223372036854775808;", 1),
-		"decimal":       strings.Replace(good, ";120;", ";1.5;", 1),
+		"version 3": "3" + good[1:], "no version": good[2:],
+		"old version with 17 fields": "1" + good[1:],
+		"new version with 15 fields": "2" + oldForm[1:],
+		"flag 2":                     strings.Replace(good, ";900;0;3", ";900;2;3", 1),
+		"flag -1":                    strings.Replace(good, ";900;0;3", ";900;-1;3", 1),
+		"flag 00":                    strings.Replace(good, ";900;0;3", ";900;00;3", 1),
+		"no flag":                    strings.Replace(good, ";900;0;3", ";900;;3", 1),
+		"highest id empty":           strings.Replace(good, ";900;0;3", ";900;0;", 1),
+		"plus sign":                  strings.Replace(good, "1794000000000", "+1794000000000", 1),
+		"leading zero":               strings.Replace(good, ";120;", ";0120;", 1),
+		"minus zero":                 strings.Replace(good, ";600000;", ";-0;", 1),
+		"upper boot id":              strings.Replace(good, goodID, upperID, 1),
+		"short boot id":              strings.Replace(good, goodID, goodID[1:], 1),
+		"long boot id":               strings.Replace(good, goodID, goodID+"0", 1),
+		"space":                      strings.Replace(good, ";40;", "; 40;", 1),
+		"overflow":                   strings.Replace(good, ";120;", ";9223372036854775808;", 1),
+		"decimal":                    strings.Replace(good, ";120;", ";1.5;", 1),
 	}
 	for i := 0; i < len(parts); i++ {
 		bad["truncated before field "+string(rune('a'+i))] =
@@ -311,6 +323,76 @@ func TestTU30_StateBadValue(t *testing.T) {
 	for name, v := range bad {
 		if _, err := Decode(v); err != ErrState {
 			t.Errorf("%s: err = %v, want ErrState", name, err)
+		}
+	}
+}
+
+// A value of the old version decodes. It has no flag, and its highest jump id
+// is its jump id. Its spelling is still the only one. The next Encode gives
+// the new version.
+func TestTU30_StateOldVersionDecodes(t *testing.T) {
+	want := typical()
+	old := want.formatOld(stateVersionOld)
+	got, err := Decode(old)
+	if err != nil || got != want || got.Jump.Capped || got.MaxJumpID != 3 {
+		t.Fatalf("old value: %+v, %v", got, err)
+	}
+	if again, _ := got.Encode(); again == old || !strings.HasPrefix(again, "2;") {
+		t.Fatalf("encode of an old value gave %q", again)
+	}
+	// An old value with no jump has the highest id 0.
+	none := typical()
+	none.Jump, none.MaxJumpID = Jump{}, 0
+	if got, err := Decode(none.formatOld(stateVersionOld)); err != nil || got != none {
+		t.Fatalf("old value, no jump: %+v, %v", got, err)
+	}
+	// The old form has one spelling too.
+	for name, v := range map[string]string{
+		"leading zero": strings.Replace(old, ";120;", ";0120;", 1),
+		"plus sign":    strings.Replace(old, ";900", ";+900", 1),
+		"upper id":     strings.Replace(old, goodID, upperID, 1),
+		"jump id out":  strings.Replace(old, ";3;7200000;", ";9223372036855;7200000;", 1),
+	} {
+		if _, err := Decode(v); err != ErrState {
+			t.Errorf("%s: err = %v, want ErrState", name, err)
+		}
+	}
+}
+
+// The flag is 0 or 1. A flag with no jump is refused. So is a highest id
+// below the jump id, or out of the id range. Each rule has a value that it
+// refuses and the nearest value that it accepts.
+func TestTU30_StateFlagAndHighestID(t *testing.T) {
+	form := func(mut func(*State), flag string, hi int64) string {
+		s := typical()
+		mut(&s)
+		f := strings.Split(s.format(), ";")
+		f[15], f[16] = flag, strconv.FormatInt(hi, 10)
+		return strings.Join(f, ";")
+	}
+	same := func(*State) {}
+	noJump := func(s *State) { s.Jump = Jump{} }
+	for _, c := range []struct {
+		name string
+		v    string
+		ok   bool
+	}{
+		{"flag 0", form(same, "0", 3), true},
+		{"flag 1", form(same, "1", 3), true},
+		{"flag 2", form(same, "2", 3), false},
+		{"flag -1", form(same, "-1", 3), false},
+		{"flag 1, no jump", form(noJump, "1", 3), false},
+		{"flag 0, no jump", form(noJump, "0", 3), true},
+		{"highest id below the jump id", form(same, "0", 2), false},
+		{"highest id equal to the jump id", form(same, "0", 3), true},
+		{"highest id at the range end", form(same, "0", boundMS), true},
+		{"highest id above the range", form(same, "0", boundMS+1), false},
+		{"highest id negative", form(noJump, "0", -1), false},
+		{"highest id 0, no jump", form(noJump, "0", 0), true},
+	} {
+		_, err := Decode(c.v)
+		if c.ok != (err == nil) {
+			t.Errorf("%s: %q: err = %v", c.name, c.v, err)
 		}
 	}
 }
@@ -345,6 +427,9 @@ func TestTU30_StateRangeRules(t *testing.T) {
 		{"no jump but size", func(s *State) { s.Jump = Jump{Size: 1} }},
 		{"no jump but rowid", func(s *State) { s.Jump = Jump{FirstEvent: 1} }},
 		{"no jump but at", func(s *State) { s.Jump = Jump{At: 1} }},
+		{"flag with no jump", func(s *State) { s.Jump = Jump{Capped: true} }},
+		{"negative highest id", func(s *State) { s.MaxJumpID = -1 }},
+		{"highest id too large", func(s *State) { s.MaxJumpID = boundMS + 1 }},
 	}
 	for _, r := range rules {
 		s := typical()
@@ -410,8 +495,17 @@ func TestTU30_StateCrossRules(t *testing.T) {
 			func(s *State) { s.Jump.FirstSession = s.NextSession },
 			func(s *State) { s.Jump.FirstSession = s.NextSession + 1 }},
 		{"jump id",
-			func(s *State) { s.Jump.ID = boundMS },
-			func(s *State) { s.Jump.ID = boundMS + 1 }},
+			func(s *State) { s.Jump.ID, s.MaxJumpID = boundMS, boundMS },
+			func(s *State) { s.Jump.ID, s.MaxJumpID = boundMS+1, boundMS+1 }},
+		{"highest id range",
+			func(s *State) { s.MaxJumpID = boundMS },
+			func(s *State) { s.MaxJumpID = boundMS + 1 }},
+		{"highest id and jump id",
+			func(s *State) { s.MaxJumpID = s.Jump.ID },
+			func(s *State) { s.MaxJumpID = s.Jump.ID - 1 }},
+		{"flag and jump",
+			func(s *State) { s.Jump.Capped = true },
+			func(s *State) { s.Jump = Jump{Capped: true} }},
 	}
 	for _, r := range rules {
 		s := typical()
@@ -483,7 +577,7 @@ func stored(s int64, id string, boot time.Duration) *State {
 		CatchUp: 600000,
 		Jump: Jump{ID: 3, Size: 7200000, At: s, FirstEvent: 100,
 			FirstSession: 30},
-		NextEvent: 5000, NextSession: 900,
+		NextEvent: 5000, NextSession: 900, MaxJumpID: 3,
 	}
 }
 
@@ -698,13 +792,99 @@ func TestTU30_JumpKindValues(t *testing.T) {
 	}
 }
 
+// Take a key with no jump, highest id n and no known id. The next jump gets
+// the id after n. That id is the new highest id. A start jump has no flag.
+func TestTU30_NextJumpAboveHighestID(t *testing.T) {
+	for _, hi := range []int64{0, 1, 7, boundMS - 1} {
+		st := stored(s0, goodID, time.Hour)
+		st.Jump, st.MaxJumpID = Jump{}, hi
+		f := newFake(s0+2*hourMS, time.Hour, otherID)
+		clk, r := mustStart(t, f, StartInput{Stored: st})
+		if r.Jump == nil || r.Jump.ID != hi+1 || r.State.Jump.ID != hi+1 ||
+			r.State.MaxJumpID != hi+1 || r.State.Jump.Capped {
+			t.Fatalf("highest %d: jump %v, state %+v", hi, r.Jump, r.State)
+		}
+		if _, err := r.State.Encode(); err != nil {
+			t.Fatalf("highest %d: %v", hi, err)
+		}
+		if hi == boundMS-1 {
+			continue
+		}
+		f.wall.Store(s0 + 10*hourMS)
+		r2, err := clk.Check()
+		if err != nil || r2.Jump == nil || r2.Jump.ID != hi+2 ||
+			r2.State.MaxJumpID != hi+2 {
+			t.Fatalf("highest %d: grace jump %v, %v", hi, r2.Jump, err)
+		}
+	}
+	// A highest id above the jump id and the known id gives the next id.
+	st := stored(s0, goodID, time.Hour)
+	st.MaxJumpID = 9
+	f := newFake(s0+2*hourMS, time.Hour, otherID)
+	_, r := mustStart(t, f, StartInput{Stored: st, KnownJumpID: 5})
+	if r.Jump == nil || r.Jump.ID != 10 {
+		t.Fatalf("highest 9, known 5: jump %v", r.Jump)
+	}
+	// With no room above the highest id, the start refuses.
+	st = stored(s0, goodID, time.Hour)
+	st.Jump, st.MaxJumpID = Jump{}, boundMS
+	f = newFake(s0+2*hourMS, time.Hour, otherID)
+	if _, _, err := Start(f.source(), StartInput{Stored: st}); err == nil {
+		t.Fatal("start with no id left gave no error")
+	}
+}
+
+// The flag stays in the state of the clock after SetCapped, until a new jump
+// clears it. SetCapped for another id changes nothing.
+func TestTU30_CappedFlagKeptUntilNextJump(t *testing.T) {
+	f := newFake(s0, time.Hour, goodID)
+	clk, _ := mustStart(t, f, StartInput{Stored: stored(s0, goodID, time.Hour)})
+	snap := func() State {
+		t.Helper()
+		st, err := clk.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	clk.SetCapped(4)
+	if snap().Jump.Capped {
+		t.Fatal("flag set for an id that is not the last jump")
+	}
+	clk.SetCapped(3)
+	if st := snap(); !st.Jump.Capped || st.Jump.ID != 3 {
+		t.Fatalf("flag not kept: %+v", st)
+	}
+	f.boot.Add(int64(time.Minute))
+	if st := snap(); !st.Jump.Capped {
+		t.Fatalf("flag lost at a later snapshot: %+v", st)
+	}
+	f.wall.Store(s0 + 3*hourMS)
+	r, err := clk.Check()
+	if err != nil || r.Jump == nil || r.State.Jump.Capped ||
+		r.State.Jump.ID != 4 || r.State.MaxJumpID != 4 {
+		t.Fatalf("grace jump: %+v, %v", r, err)
+	}
+	if clk.Committed(); snap().Jump.Capped {
+		t.Fatal("new jump keeps the flag")
+	}
+	// A clock with no jump takes no flag.
+	st := stored(s0, goodID, time.Hour)
+	st.Jump, st.MaxJumpID = Jump{}, 6
+	clk, _ = mustStart(t, newFake(s0, time.Hour, goodID), StartInput{Stored: st})
+	clk.SetCapped(0)
+	if snap().Jump.Capped {
+		t.Fatal("flag set with no jump")
+	}
+}
+
 func TestTU30_JumpIDAboveKnownIDs(t *testing.T) {
 	cases := []struct {
 		known, stored, want int64
 	}{{0, 0, 1}, {9, 3, 10}, {2, 3, 4}, {3, 3, 4}, {0, 8, 9}}
 	for _, c := range cases {
 		st := stored(s0, goodID, time.Hour)
-		st.Jump.ID = c.stored
+		st.Jump.ID, st.MaxJumpID = c.stored, c.stored
 		if c.stored == 0 {
 			st.Jump = Jump{}
 		}

@@ -476,7 +476,7 @@ func TestTU27CappedJumpCountsOnlyAfterItsCommit(t *testing.T) {
 	if n, lines := r.w.CappedJumps(), capLines(buf); n != 1 || lines != 1 {
 		t.Fatalf("after the retry: counter %d and %d cap lines, want 1 and 1", n, lines)
 	}
-	if st := r.key(); st.Jump.ID != 1 || count(t, r.db, "SELECT count(*) FROM clock_jump") != rowCap {
+	if st := r.key(); st.Jump.ID != 1 || !st.Jump.Capped || count(t, r.db, "SELECT count(*) FROM clock_jump") != rowCap {
 		t.Fatalf("key jump %+v, want the id 1, and %d rows", st.Jump, rowCap)
 	}
 }
@@ -510,6 +510,120 @@ func TestTU27BatchKeyOfAPendingJumpAtTheRowCap(t *testing.T) {
 	}
 	if st := r.key(); st.Jump.ID != 1 || st.Jump.At != res.State.Jump.At || r.w.keyDue {
 		t.Fatalf("key jump %+v, due %v, want the id 1 and no due state", st.Jump, r.w.keyDue)
+	}
+	// The batch key has the flag, and the clock keeps it for later keys.
+	if st := r.key(); !st.Jump.Capped {
+		t.Fatalf("key jump %+v, want the capped flag", st.Jump)
+	}
+	if st, err := r.w.clk.Snapshot(); err != nil || !st.Jump.Capped {
+		t.Fatalf("snapshot %+v %v, want the capped flag", st, err)
+	}
+}
+
+// clearJumpRows removes the clock_jump rows that jumpCapRig adds.
+func clearJumpRows(t *testing.T, r *rig) {
+	t.Helper()
+	mustExec(t, r.db, "DELETE FROM clock_jump")
+}
+
+// T-U-30: a grace jump at the row cap stores the capped flag. An hourly key
+// write, a clean stop and a start on the same host boot keep the flag. The
+// next jump clears it, also when it has a row.
+func TestTU30CappedFlagSurvivesHourlyWriteStopAndStart(t *testing.T) {
+	r, f, _ := jumpCapRig(t, rowCap, false)
+	res := pendingJump(t, r, f)
+	if err := r.w.writeKey(res.State, res.Jump); err != nil {
+		t.Fatal(err)
+	}
+	if st := r.key(); st.Jump.ID != 1 || !st.Jump.Capped || st.MaxJumpID != 1 {
+		t.Fatalf("key %+v after the jump, want jump 1 with the flag", st)
+	}
+	// The hourly write takes the state from the clock, which made no flag.
+	f.at(time.Hour + 5*time.Minute)
+	if err := r.w.writeSnapshot(); err != nil {
+		t.Fatal(err)
+	}
+	if st := r.key(); st.Jump.ID != 1 || !st.Jump.Capped || st.BootClock != time.Hour+5*time.Minute {
+		t.Fatalf("key %+v after the hourly write, want jump 1 with the flag", st)
+	}
+	// A clean stop writes the key again. A new writer then starts on the
+	// same host boot.
+	f.at(time.Hour + 10*time.Minute)
+	if err := r.w.writeSnapshot(); err != nil {
+		t.Fatal(err)
+	}
+	w := NewWriter(r.db, r.q, false, nil, r.w.rec)
+	f.at(time.Hour + 15*time.Minute)
+	if err := w.StartClock(f.source()); err != nil {
+		t.Fatal(err)
+	}
+	if st := r.key(); st.Jump.ID != 1 || !st.Jump.Capped || st.BootClock != time.Hour+15*time.Minute {
+		t.Fatalf("key %+v after the start, want jump 1 with the flag", st)
+	}
+	r.w = w
+	// The next jump has a row and no flag. It is the new last jump.
+	clearJumpRows(t, r)
+	f.at(time.Hour + 20*time.Minute)
+	f.skew.Store(2 * (3 * time.Hour).Milliseconds())
+	next, err := w.clk.Check()
+	if err != nil || !next.Write || !isGrace(next.Jump) {
+		t.Fatalf("check %+v %v, want a grace jump to write", next, err)
+	}
+	if err := w.writeKey(next.State, next.Jump); err != nil {
+		t.Fatal(err)
+	}
+	// The start knew the largest clock_jump id. The next id is above it.
+	const nextID = 100000 + rowCap
+	if st := r.key(); st.Jump.ID != nextID || st.Jump.Capped || st.MaxJumpID != nextID {
+		t.Fatalf("key %+v after the next jump, want jump %d with no flag", st, nextID)
+	}
+	f.at(2 * time.Hour)
+	if err := w.writeSnapshot(); err != nil {
+		t.Fatal(err)
+	}
+	if st := r.key(); st.Jump.ID != nextID || st.Jump.Capped {
+		t.Fatalf("key %+v after the hourly write, want jump %d with no flag", st, nextID)
+	}
+}
+
+// T-U-30: a try of a key write that fails does not give its flag to the clock.
+// A try that is held and tried again takes its flag from the new try. This
+// holds in both directions, with the table at the row cap and below it.
+func TestTU30CappedFlagComesFromTheTryThatCommits(t *testing.T) {
+	for _, c := range []struct {
+		name             string
+		firstAtCap, want bool
+	}{{"first try at the cap", true, false}, {"first try below the cap", false, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			rows := rowCap - 1
+			if c.firstAtCap {
+				rows = rowCap
+			}
+			r, f, _ := jumpCapRig(t, rows, false)
+			res := pendingJump(t, r, f)
+			r.w.beforeCommit = func(*sql.Tx) error { return errors.New("no commit") }
+			if err := r.w.writeKey(res.State, res.Jump); err == nil {
+				t.Fatal("the key write with a failed commit gave no error")
+			}
+			if st, err := r.w.clk.Snapshot(); err != nil || st.Jump.Capped {
+				t.Fatalf("snapshot %+v %v after a failed try, want no flag", st, err)
+			}
+			r.w.beforeCommit = nil
+			if c.firstAtCap {
+				mustExec(t, r.db, "DELETE FROM clock_jump WHERE id > 100000")
+			} else {
+				mustExec(t, r.db, "INSERT INTO clock_jump SELECT 200000, 1, 1, 1, 1, 3600001, 1")
+			}
+			if err := r.w.writeKey(res.State, res.Jump); err != nil {
+				t.Fatal(err)
+			}
+			if st := r.key(); st.Jump.ID != 1 || st.Jump.Capped != c.want {
+				t.Fatalf("key %+v after the second try, want the flag %v", st, c.want)
+			}
+			if st, err := r.w.clk.Snapshot(); err != nil || st.Jump.Capped != c.want {
+				t.Fatalf("snapshot %+v %v after the second try, want the flag %v", st, err, c.want)
+			}
+		})
 	}
 }
 
@@ -815,6 +929,7 @@ func TestTU30StoredLastJumpIdRefusesTheStart(t *testing.T) {
 	r, f := clockRig(t)
 	st := r.key()
 	st.Jump = sensortime.Jump{ID: lastJumpID, Size: 5, At: 5}
+	st.MaxJumpID = lastJumpID
 	v, err := st.Encode()
 	if err != nil {
 		t.Fatal(err)
@@ -824,6 +939,82 @@ func TestTU30StoredLastJumpIdRefusesTheStart(t *testing.T) {
 	w := NewWriter(r.db, r.q, false, nil, r.w.rec)
 	if err := w.StartClock(f.source()); ruleOf(err) != ruleStoredClock || w.clk != nil || dbText(t, r.db) != before {
 		t.Errorf("error %v", err)
+	}
+}
+
+// T-U-30: a stored highest id of the last id has no next id. This holds also
+// with no jump. StartClock refuses and writes nothing. The nearest highest id
+// below it starts.
+func TestTU30StoredLastHighestIdRefusesTheStart(t *testing.T) {
+	for _, c := range []struct {
+		hi     int64
+		refuse bool
+	}{{lastJumpID, true}, {lastJumpID - 1, false}} {
+		r, f := clockRig(t)
+		st := r.key()
+		st.Jump, st.MaxJumpID = sensortime.Jump{}, c.hi
+		v, err := st.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustExec(t, r.db, metaSetSQL, sensorTimeKey, v)
+		before := dbText(t, r.db)
+		w := NewWriter(r.db, r.q, false, nil, r.w.rec)
+		err = w.StartClock(f.source())
+		if c.refuse && (ruleOf(err) != ruleStoredClock || w.clk != nil || dbText(t, r.db) != before) {
+			t.Errorf("highest id %d: error %v", c.hi, err)
+		}
+		if !c.refuse && (err != nil || w.clk == nil) {
+			t.Errorf("highest id %d: error %v", c.hi, err)
+		}
+	}
+}
+
+// T-U-30: a stored key that does not decode refuses the start and changes no
+// row. These are a flag of 2, a flag with no jump and a highest id below the
+// jump id. A key of the old version, and a key of the new version, start.
+func TestTU30StoredKeyFormsAtTheStart(t *testing.T) {
+	r, f := clockRig(t)
+	st := r.key()
+	st.Jump, st.MaxJumpID = sensortime.Jump{ID: 2, Size: 5, At: 5}, 2
+	good, err := st.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Jump, st.MaxJumpID = sensortime.Jump{}, 0
+	empty, err := st.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// with sets the last two fields of a value of the new version.
+	with := func(v, flag, hi string) string {
+		f := strings.Split(v, ";")
+		f[15], f[16] = flag, hi
+		return strings.Join(f, ";")
+	}
+	old := "1" + strings.Join(strings.Split(good, ";")[:15], ";")[1:]
+	for _, c := range []struct {
+		name, v string
+		ok      bool
+	}{
+		{"flag 1", with(good, "1", "2"), true},
+		{"flag 2", with(good, "2", "2"), false},
+		{"flag 1, no jump", with(empty, "1", "0"), false},
+		{"flag 0, no jump", with(empty, "0", "0"), true},
+		{"highest id below the jump id", with(good, "0", "1"), false},
+		{"highest id equal to the jump id", with(good, "0", "2"), true},
+		{"old version", old, true},
+	} {
+		mustExec(t, r.db, metaSetSQL, sensorTimeKey, c.v)
+		before := dbText(t, r.db)
+		w := NewWriter(r.db, r.q, false, nil, r.w.rec)
+		err := w.StartClock(f.source())
+		if c.ok && err != nil {
+			t.Errorf("%s: error %v", c.name, err)
+		}
+		if !c.ok && (ruleOf(err) != ruleStoredClock || w.clk != nil || dbText(t, r.db) != before) {
+			t.Errorf("%s: error %v", c.name, err)
+		}
 	}
 }
 

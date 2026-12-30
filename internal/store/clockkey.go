@@ -98,7 +98,7 @@ func (w *Writer) StartClock(src sensortime.Source) error {
 		}
 	}
 	if in.NextEvent == math.MaxInt64 || in.NextSession == math.MaxInt64 || in.KnownJumpID >= lastJumpID ||
-		in.Stored != nil && in.Stored.Jump.ID >= lastJumpID {
+		in.Stored != nil && (in.Stored.Jump.ID >= lastJumpID || in.Stored.MaxJumpID >= lastJumpID) {
 		return fail(clockName, ruleStoredClock)
 	}
 	in.NextEvent++
@@ -238,6 +238,9 @@ func (w *Writer) writeKey(st sensortime.State, jump *sensortime.JumpResult) (err
 	if err != nil {
 		return err
 	}
+	if isGrace(jump) {
+		st.Jump.Capped = capped
+	}
 	v, err := st.Encode()
 	if err != nil {
 		return fail(clockName, ruleClock)
@@ -315,12 +318,17 @@ func (w *Writer) CappedJumps() uint64 { return w.cappedJumps.Load() }
 // the key of st. The floor is not below the values in memory. After a grace
 // jump, a new row must not get a rowid in the range of the jump. It ends the
 // due state and forgets the kept jump (see keyDue). Then it calls Committed.
+// When the stored key has the capped flag, the clock keeps it for its later
+// Snapshots. The clock never gets a flag from a try that did not commit.
 func (w *Writer) keyStored(st sensortime.State) {
 	w.floorEvent, w.floorSession = st.NextEvent, st.NextSession
 	w.nextEvent, w.nextSession = st.NextEvent, st.NextSession
 	w.lastKey = st.BootClock
 	w.keyDue, w.keyJump = false, nil
 	w.clk.Committed()
+	if st.Jump.Capped {
+		w.clk.SetCapped(st.Jump.ID)
+	}
 }
 
 // moveKey writes the key in the transaction of a batch that moves a range end
@@ -344,6 +352,9 @@ func (w *Writer) moveKey(ctx context.Context, tx *sql.Tx, nextEv, nextSes int64)
 	capped, err := insertGrace(ctx, tx, st, w.keyJump)
 	if err != nil {
 		return st, false, fail(writerName, ruleDatabase)
+	}
+	if isGrace(w.keyJump) {
+		st.Jump.Capped = capped
 	}
 	v, err := st.Encode()
 	if err != nil {
