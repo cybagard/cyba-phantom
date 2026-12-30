@@ -551,9 +551,10 @@ func refPageSpots(t *testing.T, where, body string) []refSpot {
 }
 
 // refTokens gives each token in s that verifies, with its number of copies.
-// It reads s as it is, after HTML unescape and after URL unescape. A token is
-// a run of 26 bytes of the alphabet that no longer run holds. A copy that two
-// readings show counts one time.
+// It reads s as it is, after HTML unescape and after URL unescape. In each
+// reading, it tries each window of 26 bytes of the alphabet. A window can be
+// inside a longer run. Each start position that verifies is one copy. A copy
+// that two readings show counts one time.
 func refTokens(ks *token.KeySet, s string) map[refTok]int {
 	forms := []string{s, html.UnescapeString(s)}
 	if u, err := url.QueryUnescape(s); err == nil {
@@ -562,17 +563,16 @@ func refTokens(ks *token.KeySet, s string) map[refTok]int {
 	out := map[refTok]int{}
 	for _, f := range forms {
 		n := map[refTok]int{}
-		for i := 0; i < len(f); {
-			j := i
-			for j < len(f) && strings.IndexByte(refAlphabet, f[j]) >= 0 {
-				j++
+		for i := 0; i+26 <= len(f); i++ {
+			w := f[i : i+26]
+			if strings.Trim(w, refAlphabet) != "" {
+				continue
 			}
-			if tok, ok := token.Parse(f[i:j]); ok && j-i == 26 {
+			if tok, ok := token.Parse(w); ok {
 				if res := token.Verify([]*token.KeySet{ks}, tok); res.OK && res.Trap != "" {
-					n[refTok{f[i:j], res.Trap}]++
+					n[refTok{w, res.Trap}]++
 				}
 			}
-			i = max(j, i+1)
 		}
 		for k, c := range n {
 			out[k] = max(out[k], c)
