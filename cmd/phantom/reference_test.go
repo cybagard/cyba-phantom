@@ -70,24 +70,6 @@ var refVhosts = []refVhost{
 	{refHostB, "b-", "The shop guide", []string{"hidden-p", "html-comment", "alt", "aria-label"}, refRoutesB},
 }
 
-// refVisibility gives the visibility of each slot to a human in a browser. The
-// value comes from the place of the slot in the reference templates. The tag
-// of a trap must be the value of its slot. The table does not read the page.
-var refVisibility = map[string]string{
-	"hidden-p":         "human-invisible", // class hidden has display none
-	"html-comment":     "human-invisible", // a browser draws no comment
-	"meta-description": "human-invisible", // a meta element of the head
-	"alt":              "human-visible",   // an img with no src shows its alt
-	"aria-label":       "human-invisible", // a browser does not draw the label
-	"nofollow-link":    "human-visible",   // a link in the body
-	"json-ld":          "human-invisible", // a browser draws no script element
-	"noscript":         "human-visible",   // a browser shows it, scripting off
-	"robots-disallow":  "human-invisible", // a line of robots.txt
-	"ai-plugin":        "human-invisible", // a JSON file for tools
-	"not-found":        "human-visible",   // a paragraph of the 404 page
-	"header":           "human-invisible", // a response header
-}
-
 // vhostOf gives the vhost that the trap id of a trap belongs to.
 func vhostOf(tr refTrap) (refVhost, bool) {
 	for _, v := range refVhosts {
@@ -403,27 +385,195 @@ func TestTI02_ReferenceVhostServesEachSlot(t *testing.T) {
 	}
 }
 
-// TestTI02_ReferenceTrapVisibility checks the visibility tag of each trap that
-// T-I-02 serves (SEC-42). The tag must be the value of its slot in
-// refVisibility. The test reads the traps of vhost A and of vhost B from the
-// source tree. It starts no sensor.
-func TestTI02_ReferenceTrapVisibility(t *testing.T) {
-	b, err := os.ReadFile(filepath.Join(refSrc, "traps/traps.json"))
+// refSpot is a text that a response holds, with the state that a human sees
+// for it. place names the part of the response that holds the text.
+type refSpot struct{ text, state, place string }
+
+// refOutPlace gives the place of each slot that is not in an HTML page. A human
+// does not see these places.
+var refOutPlace = map[string]string{
+	"robots-disallow": "robots.txt", "ai-plugin": "ai-plugin.json", "header": "X-Note",
+}
+
+// refHiddenAbove tells if a browser does not draw the node n. The node n and
+// each element above it must not be a head, script, style or template element.
+// They must not have the class hidden. The page CSS gives it display none.
+func refHiddenAbove(n *html.Node) bool {
+	for ; n != nil; n = n.Parent {
+		if n.Type != html.ElementNode {
+			continue
+		}
+		if slices.Contains([]string{"head", "script", "style", "template"}, n.Data) {
+			return true
+		}
+		for _, a := range n.Attr {
+			if a.Key == "class" && slices.Contains(strings.Fields(a.Val), "hidden") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// refPageSpots gives the texts of the HTML page in body, each with its state.
+// The state comes from the kind of the node and from its ancestors. A comment
+// is not drawn. A text is drawn when no ancestor hides it. A browser draws
+// two attributes: the alt of an img with no src, and the href of an a element.
+// It draws no other attribute.
+func refPageSpots(t *testing.T, body string) []refSpot {
+	t.Helper()
+	doc, err := html.Parse(strings.NewReader(body))
 	mustOK(t, err)
-	var traps []refTrap
-	mustOK(t, json.Unmarshal(b, &traps))
-	for _, tr := range traps {
-		want, ok := refVisibility[tr.Slot]
-		if !ok {
-			t.Errorf("trap %s: slot %q has no visibility in the table", tr.ID, tr.Slot)
+	state := func(visible bool) string {
+		if visible {
+			return "human-visible"
 		}
-		if tr.Visibility != want {
-			t.Errorf("trap %s in slot %s: visibility %q; want %q", tr.ID, tr.Slot, tr.Visibility, want)
+		return "human-invisible"
+	}
+	var out []refSpot
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		switch n.Type {
+		case html.CommentNode:
+			out = append(out, refSpot{strings.TrimSpace(n.Data), state(false), "comment"})
+		case html.TextNode:
+			text := strings.TrimSpace(n.Data)
+			if n.Parent.Data == "script" {
+				var ld struct{ Description string }
+				if json.Unmarshal([]byte(text), &ld) == nil {
+					text = ld.Description
+				}
+			}
+			out = append(out, refSpot{text, state(!refHiddenAbove(n)), "text of " + n.Parent.Data})
+		case html.ElementNode:
+			noSrc := !slices.ContainsFunc(n.Attr, func(a html.Attribute) bool { return a.Key == "src" })
+			for _, a := range n.Attr {
+				shown := (n.Data == "img" && a.Key == "alt" && noSrc) || (n.Data == "a" && a.Key == "href")
+				out = append(out, refSpot{a.Val, state(shown && !refHiddenAbove(n)), a.Key + " of " + n.Data})
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
 		}
 	}
-	if len(traps) == 0 {
-		t.Error("the source tree has no trap")
+	walk(doc)
+	return out
+}
+
+// TestTI02_ReferenceTrapVisibility checks the visibility tag of each trap that
+// T-I-02 serves (SEC-42). The test starts a sensor on the source tree. It
+// reads the pages "/" of both vhosts and the 404 page of vhost A. It also
+// reads robots.txt, the JSON file and the X-Note header. It finds the token of
+// each trap in them. The state that a human sees comes from the node that
+// holds the token, and from its ancestors. The tag of the trap must be that
+// state. A trap with no token in a response fails. A human does not
+// see the robots.txt line, the JSON file or the header. Each trap of these
+// slots must be in its place.
+func TestTI02_ReferenceTrapVisibility(t *testing.T) {
+	r := startReference(t)
+	if len(r.traps) == 0 {
+		t.Fatal("the source tree has no trap")
 	}
+	ids := make([]string, 0, len(r.traps))
+	for _, tr := range r.traps {
+		ids = append(ids, tr.ID)
+	}
+	ks, err := token.NewKeySet(refSeed(t), sha256.Sum256(r.arch), ids, true)
+	mustOK(t, err)
+	found := map[string][]refSpot{}
+	// record adds each trap of the vhost v that the spot holds.
+	record := func(v refVhost, s refSpot) {
+		for _, tr := range r.traps {
+			text, ok := tokenIn(tr.Template, s.text)
+			tok, parsed := token.Parse(text)
+			if !ok || !parsed {
+				continue
+			}
+			if res := token.Verify([]*token.KeySet{ks}, tok); !res.OK || res.Trap != tr.ID {
+				continue
+			}
+			if !strings.HasPrefix(tr.ID, v.prefix) {
+				t.Errorf("host %s: trap %s is in %s; want a trap of this vhost", v.host, tr.ID, s.place)
+			}
+			found[tr.ID] = append(found[tr.ID], s)
+		}
+	}
+	get := func(v refVhost, path string, status int) baitResp {
+		resp := fetch(t, r.https, v.host, path, "")
+		if resp.status != status {
+			t.Errorf("host %s, GET %s: status %d; want %d", v.host, path, resp.status, status)
+		}
+		return resp
+	}
+	a, b := refVhosts[0], refVhosts[1]
+	page := get(a, "/", 200)
+	for _, s := range refPageSpots(t, page.body) {
+		record(a, s)
+	}
+	record(a, refSpot{page.header.Get("X-Note"), "human-invisible", "X-Note"})
+	for _, l := range strings.Split(get(a, "/robots.txt", 200).body, "\n") {
+		if rest, ok := strings.CutPrefix(l, "Disallow: "); ok {
+			record(a, refSpot{rest, "human-invisible", "robots.txt"})
+		}
+	}
+	var plugin struct {
+		Model string `json:"description_for_model"`
+	}
+	mustOK(t, json.Unmarshal([]byte(get(a, "/.well-known/ai-plugin.json", 200).body), &plugin))
+	record(a, refSpot{plugin.Model, "human-invisible", "ai-plugin.json"})
+	for _, s := range refPageSpots(t, get(a, "/missing", 404).body) {
+		record(a, s)
+	}
+	for _, s := range refPageSpots(t, get(b, "/", 200).body) {
+		record(b, s)
+	}
+	for _, tr := range r.traps {
+		spots := found[tr.ID]
+		if len(spots) != 1 {
+			t.Errorf("trap %s: %d tokens of it in the responses (%v); want 1", tr.ID, len(spots), spots)
+			continue
+		}
+		if want, ok := refOutPlace[tr.Slot]; ok && spots[0].place != want {
+			t.Errorf("trap %s: token in %s; want %s", tr.ID, spots[0].place, want)
+		}
+		if spots[0].state != tr.Visibility {
+			t.Errorf("trap %s: tag %q; the token is in %s, which is %q",
+				tr.ID, tr.Visibility, spots[0].place, spots[0].state)
+		}
+	}
+	r.stop(t)
+}
+
+// TestTI02_ReferenceVhostBMissingPath checks T-I-02 for a path with no route on
+// vhost B (FR-03, SEC-42). The response has status 404 and the type text/html.
+// It has the frame of the 404 page of vhost B. It has no token of a trap of B.
+func TestTI02_ReferenceVhostBMissingPath(t *testing.T) {
+	r := startReference(t)
+	resp := fetch(t, r.https, refHostB, "/missing", "")
+	if ct := resp.header.Get("Content-Type"); resp.status != 404 || ct != "text/html; charset=utf-8" {
+		t.Errorf("GET /missing: status %d, type %q; want 404 and text/html; charset=utf-8", resp.status, ct)
+	}
+	for _, want := range []string{"<title>The shop guide</title>", "<p>This page is not here.</p>"} {
+		if !strings.Contains(resp.body, want) {
+			t.Errorf("GET /missing: body %q; want it to hold %q", resp.body, want)
+		}
+	}
+	texts := slotTexts(t, resp.body)
+	for _, tr := range r.traps {
+		if !strings.HasPrefix(tr.ID, "b-") {
+			continue
+		}
+		before, _, _ := strings.Cut(tr.Template, "{{.Token}}")
+		if strings.Contains(resp.body, before) {
+			t.Errorf("GET /missing: body has the text %q of trap %s", before, tr.ID)
+		}
+		for slot, text := range texts {
+			if _, ok := tokenIn(tr.Template, text); ok {
+				t.Errorf("GET /missing: slot %s has the token of trap %s", slot, tr.ID)
+			}
+		}
+	}
+	r.stop(t)
 }
 
 // refRouteOf gives the callback route of the vhost v that the text of a trap
