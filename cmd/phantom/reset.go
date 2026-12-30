@@ -179,8 +179,12 @@ func resetStep(v store.ClockView, hours int64, stdout, stderr io.Writer) (sensor
 	if j := st.Jump; j.ID == 0 {
 		fmt.Fprintln(stdout, resetNoJump)
 	} else {
+		capped := 0
+		if j.Capped {
+			capped = 1
+		}
 		fmt.Fprintf(stdout, "phantom: clock reset: last forward jump: id %d, size %d ms, at %d ms,"+
-			" event rows %d, session rows %d\n", j.ID, j.Size, j.At, v.JumpEvents, v.JumpSessions)
+			" event rows %d, session rows %d, capped %d\n", j.ID, j.Size, j.At, v.JumpEvents, v.JumpSessions, capped)
 	}
 	// On the same host boot, a start takes the stored S plus the boot clock
 	// time since the stored value. The gap is the wall clock minus that start
@@ -214,10 +218,14 @@ func resetStep(v store.ClockView, hours int64, stdout, stderr io.Writer) (sensor
 	if !sameBoot {
 		n.FirstEvent, n.FirstSession, n.CatchUp = floorEv, floorSes, 0
 	}
+	// The new jump id is above the highest id and above each clock_jump id.
+	// It is the new highest id, and the new jump has no capped flag.
+	id1 := 1 + max(st.Jump.ID, st.MaxJumpID, v.MaxJump)
 	n.Jump = sensortime.Jump{
-		ID: 1 + max(st.Jump.ID, v.MaxJump), Size: gap, At: wall,
+		ID: id1, Size: gap, At: wall,
 		FirstEvent: floorEv, FirstSession: floorSes,
 	}
+	n.MaxJumpID = id1
 	return n, gap, nil
 }
 

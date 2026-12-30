@@ -48,6 +48,7 @@ func putKey(t *testing.T, db *sql.DB, st sensortime.State) {
 func moved(v ClockView) (sensortime.State, error) {
 	st := v.State
 	st.S, st.Jump = resetNewS, sensortime.Jump{ID: 1, Size: 1000, At: resetNewS, FirstEvent: 1, FirstSession: 1}
+	st.MaxJumpID = 1
 	return st, nil
 }
 
@@ -97,6 +98,7 @@ func TestTU30_ResetClockView(t *testing.T) {
 	r := newRig(t, 8)
 	st := keyAt(3, 2)
 	st.Jump = sensortime.Jump{ID: 2, Size: 5, At: 10, FirstEvent: 2, FirstSession: 1}
+	st.MaxJumpID = 2
 	putKey(t, r.db, st)
 	mustExec(t, r.db, insertEv)
 	mustExec(t, r.db, insertEv)
@@ -114,7 +116,7 @@ func TestTU30_ResetClockView(t *testing.T) {
 		t.Fatalf("view %+v", got)
 	}
 	for name, mut := range map[string]func(*sensortime.State){
-		"jump id at the limit": func(s *sensortime.State) { s.Jump.ID = lastJumpID },
+		"jump id at the limit": func(s *sensortime.State) { s.Jump.ID, s.MaxJumpID = lastJumpID, lastJumpID },
 		"state not valid":      func(s *sensortime.State) { s.GraceSum = -1 },
 	} {
 		step := func(v ClockView) (sensortime.State, error) {

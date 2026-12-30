@@ -61,6 +61,9 @@ type Jump struct {
 	At           int64 // S in ms at the jump
 	FirstEvent   int64 // first event rowid that the jump moves
 	FirstSession int64 // first session rowid that the jump moves
+	// Capped is true for a grace jump with no clock_jump row. The table
+	// was at its row cap. A new jump clears it.
+	Capped bool
 }
 
 // State is the value of the meta key sensor_time.
@@ -75,15 +78,23 @@ type State struct {
 	Jump         Jump
 	NextEvent    int64 // rowid floor of event
 	NextSession  int64 // rowid floor of session
+	// MaxJumpID is the highest jump id that the sensor gave. It is not below
+	// Jump.ID. A reset can leave Jump empty and keep this value.
+	MaxJumpID int64
 }
 
 const (
-	stateVersion = "1"
-	stateFields  = 15
+	// stateVersion is the version that Encode writes. The old version has 15
+	// fields. It has no capped flag and no highest jump id. Decode still
+	// reads it.
+	stateVersion    = "2"
+	stateFields     = 17
+	stateVersionOld = "1"
+	stateFieldsOld  = 15
 )
 
-// Encode gives the one canonical string of a state. It refuses a state that
-// Decode would refuse, so Decode(Encode(x)) is x.
+// Encode gives the one canonical string of a state, in the new version. It
+// refuses a state that Decode would refuse, so Decode(Encode(x)) is x.
 func (s State) Encode() (string, error) {
 	if err := s.validate(); err != nil {
 		return "", err
@@ -91,10 +102,21 @@ func (s State) Encode() (string, error) {
 	return s.format(), nil
 }
 
+// format gives the string of the new version.
 func (s State) format() string {
+	capped := "0"
+	if s.Jump.Capped {
+		capped = "1"
+	}
+	return s.formatOld(stateVersion) + ";" + capped + ";" +
+		strconv.FormatInt(s.MaxJumpID, 10)
+}
+
+// formatOld gives the 15 fields that both versions have, with version ver.
+func (s State) formatOld(ver string) string {
 	n := func(v int64) string { return strconv.FormatInt(v, 10) }
 	return strings.Join([]string{
-		stateVersion, n(s.S), s.BootID, n(int64(s.BootClock)),
+		ver, n(s.S), s.BootID, n(int64(s.BootClock)),
 		n(s.FirstEvent), n(s.FirstSession), n(s.CatchUp), n(s.GraceSum),
 		n(s.Jump.ID), n(s.Jump.Size), n(s.Jump.At),
 		n(s.Jump.FirstEvent), n(s.Jump.FirstSession),
@@ -114,6 +136,8 @@ func (s State) format() string {
 //     holds for the session rowids.
 //   - With no jump (ID 0), every jump field is 0.
 //   - The jump ID is from 0 to 9223372036854, so that ID + 1 cannot wrap.
+//   - The highest jump id is from the jump ID to 9223372036854.
+//   - Only a jump (ID not 0) can have the capped flag.
 //   - With a jump, Size is from 1 to 9223372036854 ms.
 //   - With a jump, At is from 1 to 9223372036854 ms, and not after S.
 //   - With a jump, Size is not more than At.
@@ -129,7 +153,8 @@ func (s State) validate() error {
 		s.CatchUp >= 0 && s.CatchUp <= catchUpMaxMS &&
 		s.GraceSum >= 0 && s.GraceSum <= jumpMinMS && s.GraceSum <= s.S &&
 		s.FirstEvent <= s.NextEvent && s.FirstSession <= s.NextSession &&
-		inMS(j.ID) && j.FirstEvent >= 0 && j.FirstSession >= 0
+		inMS(j.ID) && j.FirstEvent >= 0 && j.FirstSession >= 0 &&
+		inMS(s.MaxJumpID) && s.MaxJumpID >= j.ID
 	if j.ID == 0 {
 		ok = ok && j == Jump{}
 	} else {
@@ -144,11 +169,14 @@ func (s State) validate() error {
 }
 
 // Decode reads a string of Encode. A value that does not decode, or has a
-// field out of range (see validate), gives ErrState. It accepts one spelling
-// only: Encode(Decode(v)) is v.
+// field out of range (see validate), gives ErrState. Each version has one
+// spelling. For the new version, Encode(Decode(v)) is v. A value of the old
+// version has no capped flag. Its highest jump id is its jump id. The next
+// Encode writes the new version.
 func Decode(v string) (State, error) {
 	f := strings.Split(v, ";")
-	if len(f) != stateFields || f[0] != stateVersion {
+	old := len(f) == stateFieldsOld && f[0] == stateVersionOld
+	if !old && (len(f) != stateFields || f[0] != stateVersion) {
 		return State{}, ErrState
 	}
 	var n [stateFields]int64
@@ -171,6 +199,17 @@ func Decode(v string) (State, error) {
 		},
 		NextEvent: n[13], NextSession: n[14],
 	}
+	if old {
+		s.MaxJumpID = s.Jump.ID
+		if s.validate() != nil || s.formatOld(stateVersionOld) != v {
+			return State{}, ErrState
+		}
+		return s, nil
+	}
+	if n[15] != 0 && n[15] != 1 {
+		return State{}, ErrState
+	}
+	s.Jump.Capped, s.MaxJumpID = n[15] == 1, n[16]
 	if s.validate() != nil || s.format() != v {
 		return State{}, ErrState
 	}
