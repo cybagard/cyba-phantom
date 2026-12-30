@@ -58,12 +58,14 @@ func parseOrigins(data []byte) ([]string, bool) {
 	return out, true
 }
 
-// recordRetire makes retired/pending, writes retire.txt and adds the origin
-// to retired/origins. Then it does the moves of the list into retired/pending
-// and renames retired/pending to retired/<date>. It returns the name of the
-// new directory and the line of each entry. A refusal gives its fixed line
-// instead. A failure after a change leaves retired/pending. When it exists,
-// the run resumes into it. It keeps retire.txt and never reads it.
+// recordRetire makes retired/pending, adds the origin to retired/origins and
+// writes retire.txt. The origin goes first, so a resume with a changed origin
+// still has the old origin in the record. Then it does the moves of the list
+// into retired/pending and renames retired/pending to retired/<date>. It
+// returns the name of the new directory and the line of each entry. A refusal
+// gives its fixed line instead. A failure after a change leaves
+// retired/pending. When it exists, the run resumes into it. It keeps
+// retire.txt and never reads it.
 func recordRetire(root *os.Root, origin string, pub tlog.KeyPart, now time.Time, list []retireEntry) (string, []string, string) {
 	rd, err := openOrMake(root, "retired", stateSyncRule)
 	if err != nil {
@@ -95,15 +97,15 @@ func recordRetire(root *os.Root, origin string, pub tlog.KeyPart, now time.Time,
 		return "", nil, retireDirLine
 	}
 	defer pd.Close()
-	err = safefile.CreateNew(pd, "retire.txt", retireText(origin, pub, now), retireWrite)
-	if err != nil && !errors.Is(err, safefile.ErrExist) {
-		return "", nil, retireDirLine
-	}
 	if !has {
 		err = safefile.Replace(rd, "origins", append(data, origin+"\n"...), retireWrite)
 		if err != nil {
 			return "", nil, retireOriginsLine
 		}
+	}
+	err = safefile.CreateNew(pd, "retire.txt", retireText(origin, pub, now), retireWrite)
+	if err != nil && !errors.Is(err, safefile.ErrExist) {
+		return "", nil, retireDirLine
 	}
 	lines, line := moveEntries(root, pd, list, pub)
 	if line != "" {

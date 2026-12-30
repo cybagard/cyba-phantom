@@ -265,6 +265,78 @@ func TestTS39_RetireCrashMatrix(t *testing.T) {
 	}
 }
 
+// stepIndex gives the number of the first step that ends with suffix, or 0.
+func stepIndex(steps []string, suffix string) int {
+	for i, s := range steps {
+		if strings.HasSuffix(s, suffix) {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+// TestTS39_RetireOriginsBeforeRetireTxt stops the retire at each step. The
+// state has no part that names an origin, and it has one entry to move. The
+// retire adds the origin to retired/origins before it writes retire.txt. So
+// after the rename of the origins file, each stop leaves the old origin in
+// the record. A resume with a changed origin cannot lose it. A start with the
+// old origin then refuses. A stop before that rename leaves no line for the
+// old origin. That is the documented behavior, and the test checks it.
+func TestTS39_RetireOriginsBeforeRetireTxt(t *testing.T) {
+	build := func(t *testing.T) *retireFx {
+		f := newRetireFx(t)
+		db, _ := f.rels()
+		f.put(db, []byte("db"), 0o600)
+		return f
+	}
+	var steps []string
+	t.Run("no stop", func(t *testing.T) {
+		f := build(t)
+		base := newStepper(t, f, 0)
+		if f.run(); f.code != 0 {
+			t.Fatalf("run with no stop: exit %d, stderr %q", f.code, f.err.String())
+		}
+		steps = base.steps
+	})
+	origins := stepIndex(steps, "rename origins.tmp")
+	txt := stepIndex(steps, " retire.txt.tmp")
+	if origins == 0 || txt == 0 || origins > txt {
+		t.Fatalf("origins write at step %d, retire.txt at step %d; want origins first", origins, txt)
+	}
+	for k := 1; k <= len(steps); k++ {
+		t.Run(fmt.Sprintf("%03d %s", k, steps[k-1]), func(t *testing.T) {
+			f := build(t)
+			st := newStepper(t, f, k)
+			f.run()
+			st.off = true
+			if f.code != 1 || f.out.Len() != 0 {
+				t.Fatalf("stopped run: exit %d, stdout %q, stderr %q", f.code, f.out.String(), f.err.String())
+			}
+			data, _ := os.ReadFile(filepath.Join(f.dir, "retired/origins"))
+			if got := slices.Contains(strings.Split(string(data), "\n"), retireOrigin); got != (k > origins) {
+				t.Fatalf("retired/origins %q holds the old origin: %v; want %v", data, got, k > origins)
+			}
+			if k <= origins {
+				return
+			}
+			if !f.exists("retired/pending") {
+				// The last rename is done.
+				f.refusesStart(retireOrigin, wantRetiredStart)
+				return
+			}
+			f.refusesStart(retireOrigin, wantPendingStart)
+			f.cfg = writeFile(t, strings.Replace(validBody(t), "origin: test/origin", "origin: second/origin", 1))
+			if f.run(); f.code != 0 || f.err.Len() != 0 {
+				t.Fatalf("resume: exit %d, stderr %q", f.code, f.err.String())
+			}
+			if got := f.read("retired/origins"); got != retireOrigin+"\nsecond/origin\n" {
+				t.Errorf("retired/origins after the resume: %q", got)
+			}
+			f.refusesStart(retireOrigin, wantRetiredStart)
+		})
+	}
+}
+
 // TestTS39_RetireSyncAfterRename checks a failed sync after the last rename. It
 // is no crash: the run gives exit 1 with the directory line, and retired/<date>
 // is there. The next run gives the line of a done retire. A start with the old
