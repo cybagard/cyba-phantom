@@ -133,7 +133,12 @@ func (l *Loader) report(src Source, sum digest, b *Bundle, err error) {
 	}
 	// NewEvent cannot fail here. The detail has at most four members. Each is
 	// a bounded enum, 64 hex digits, or a checked version or key ID.
-	e, _ := event.NewEvent(l.now, event.Input{Kind: kind, Detail: d})
+	// The event clock gives the ts. With none, the loader clock gives it.
+	clock := l.eventNow
+	if clock == nil {
+		clock = l.now
+	}
+	e, _ := event.NewEvent(clock, event.Input{Kind: kind, Detail: d})
 	l.events.Enqueue(e)
 }
 
