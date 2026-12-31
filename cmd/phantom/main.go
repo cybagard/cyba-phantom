@@ -43,10 +43,9 @@ func main() {
 // other. An N that is not 1 to 7 decimal digits also gives code 2. So does
 // an N above 2562047. So does an ID that is not 1 to 19 decimal digits. So
 // does an ID of 0, or above the largest int64. So do both flags, and a flag
-// twice.
-// An unrecovered panic or a fatal runtime error also ends
-// the process with code 2. The decoy HTTP servers recover a panic in a TLS
-// handshake or a request.
+// twice. An unrecovered panic or a fatal runtime error also ends the process
+// with code 2. The decoy HTTP servers recover a panic in a TLS handshake or
+// a request.
 //
 // Exit code 1 means one of these causes:
 //   - The config file does not load, or a file that it names is not valid.
@@ -63,9 +62,12 @@ func main() {
 //   - With key retire, a key part or the signer state cannot be read.
 //   - With clock reset, a check or the store refuses, or N is missing or
 //     wrong for the gap.
-//   - With clock reset, the start time is after the wall clock. The ID is
-//     missing, or does not name the last forward jump. Or that jump has the
-//     capped flag, or is smaller than the start time minus the wall clock.
+//   - With clock reset, the start time is after the wall clock, and the ID
+//     is missing or names another jump.
+//   - With clock reset, the start time is after the wall clock, and the last
+//     forward jump has the capped flag.
+//   - With clock reset, the last forward jump is smaller than the start time
+//     minus the wall clock.
 //   - With clock reset and --undo-jump, the start time is not after the
 //     wall clock.
 //

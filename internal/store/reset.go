@@ -132,12 +132,13 @@ type ResetRow struct {
 // So is a state with a jump id of lastJumpID or more. So is a highest id of
 // lastJumpID or more.
 //
-// Step may also return a reset row. The row goes in before the key, with no
-// row cap. Its id must be above the largest clock_jump id. It must be above
-// the jump id and the highest id of the old state. It must be below
-// lastJumpID, and equal to the highest id of the new state. Else the call is
-// refused. A refused state or row changes nothing. A COMMIT that worked and a
-// failed NORMAL pragma give an error. The database keeps the key and the row.
+// Step can also return a reset row. ResetClock inserts the row before the
+// key, with no row cap. The row id must be above the largest clock_jump id.
+// It must be above the jump id and the highest id of the old state. It must
+// be below lastJumpID, and equal to the highest id of the new state. Else
+// ResetClock refuses the call. A refused state or row changes nothing. A
+// COMMIT that worked and a failed NORMAL pragma give an error. The database
+// keeps the key and the row.
 func ResetClock(ctx context.Context, db *sql.DB, step func(ClockView) (sensortime.State, *ResetRow, error)) (err error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -293,6 +292,7 @@ func TestTU30_ResetClockRowBounds(t *testing.T) {
 		ok                        bool
 	}{
 		{"id equals the largest row id", 2, 4, 9, 9, false},
+		{"id below the largest row id", 2, 4, 8, 8, false},
 		{"id above the largest row id", 2, 4, 10, 10, true},
 		{"id equals the jump id", 20, 4, 20, 20, false},
 		{"id above the jump id", 20, 4, 21, 21, true},
@@ -520,7 +520,11 @@ func TestTU30_ResetClockRowIDSurvivesTheDelete(t *testing.T) {
 	if err := ResetClock(context.Background(), r.db, rowStep(5, 5)); err != nil {
 		t.Fatal(err)
 	}
-	mustExec(t, r.db, deleteJumpSQL, int64(math.MaxInt64), 10)
+	// The known id is the id of the reset row, so the step deletes that row.
+	known := int64(5)
+	if n := call(t, r.db, newJumpExpireStep(&known), 10); n != 1 {
+		t.Fatalf("the 90-day step deleted %d rows, want 1", n)
+	}
 	if n := count(t, r.db, "SELECT count(*) FROM clock_jump"); n != 0 {
 		t.Fatalf("%d clock_jump rows after the delete", n)
 	}

@@ -32,12 +32,12 @@ const (
 		" the wall clock is ahead of the start time"
 	resetBadHours = "phantom: clock reset: --forward-hours differs from the gap by more than 1 hour"
 	resetNeedUndo = "phantom: clock reset: the start time is after the wall clock;" +
-		" give --undo-jump ID, the id of the last forward jump"
+		" give --undo-jump with the last jump id"
 	resetNotLast = "phantom: clock reset: --undo-jump does not name the last forward jump;" +
 		" the command changes nothing"
 	resetCapped = "phantom: clock reset: the last forward jump has no clock_jump row (capped);" +
 		" the command changes nothing"
-	resetSmall = "phantom: clock reset: the last forward jump is smaller than the start time" +
+	resetSmall = "phantom: clock reset: the last jump is smaller than the start time" +
 		" minus the wall clock; the command changes nothing"
 )
 

@@ -165,7 +165,7 @@ func (f *resetFx) refused(code int, line string, before string) {
 // flag, or with --forward-hours, it refuses. Each refusal changes nothing.
 // Three days with no recorded jump and no clock_jump row is one case. The
 // command prints the jump line, or the line for no jump.
-func TestTU30_ResetStoredAfterWall(t *testing.T) {
+func TestTU30_ResetStartAfterWallNeedsUndo(t *testing.T) {
 	for _, c := range []struct {
 		gap    int64
 		n      int
@@ -337,9 +337,8 @@ func TestTU30_ResetThenStart(t *testing.T) {
 // T-U-30: on the same host boot, the gap is the wall clock minus the S of a
 // start now. That S is the stored S plus the boot clock time since then. If it
 // is after the wall clock, a reset with no --undo-jump refuses and changes
-// nothing. Else the
-// move and the jump size are the gap. A start after the reset is not below
-// the S of a start with no reset.
+// nothing. Else the move and the jump size are the gap. A start after the
+// reset is not below the S of a start with no reset.
 func TestTU30_ResetSameBoot(t *testing.T) {
 	f := newResetFx(t, 72*resetHour, nil)
 	f.boot = 10*time.Minute + 240*time.Hour
@@ -374,7 +373,7 @@ func jumpOf(j int64, capped bool) func(*sensortime.State) {
 // row with j = -d over the rows of the jump, and clears the jump record. The
 // highest id is the id of the row. On another host boot the key has the boot
 // fields of the reboot rule. The rows of event and session stay. The size of
-// the move is -d. A jump of size d or more is accepted.
+// the move is -d. A jump of size d or more gives exit 0 and the reset row.
 func TestTU30_ResetUndoJump(t *testing.T) {
 	const d = 40 * 24 * resetHour
 	wall := resetWall.UnixMilli()
@@ -389,7 +388,11 @@ func TestTU30_ResetUndoJump(t *testing.T) {
 		{"jump larger than d", resetBootA, d + 1, 1, 500},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			f := newResetFx(t, -d, jumpOf(c.j, false))
+			// The stored GraceSum is 1000. The key after the reset has 0.
+			f := newResetFx(t, -d, func(s *sensortime.State) {
+				jumpOf(c.j, false)(s)
+				s.GraceSum = 1000
+			})
 			f.id = c.id
 			rows := f.tables()
 			if code := f.undo(3); code != 0 || f.err.Len() != 0 {
@@ -419,8 +422,9 @@ func TestTU30_ResetUndoJump(t *testing.T) {
 
 // T-U-30 (AC7): on the same host boot, after a stop of 10 days, d comes from
 // the start S. It does not come from the stored S. The row and the move are -d.
-// A jump of size d is accepted. A jump of size d - 1 refuses. It also refuses
-// when the size is above the stored S minus the wall clock.
+// A jump of size d gives exit 0, the row and the move. A jump of size d - 1
+// refuses. It also refuses when the size is above the stored S minus the
+// wall clock, but below d.
 func TestTU30_ResetUndoJumpAfterStop(t *testing.T) {
 	d := 10*24*resetHour - 2*resetHour
 	f := newResetFx(t, 2*resetHour, jumpOf(d-1, false))
@@ -433,6 +437,25 @@ func TestTU30_ResetUndoJumpAfterStop(t *testing.T) {
 		t.Fatalf("exit %d, stderr %q", code, f.err.String())
 	}
 	want := fmt.Sprintf("clock_jump [8 2 3 1 2 %d %d]\n", -d, int64(math.MaxInt64))
+	if !strings.Contains(f.tables(), want) || !strings.HasSuffix(f.out.String(), fmt.Sprintf("moved %d ms, kind reset\n", -d)) {
+		t.Errorf("rows %q, stdout %q; want j and move %d", f.tables(), f.out.String(), -d)
+	}
+	// The stored S is 2 hours after the wall clock. The start S is 242 hours
+	// after it. A jump of 5 hours is above the stored S minus the wall clock,
+	// but below d. It refuses. A jump of size d is accepted.
+	d = 242 * resetHour
+	for _, size := range []int64{5 * resetHour, d - 1} {
+		f = newResetFx(t, -2*resetHour, jumpOf(size, false))
+		f.boot = 10*time.Minute + 240*time.Hour
+		before = f.state()
+		f.refused(f.undo(3), resetSmall, before)
+	}
+	f = newResetFx(t, -2*resetHour, jumpOf(d, false))
+	f.boot = 10*time.Minute + 240*time.Hour
+	if code := f.undo(3); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, f.err.String())
+	}
+	want = fmt.Sprintf("clock_jump [8 2 3 1 2 %d %d]\n", -d, int64(math.MaxInt64))
 	if !strings.Contains(f.tables(), want) || !strings.HasSuffix(f.out.String(), fmt.Sprintf("moved %d ms, kind reset\n", -d)) {
 		t.Errorf("rows %q, stdout %q; want j and move %d", f.tables(), f.out.String(), -d)
 	}
