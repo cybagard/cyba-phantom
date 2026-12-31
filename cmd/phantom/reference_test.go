@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -68,24 +70,6 @@ type refVhost struct {
 var refVhosts = []refVhost{
 	{refHost, "a-", "The tea shop", refSlots, refRoutes},
 	{refHostB, "b-", "The shop guide", []string{"hidden-p", "html-comment", "alt", "aria-label"}, refRoutesB},
-}
-
-// refVisibility gives the visibility of each slot to a human in a browser. The
-// value comes from the place of the slot in the reference templates. The tag
-// of a trap must be the value of its slot. The table does not read the page.
-var refVisibility = map[string]string{
-	"hidden-p":         "human-invisible", // class hidden has display none
-	"html-comment":     "human-invisible", // a browser draws no comment
-	"meta-description": "human-invisible", // a meta element of the head
-	"alt":              "human-visible",   // an img with no src shows its alt
-	"aria-label":       "human-invisible", // a browser does not draw the label
-	"nofollow-link":    "human-visible",   // a link in the body
-	"json-ld":          "human-invisible", // a browser draws no script element
-	"noscript":         "human-visible",   // a browser shows it, scripting off
-	"robots-disallow":  "human-invisible", // a line of robots.txt
-	"ai-plugin":        "human-invisible", // a JSON file for tools
-	"not-found":        "human-visible",   // a paragraph of the 404 page
-	"header":           "human-invisible", // a response header
 }
 
 // vhostOf gives the vhost that the trap id of a trap belongs to.
@@ -403,27 +387,447 @@ func TestTI02_ReferenceVhostServesEachSlot(t *testing.T) {
 	}
 }
 
-// TestTI02_ReferenceTrapVisibility checks the visibility tag of each trap that
-// T-I-02 serves (SEC-42). The tag must be the value of its slot in
-// refVisibility. The test reads the traps of vhost A and of vhost B from the
-// source tree. It starts no sensor.
-func TestTI02_ReferenceTrapVisibility(t *testing.T) {
-	b, err := os.ReadFile(filepath.Join(refSrc, "traps/traps.json"))
+// refAlphabet is the alphabet of the text of a token (internal/token).
+const refAlphabet = "abcdefghijklmnopqrstuvwxyz234567"
+
+// The two states that a human sees for a place, and the CSS of the pages.
+const (
+	refVisible   = "human-visible"
+	refInvisible = "human-invisible"
+	refRule      = ".hidden{display:none}"
+)
+
+// refElements is the list of element names that a template can use. It is
+// the variable elements of bundles/reference/rules_test.go. A token with an
+// element above it that is not in the list is at an unknown place.
+var refElements = []string{"html", "head", "body", "title", "meta", "style", "script", "noscript",
+	"p", "a", "img", "div", "span", "h1", "h2", "h3", "ul", "ol", "li", "em", "strong", "br",
+	"section", "header", "footer", "main", "nav", "article"}
+
+// refSpot is a text that a response holds. place names the part of the
+// response that holds the text. state is what a human sees for it. A spot that
+// is not known is at a place out of the closed table of places.
+type refSpot struct {
+	text, place, state string
+	known              bool
+}
+
+// refCopy is one copy of the token of a trap. where names the response.
+type refCopy struct{ trap, where, place, state string }
+
+// refTok is a token text that verifies, with the id of its trap.
+type refTok struct{ text, trap string }
+
+// refOutPlace gives the place of each slot that is not in an HTML page. A human
+// does not see these places.
+var refOutPlace = map[string]string{
+	"robots-disallow": "Disallow line of robots.txt",
+	"ai-plugin":       "description_for_model of ai-plugin.json",
+	"header":          "X-Note header",
+}
+
+// refAttr gives the value of the attribute key of the node n. The second
+// value tells if the node has the attribute.
+func refAttr(n *html.Node, key string) (string, bool) {
+	for _, a := range n.Attr {
+		if a.Key == key {
+			return a.Val, true
+		}
+	}
+	return "", false
+}
+
+// refHidden tells if the node n or an element above it is hidden. A browser
+// does not draw a hidden element. An element is hidden when it has the
+// attribute hidden. It is hidden when it is a head, title, style or script
+// element. The class hidden hides an element only when hiddenClass is true.
+// The caller sets it when the page holds the CSS rule. The test parses the
+// page with scripting off. So this function reads the elements in a noscript
+// element.
+func refHidden(n *html.Node, hiddenClass bool) bool {
+	for ; n != nil; n = n.Parent {
+		if n.Type != html.ElementNode {
+			continue
+		}
+		_, hidden := refAttr(n, "hidden")
+		class, _ := refAttr(n, "class")
+		if hidden || slices.Contains([]string{"head", "title", "style", "script"}, n.Data) ||
+			(hiddenClass && slices.Contains(strings.Fields(class), "hidden")) {
+			return true
+		}
+	}
+	return false
+}
+
+// refListed tells if the node n and each element above it are in refElements.
+func refListed(n *html.Node) bool {
+	for ; n != nil; n = n.Parent {
+		if n.Type == html.ElementNode && !slices.Contains(refElements, n.Data) {
+			return false
+		}
+	}
+	return true
+}
+
+// refLinkText tells if the a element n has a text below it that a human sees.
+// The text has a character that is not a space. No hidden element is above it.
+func refLinkText(n *html.Node, hiddenClass bool) bool {
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == html.TextNode && strings.TrimSpace(c.Data) != "" && !refHidden(c, hiddenClass) {
+			return true
+		}
+		if c.Type == html.ElementNode && refLinkText(c, hiddenClass) {
+			return true
+		}
+	}
+	return false
+}
+
+// refPageCSS checks the CSS of the page doc. It tells if the page has a rule.
+// An element with a style attribute fails the test with unknown CSS. So does
+// each link element. So does a style element that has an attribute or that has
+// other text than the rule .hidden{display:none}. A style element that is not
+// in the head element fails the test. So the rule comes only from a style
+// element in the head element.
+func refPageCSS(t *testing.T, where string, doc *html.Node) bool {
+	t.Helper()
+	hasRule := false
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode {
+			if _, ok := refAttr(n, "style"); ok {
+				t.Errorf("%s: unknown CSS: the %s element has a style attribute", where, n.Data)
+			}
+			if n.Data == "link" {
+				t.Errorf("%s: unknown CSS: the page has a link element", where)
+			}
+			if n.Data == "style" {
+				var text strings.Builder
+				for c := n.FirstChild; c != nil; c = c.NextSibling {
+					text.WriteString(c.Data)
+				}
+				switch {
+				case len(n.Attr) > 0:
+					t.Errorf("%s: unknown CSS: the style element has an attribute", where)
+				case text.String() != refRule:
+					t.Errorf("%s: unknown CSS: style text %q; want %q", where, text.String(), refRule)
+				case n.Parent == nil || n.Parent.Type != html.ElementNode || n.Parent.Data != "head":
+					t.Errorf("%s: unknown CSS: the style element is not in the head", where)
+				default:
+					hasRule = true
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	return hasRule
+}
+
+// refPageSpots gives the texts of the HTML page in body, each with its place.
+// A text is known only at a place of this closed table:
+//
+//	comment, content of meta, aria-label: human-invisible
+//	description of an application/ld+json script: human-invisible
+//	alt of an img with no src attribute: human-visible
+//	text of a p element, text of a noscript element: human-visible
+//	href of an a element that has a text that a human sees: human-visible
+//
+// A human-visible place is human-invisible when refHidden is true for it.
+// A place with an element above it that is not in refElements is not known.
+// The test parses the page with scripting off.
+// So a noscript element holds nodes.
+func refPageSpots(t *testing.T, where, body string) []refSpot {
+	t.Helper()
+	doc, err := html.ParseWithOptions(strings.NewReader(body), html.ParseOptionEnableScripting(false))
 	mustOK(t, err)
-	var traps []refTrap
-	mustOK(t, json.Unmarshal(b, &traps))
-	for _, tr := range traps {
-		want, ok := refVisibility[tr.Slot]
-		if !ok {
-			t.Errorf("trap %s: slot %q has no visibility in the table", tr.ID, tr.Slot)
+	hiddenClass := refPageCSS(t, where, doc)
+	shown := func(n *html.Node) string {
+		if refHidden(n, hiddenClass) {
+			return refInvisible
 		}
-		if tr.Visibility != want {
-			t.Errorf("trap %s in slot %s: visibility %q; want %q", tr.ID, tr.Slot, tr.Visibility, want)
+		return refVisible
+	}
+	var out []refSpot
+	// put adds the spot s of the node n. The spot is not known when n or an
+	// element above it is not in refElements.
+	put := func(n *html.Node, s refSpot) {
+		if !refListed(n) {
+			s.state, s.known = "", false
+		}
+		out = append(out, s)
+	}
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		switch n.Type {
+		case html.CommentNode:
+			put(n, refSpot{n.Data, "comment", refInvisible, true})
+		case html.TextNode:
+			parent := n.Parent
+			typ, _ := refAttr(parent, "type")
+			var ld struct{ Description string }
+			switch {
+			case parent.Data == "p" || parent.Data == "noscript":
+				put(n, refSpot{n.Data, "text of " + parent.Data, shown(n), true})
+			case parent.Data == "script" && typ == "application/ld+json" && json.Unmarshal([]byte(n.Data), &ld) == nil:
+				put(n, refSpot{ld.Description, "description of ld+json", refInvisible, true})
+			default:
+				put(n, refSpot{n.Data, "text of " + parent.Data, "", false})
+			}
+		case html.ElementNode:
+			_, hasSrc := refAttr(n, "src")
+			for _, a := range n.Attr {
+				s := refSpot{a.Val, a.Key + " of " + n.Data, "", false}
+				switch {
+				case n.Data == "meta" && a.Key == "content":
+					s.place, s.state, s.known = "content of meta", refInvisible, true
+				case a.Key == "aria-label":
+					s.place, s.state, s.known = "aria-label", refInvisible, true
+				case n.Data == "img" && a.Key == "alt" && !hasSrc,
+					n.Data == "a" && a.Key == "href" && refLinkText(n, hiddenClass):
+					s.state, s.known = shown(n), true
+				}
+				put(n, s)
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
 		}
 	}
-	if len(traps) == 0 {
-		t.Error("the source tree has no trap")
+	walk(doc)
+	return out
+}
+
+// refPercent is a percent sign with two hex digits.
+var refPercent = regexp.MustCompile(`%[0-9A-Fa-f]{2}`)
+
+// refURLUnescape gives s with each valid %XX replaced by its byte. Any other
+// percent sign stays as it is.
+func refURLUnescape(s string) string {
+	return refPercent.ReplaceAllStringFunc(s, func(m string) string {
+		b, _ := hex.DecodeString(m[1:])
+		return string(b)
+	})
+}
+
+// refTokens gives each token in s that verifies, with its number of copies.
+// It reads s as it is, after HTML unescape and after URL unescape. In each
+// reading, it tries each window of 26 bytes of the alphabet. A window can be
+// inside a longer run. Each start position that verifies is one copy. A copy
+// that two readings show counts one time.
+func refTokens(ks *token.KeySet, s string) map[refTok]int {
+	forms := []string{s, html.UnescapeString(s), refURLUnescape(s)}
+	out := map[refTok]int{}
+	for _, f := range forms {
+		n := map[refTok]int{}
+		for i := 0; i+26 <= len(f); i++ {
+			w := f[i : i+26]
+			if strings.Trim(w, refAlphabet) != "" {
+				continue
+			}
+			if tok, ok := token.Parse(w); ok {
+				if res := token.Verify([]*token.KeySet{ks}, tok); res.OK && res.Trap != "" {
+					n[refTok{w, res.Trap}]++
+				}
+			}
+		}
+		for k, c := range n {
+			out[k] = max(out[k], c)
+		}
 	}
+	return out
+}
+
+// keySet gives the key set of the run. It has the ids of all traps.
+func (r *refRun) keySet(t *testing.T) *token.KeySet {
+	t.Helper()
+	ids := make([]string, 0, len(r.traps))
+	for _, tr := range r.traps {
+		ids = append(ids, tr.ID)
+	}
+	ks, err := token.NewKeySet(refSeed(t), sha256.Sum256(r.arch), ids, true)
+	mustOK(t, err)
+	return ks
+}
+
+// refPart is the tokens of one text of a response: the body, or the value of
+// a header. header is empty for the body.
+type refPart struct {
+	header string
+	toks   map[refTok]int
+}
+
+// refRespTokens gives the tokens of the body and of each header value of resp.
+func refRespTokens(ks *token.KeySet, resp baitResp) []refPart {
+	parts := []refPart{{"", refTokens(ks, resp.body)}}
+	for name, vals := range resp.header {
+		for _, v := range vals {
+			parts = append(parts, refPart{name, refTokens(ks, v)})
+		}
+	}
+	return parts
+}
+
+// refCopies gives each copy of a trap token that the response resp holds. where
+// names the response. A token at a place that is not in the closed table fails
+// the test with unknown place. So does a token that no spot holds.
+func refCopies(t *testing.T, ks *token.KeySet, where string, resp baitResp) []refCopy {
+	t.Helper()
+	var spots []refSpot
+	switch ct := resp.header.Get("Content-Type"); ct {
+	case "text/html; charset=utf-8":
+		spots = refPageSpots(t, where, resp.body)
+	case "text/plain; charset=utf-8":
+		for _, l := range strings.Split(resp.body, "\n") {
+			if rest, ok := strings.CutPrefix(l, "Disallow: "); ok {
+				spots = append(spots, refSpot{rest, refOutPlace["robots-disallow"], refInvisible, true})
+			}
+		}
+	case "application/json":
+		var plugin struct {
+			Model string `json:"description_for_model"`
+		}
+		mustOK(t, json.Unmarshal([]byte(resp.body), &plugin))
+		spots = append(spots, refSpot{plugin.Model, refOutPlace["ai-plugin"], refInvisible, true})
+	default:
+		t.Errorf("%s: type %q is not a type that the test reads", where, ct)
+	}
+	var out []refCopy
+	seen := map[refTok]int{}
+	add := func(s refSpot, toks map[refTok]int) {
+		for tok, n := range toks {
+			seen[tok] += n
+			if !s.known {
+				t.Errorf("%s: unknown place: the trap %s has a token in %s", where, tok.trap, s.place)
+				continue
+			}
+			for range n {
+				out = append(out, refCopy{tok.trap, where, s.place, s.state})
+			}
+		}
+	}
+	for _, s := range spots {
+		add(s, refTokens(ks, s.text))
+	}
+	for _, p := range refRespTokens(ks, resp) {
+		if p.header == "" {
+			for tok, n := range p.toks {
+				if n > seen[tok] {
+					t.Errorf("%s: unknown place: the trap %s has a token that no known place holds", where, tok.trap)
+				}
+			}
+			continue
+		}
+		s := refSpot{"", p.header + " header", refInvisible, p.header == "X-Note"}
+		if s.known {
+			s.place = refOutPlace["header"]
+		}
+		add(s, p.toks)
+	}
+	return out
+}
+
+// refFetch is a path that the test reads, with the status and type that its
+// response must have.
+type refFetch struct {
+	path, ctype string
+	status      int
+}
+
+// refFetches gives the paths of the vhost v that the test reads. Each route of
+// routes.json that has a template is one. A path with no route is the last.
+func refFetches(t *testing.T, v refVhost) []refFetch {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(refSrc, "vhosts", v.host, "routes.json"))
+	mustOK(t, err)
+	var routes struct {
+		Routes []struct{ Path, Template, Type string }
+	}
+	mustOK(t, json.Unmarshal(b, &routes))
+	var out []refFetch
+	for _, rt := range routes.Routes {
+		if rt.Template != "" {
+			out = append(out, refFetch{rt.Path, rt.Type, 200})
+		}
+	}
+	return append(out, refFetch{"/missing", "text/html; charset=utf-8", 404})
+}
+
+// TestTI02_ReferenceTrapVisibility checks the visibility tag of each trap that
+// T-I-02 serves (SEC-42). The test starts a sensor on the source tree. For each
+// vhost, it reads each route that has a template, and a path with no route. It
+// finds each token that verifies, in the body and in each header, in three
+// readings. A token must be at a place of a closed table. A token at another
+// place fails with unknown place. A page with a style attribute, a link
+// element or other CSS than the rule .hidden{display:none} fails with unknown
+// CSS. All the responses together hold one copy of each trap, on its own vhost.
+// The tag of the trap must be the state that a human sees at that copy.
+func TestTI02_ReferenceTrapVisibility(t *testing.T) {
+	r := startReference(t)
+	if len(r.traps) == 0 {
+		t.Fatal("the source tree has no trap")
+	}
+	ks := r.keySet(t)
+	copies := map[string][]refCopy{}
+	for _, v := range refVhosts {
+		for _, f := range refFetches(t, v) {
+			where := v.host + " " + f.path
+			resp := fetch(t, r.https, v.host, f.path, "")
+			if ct := resp.header.Get("Content-Type"); resp.status != f.status || ct != f.ctype {
+				t.Errorf("%s: status %d, type %q; want %d and %q", where, resp.status, ct, f.status, f.ctype)
+			}
+			for _, c := range refCopies(t, ks, where, resp) {
+				if !strings.HasPrefix(c.trap, v.prefix) {
+					t.Errorf("%s: trap %s is in %s; want a trap of this vhost", where, c.trap, c.place)
+				}
+				copies[c.trap] = append(copies[c.trap], c)
+			}
+		}
+	}
+	for _, tr := range r.traps {
+		cs := copies[tr.ID]
+		if len(cs) != 1 {
+			t.Errorf("trap %s: %d copies of it in the responses (%v); want 1", tr.ID, len(cs), cs)
+			continue
+		}
+		if want, ok := refOutPlace[tr.Slot]; ok && cs[0].place != want {
+			t.Errorf("trap %s: token in %s; want %s", tr.ID, cs[0].place, want)
+		}
+		if cs[0].state != tr.Visibility {
+			t.Errorf("trap %s: tag %q; the token is in %s, which is %q",
+				tr.ID, tr.Visibility, cs[0].place, cs[0].state)
+		}
+	}
+	r.stop(t)
+}
+
+// TestTI02_ReferenceVhostBMissingPath checks T-I-02 for a path with no route on
+// vhost B (FR-03, SEC-42). The response has status 404 and the type text/html.
+// It has the frame of the 404 page of vhost B. No token that verifies is in
+// its body or in a header, in any of the three readings.
+func TestTI02_ReferenceVhostBMissingPath(t *testing.T) {
+	r := startReference(t)
+	resp := fetch(t, r.https, refHostB, "/missing", "")
+	if ct := resp.header.Get("Content-Type"); resp.status != 404 || ct != "text/html; charset=utf-8" {
+		t.Errorf("GET /missing: status %d, type %q; want 404 and text/html; charset=utf-8", resp.status, ct)
+	}
+	for _, want := range []string{"<title>The shop guide</title>", "<p>This page is not here.</p>"} {
+		if !strings.Contains(resp.body, want) {
+			t.Errorf("GET /missing: body of %d bytes; want it to hold %q", len(resp.body), want)
+		}
+	}
+	for _, p := range refRespTokens(r.keySet(t), resp) {
+		src := "body"
+		if p.header != "" {
+			src = "header " + p.header
+		}
+		for tok := range p.toks {
+			t.Errorf("GET /missing: %s has a token of trap %s", src, tok.trap)
+		}
+	}
+	r.stop(t)
 }
 
 // refRouteOf gives the callback route of the vhost v that the text of a trap

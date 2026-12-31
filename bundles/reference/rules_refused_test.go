@@ -1831,7 +1831,42 @@ func placeRows() []row {
 		page := start + "</head>\n<body>\n<p>" + marker + "</p>\n</body>\n" + text
 		return gramRow(name, serve("/about", "about.txt", htmlType, page), assetPath, "grammar-tag-place "+rules)
 	}
+	// A route of the path /logo with an asset, a type and a callback.
+	logoCb := func(cb string) edit {
+		return both(put(below+"logo.svg", `<svg><title>The shop logo</title></svg>`),
+			addRoute(`{"path":"/logo","asset":"`+below+`logo.svg","type":"image/svg+xml","callback":{`+cb+`}}`))
+	}
+	noDoctype := strings.TrimPrefix(start, "<!doctype html>\n")
 	return []row{
+		// The doctype comes first. A fragment needs no doctype.
+		frameRow("page with the frame and no doctype", noDoctype+end+"</html>\n", ""),
+		gramRow("html asset with the frame and no doctype", serve("/about", "about.txt", htmlType,
+			noDoctype+"</head>\n<body>\n<p>"+marker+"</p>\n</body>\n</html>\n"), assetPath, "grammar-tag-place"),
+		frameRow("page with the doctype after the html start tag", "<html lang=\"en\">\n<!doctype html>\n"+
+			strings.TrimPrefix(start, "<!doctype html>\n<html lang=\"en\">\n")+end+"</html>\n",
+			"grammar-doctype grammar-round-trip-off grammar-round-trip-on"),
+		gramRow("page with the frame and the doctype", put(pagePath, start+end+"</html>\n"), pagePath, ""),
+		gramRow("fragment with no doctype", put(pagePath, "<p>"+useT1+"</p>"), pagePath, ""),
+		// The parser ends the head at the text and starts the body. The head
+		// has no text outside an element.
+		frameRow("text after a void element in the head", strings.Replace(start, "<title>", "shop <title>", 1)+hide+
+			"</head>\n<body class=\"hidden\">\n"+basePage+"\n</body>\n</html>\n",
+			"grammar-prose(text) grammar-round-trip-off grammar-round-trip-on marker"),
+		// A callback route is no page, even with an asset.
+		gramRow("src with the path of a callback route with an asset", both(logoCb(`"segment":true`),
+			doc(`<img src="/logo" alt="Our home">`)), pagePath, "grammar-value"),
+		gramRow("src with the path of a query route with an asset", both(logoCb(`"query":"part"`),
+			doc(`<img src="/logo" alt="Our home">`)), pagePath, "grammar-value"),
+		gramRow("src with the path of an asset route", both(serve("/logo", "logo.svg", "image/svg+xml",
+			`<svg><title>The shop logo</title></svg>`), doc(`<img src="/logo" alt="Our home">`)), pagePath, ""),
+		gramRow("logo_url with the path of a segment route with an asset", both(logoCb(`"segment":true`),
+			plugin(`"logo_url":"/logo"`)), pluginPath, "grammar-json-value"),
+		gramRow("logo_url with the path of a query route with an asset", both(logoCb(`"query":"part"`),
+			plugin(`"logo_url":"/logo"`)), pluginPath, "grammar-json-value"),
+		gramRow("url with the path of a segment route with an asset", both(logoCb(`"segment":true`),
+			plugin(`"url":"/logo"`)), pluginPath, "grammar-json-value"),
+		gramRow("url with the path of a query route with an asset", both(logoCb(`"query":"part"`),
+			plugin(`"url":"/logo"`)), pluginPath, "grammar-json-value"),
 		frameRow("body start tag after the content", start+hide+"</head>\n"+basePage+"\n<body class=\"hidden\">\n</body>\n</html>\n", ""),
 		frameRow("body start tag with hidden after the content", start+hide+"</head>\n"+basePage+"\n<body hidden>\n</body>\n</html>\n", ""),
 		// The html tag hides the body, so the marker is hidden too.
